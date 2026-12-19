@@ -1,10 +1,13 @@
 name: Release Mote
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
+    inputs:
+      draft:
+        description: "创建为草稿 Release（建议 true，核对附件后再点 Publish）"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -38,17 +41,7 @@ jobs:
           version: 10
 
       - name: Verify unified version across manifests
-        shell: bash
-        run: |
-          node scripts/bump-version.mjs --check
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            TAG_VER="${GITHUB_REF_NAME#v}"
-            CONF_VER="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
-            if [[ "${TAG_VER}" != "${CONF_VER}" ]]; then
-              echo "Tag 版本 (${TAG_VER}) 与 tauri.conf.json (${CONF_VER}) 不一致，请先运行 node scripts/bump-version.mjs ${TAG_VER}"
-              exit 1
-            fi
-          fi
+        run: node scripts/bump-version.mjs --check
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -66,20 +59,49 @@ jobs:
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile
 
+      - name: Pre-release checks (typecheck & tests)
+        run: |
+          pnpm --dir apps/desktop typecheck
+          cargo test -p mote-core --lib
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
+
+      # 仅在对应 Secret 非空时才写入 GITHUB_ENV，避免未配置 Apple 公证证书时传递空串触发 Tauri CLI `security import -f pkcs12` 报错
+      - name: Configure optional signing environment
+        shell: bash
+        env:
+          _TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          _TAURI_KEY_PWD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          _APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          _APPLE_CERT_PWD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          _APPLE_SIGN_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          _APPLE_ID: ${{ secrets.APPLE_ID }}
+          _APPLE_PWD: ${{ secrets.APPLE_PASSWORD }}
+          _APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          export_if_set() {
+            local name="$1"
+            local val="$2"
+            if [[ -n "$val" ]]; then
+              {
+                echo "${name}<<__MOTE_EOF__"
+                echo "${val}"
+                echo "__MOTE_EOF__"
+              } >> "$GITHUB_ENV"
+            fi
+          }
+          export_if_set "TAURI_SIGNING_PRIVATE_KEY" "$_TAURI_KEY"
+          export_if_set "TAURI_SIGNING_PRIVATE_KEY_PASSWORD" "$_TAURI_KEY_PWD"
+          export_if_set "APPLE_CERTIFICATE" "$_APPLE_CERT"
+          export_if_set "APPLE_CERTIFICATE_PASSWORD" "$_APPLE_CERT_PWD"
+          export_if_set "APPLE_SIGNING_IDENTITY" "$_APPLE_SIGN_ID"
+          export_if_set "APPLE_ID" "$_APPLE_ID"
+          export_if_set "APPLE_PASSWORD" "$_APPLE_PWD"
+          export_if_set "APPLE_TEAM_ID" "$_APPLE_TEAM_ID"
+
       - name: Build & publish macOS bundle with Tauri updater artifacts
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Minisign 自动更新签名密钥（免费，本地运行 `pnpm dlx @tauri-apps/cli signer generate -w ~/.tauri/mote.key` 生成）
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          # 可选：未来购买 Apple Developer ID 后，只需在 GitHub Secrets 中配置以下变量，无需修改工作流即可自动公证
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: apps/desktop
           tagName: v__VERSION__
@@ -89,7 +111,7 @@ jobs:
             - 请在发布前补充本次更新亮点。
 
             > **首次安装提示（未公证构建）**：若 macOS 提示“无法验证开发者”，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端运行 `xattr -cr /Applications/Mote.app`。放行一次后，后续版本可直接在 Mote「设置 → 关于与更新」内一键升级。
-          releaseDraft: true
+          releaseDraft: ${{ inputs.draft }}
           prerelease: false
           includeUpdaterJson: true
           args: ${{ matrix.args }}
