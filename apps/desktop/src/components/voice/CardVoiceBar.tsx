@@ -265,17 +265,16 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
   const asrDownloadProgress = useMoteStore((s) => s.asrDownloadProgress);
 
   const [liveDrawerOpen, setLiveDrawerOpen] = useState(true);
-  const liveScrollRef = useRef<HTMLDivElement | null>(null);
+  const [liveScrollEl, setLiveScrollEl] = useState<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!liveDrawerOpen) return;
-    const el = liveScrollRef.current;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+    if (!liveDrawerOpen || !liveScrollEl) return;
+    const nearBottom =
+      liveScrollEl.scrollHeight - liveScrollEl.scrollTop - liveScrollEl.clientHeight < 64;
     if (nearBottom) {
-      el.scrollTop = el.scrollHeight;
+      liveScrollEl.scrollTop = liveScrollEl.scrollHeight;
     }
-  }, [liveDrawerOpen, liveSegments.length]);
+  }, [liveDrawerOpen, liveScrollEl, liveSegments.length]);
 
   if (!activeRecording) return null;
 
@@ -465,7 +464,7 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
 
       {liveDrawerOpen && (
         <div
-          ref={liveScrollRef}
+          ref={setLiveScrollEl}
           className="mote-scroll max-h-44 overflow-y-auto border-t border-[var(--mote-border)] px-3 py-2.5"
         >
           {liveSegments.length === 0 ? (
@@ -485,7 +484,7 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
           ) : (
             <TranscriptSegmentList
               segments={liveSegments}
-              scrollRef={liveScrollRef}
+              scrollElement={liveScrollEl}
               keyPrefix="rec"
             />
           )}
@@ -769,19 +768,22 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadedTranscriptKeyRef = useRef<string | null>(null);
   const prevRetranscribingRef = useRef<boolean>(false);
-  const transcriptScrollRef = useRef<HTMLDivElement | null>(null);
+  const [transcriptScrollEl, setTranscriptScrollEl] = useState<HTMLDivElement | null>(null);
 
   // 转写进行中实时吐出新片段时，若用户停留在底部附近则平滑跟随滚动
   const streamingSegCount = retranscribeProgress?.liveSegments.length ?? 0;
   useEffect(() => {
-    if (!isRetranscribingThis || !transcriptOpen || streamingSegCount === 0) return;
-    const el = transcriptScrollRef.current;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 72;
+    if (!isRetranscribingThis || !transcriptOpen || !transcriptScrollEl || streamingSegCount === 0)
+      return;
+    const nearBottom =
+      transcriptScrollEl.scrollHeight -
+        transcriptScrollEl.scrollTop -
+        transcriptScrollEl.clientHeight <
+      72;
     if (nearBottom) {
-      el.scrollTop = el.scrollHeight;
+      transcriptScrollEl.scrollTop = transcriptScrollEl.scrollHeight;
     }
-  }, [isRetranscribingThis, transcriptOpen, streamingSegCount]);
+  }, [isRetranscribingThis, transcriptOpen, transcriptScrollEl, streamingSegCount]);
 
   // 监听外部发起的后台转写（如上传录音文件后自动识别）从进行中变为结束：
   // 自动失效本地逐字稿缓存并按需重拉，确保逐字稿数量与内容即时刷新。
@@ -1641,12 +1643,12 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
             </div>
           </div>
 
-          <div ref={transcriptScrollRef} className="mote-scroll max-h-52 overflow-y-auto">
+          <div ref={setTranscriptScrollEl} className="mote-scroll max-h-52 overflow-y-auto">
             {isRetranscribingThis ? (
               retranscribeProgress && retranscribeProgress.liveSegments.length > 0 ? (
                 <TranscriptSegmentList
                   segments={retranscribeProgress.liveSegments}
-                  scrollRef={transcriptScrollRef}
+                  scrollElement={transcriptScrollEl}
                   onSeek={handleSeekFromSegment}
                   keyPrefix="live"
                 />
@@ -1667,7 +1669,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
             ) : (
               <TranscriptSegmentList
                 segments={transcriptData.segments}
-                scrollRef={transcriptScrollRef}
+                scrollElement={transcriptScrollEl}
                 onSeek={handleSeekFromSegment}
                 keyPrefix="saved"
               />
@@ -1683,18 +1685,18 @@ const VIRTUAL_TRANSCRIPT_THRESHOLD = 120;
 
 const VirtualizedTranscriptRows = React.memo(function VirtualizedTranscriptRows({
   segments,
-  scrollRef,
+  scrollElement,
   onSeek,
   keyPrefix,
 }: {
   segments: TranscriptSegment[];
-  scrollRef: React.RefObject<HTMLDivElement | null>;
+  scrollElement: HTMLDivElement | null;
   onSeek?: (seconds: number) => void;
   keyPrefix: string;
 }) {
   const virtualizer = useVirtualizer({
     count: segments.length,
-    getScrollElement: () => scrollRef.current,
+    getScrollElement: () => scrollElement,
     estimateSize: () => 44,
     overscan: 10,
     getItemKey: (index) => `${keyPrefix}-${segments[index]?.start_ms ?? index}-${index}`,
@@ -1727,12 +1729,12 @@ const VirtualizedTranscriptRows = React.memo(function VirtualizedTranscriptRows(
 
 const TranscriptSegmentList = React.memo(function TranscriptSegmentList({
   segments,
-  scrollRef,
+  scrollElement,
   onSeek,
   keyPrefix,
 }: {
   segments: TranscriptSegment[];
-  scrollRef: React.RefObject<HTMLDivElement | null>;
+  scrollElement: HTMLDivElement | null;
   onSeek?: (seconds: number) => void;
   keyPrefix: string;
 }) {
@@ -1740,7 +1742,7 @@ const TranscriptSegmentList = React.memo(function TranscriptSegmentList({
     return (
       <VirtualizedTranscriptRows
         segments={segments}
-        scrollRef={scrollRef}
+        scrollElement={scrollElement}
         onSeek={onSeek}
         keyPrefix={keyPrefix}
       />
