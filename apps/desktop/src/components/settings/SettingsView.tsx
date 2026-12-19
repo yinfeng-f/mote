@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, PanelLeft } from "lucide-react";
+import { Check, PanelLeft } from "lucide-react";
 import { hasUnignoredUpdate, useMoteStore } from "@/store/useMoteStore";
 import { moteApi } from "@/lib/moteApi";
 import { isImeComposing } from "@/lib/ime";
@@ -188,18 +188,6 @@ export function SettingsView({
               <PanelLeft className="h-4 w-4" strokeWidth={1.7} />
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={closeSettings}
-            title={t("settings.backToNotes")}
-            className="flex h-7 items-center gap-1 rounded-lg px-2 text-[12.5px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.8} />
-            <span>{t("settings.backToNotes")}</span>
-          </button>
-
-          <div className="mx-0.5 h-3.5 w-px bg-[var(--mote-border)]" />
 
           <div
             className="flex min-w-0 items-center gap-1.5 text-[13px]"

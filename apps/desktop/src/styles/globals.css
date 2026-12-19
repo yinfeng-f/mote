@@ -588,6 +588,402 @@ body.mode-quick-capture {
   scrollbar-width: none;
 }
 
+/* ========== 分类与体检规则可视化微动效（仅 transform & opacity，GPU 合成） ========== */
+
+@keyframes mote-rule-slide-assign {
+  0%,
+  12% {
+    opacity: 0;
+    transform: translate(-38px, 0) scale(0.94);
+  }
+  28% {
+    opacity: 1;
+    transform: translate(-24px, 0) scale(1);
+  }
+  52%,
+  82% {
+    opacity: 1;
+    transform: translate(0, 0) scale(1);
+  }
+  95%,
+  100% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.96);
+  }
+}
+
+@keyframes mote-rule-tags-pop {
+  0%,
+  46% {
+    opacity: 0;
+    transform: translateY(5px) scale(0.92);
+  }
+  60%,
+  84% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  96%,
+  100% {
+    opacity: 0;
+    transform: translateY(2px) scale(0.95);
+  }
+}
+
+@keyframes mote-rule-scan-beam {
+  0%,
+  12% {
+    opacity: 0;
+    transform: translateX(-18px);
+  }
+  26% {
+    opacity: 0.9;
+    transform: translateX(0);
+  }
+  56% {
+    opacity: 0.9;
+    transform: translateX(78px);
+  }
+  70%,
+  100% {
+    opacity: 0;
+    transform: translateX(92px);
+  }
+}
+
+@keyframes mote-rule-shield-bounce {
+  0%,
+  36%,
+  66%,
+  100% {
+    transform: scale(1);
+  }
+  44% {
+    transform: scale(1.18);
+  }
+  54% {
+    transform: scale(0.96);
+  }
+}
+
+@keyframes mote-rule-ripple {
+  0%,
+  38% {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+  46% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  72%,
+  100% {
+    opacity: 0;
+    transform: scale(1.7);
+  }
+}
+
+@keyframes mote-rule-lines-grow {
+  0%,
+  34% {
+    opacity: 0;
+    transform: scaleX(0.15);
+  }
+  54%,
+  88% {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+  96%,
+  100% {
+    opacity: 0;
+    transform: scaleX(0.2);
+  }
+}
+
+@keyframes mote-rule-upgrade-hop {
+  0%,
+  14% {
+    opacity: 0;
+    transform: translate(-52px, 12px) scale(0.9);
+  }
+  26%,
+  46% {
+    opacity: 1;
+    transform: translate(-52px, 0) scale(1);
+  }
+  62% {
+    opacity: 1;
+    transform: translate(0, -10px) scale(1.03);
+  }
+  72%,
+  88% {
+    opacity: 1;
+    transform: translate(0, 0) scale(1);
+  }
+  97%,
+  100% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.94);
+  }
+}
+
+@keyframes mote-rule-direct-zip {
+  0%,
+  14% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.92);
+  }
+  26% {
+    opacity: 1;
+    transform: translate(8px, 0) scale(1);
+  }
+  48% {
+    opacity: 1;
+    transform: translate(56px, -14px) scale(1);
+  }
+  66%,
+  86% {
+    opacity: 1;
+    transform: translate(112px, 0) scale(1);
+  }
+  96%,
+  100% {
+    opacity: 0;
+    transform: translate(116px, 0) scale(0.94);
+  }
+}
+
+@keyframes mote-rule-progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+@keyframes mote-mini-guard {
+  0%,
+  18%,
+  100% {
+    transform: translateX(0);
+  }
+  30% {
+    transform: translateX(2px);
+  }
+  42% {
+    transform: translateX(-1px);
+  }
+  52% {
+    transform: translateX(0);
+  }
+}
+
+@keyframes mote-mini-scan {
+  0%,
+  14% {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+  32%,
+  54% {
+    opacity: 0.85;
+    transform: translateX(18px);
+  }
+  72%,
+  100% {
+    opacity: 0;
+    transform: translateX(40px);
+  }
+}
+
+@keyframes mote-mini-suggest {
+  0%,
+  16% {
+    transform: translateX(0);
+    opacity: 1;
+  }
+  48%,
+  74% {
+    transform: translateX(20px);
+    opacity: 1;
+  }
+  90%,
+  100% {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+@keyframes mote-mini-cluster-a {
+  0%,
+  18% {
+    transform: translate(-8px, -3px);
+  }
+  48%,
+  82% {
+    transform: translate(0, 0);
+  }
+  100% {
+    transform: translate(-8px, -3px);
+  }
+}
+
+@keyframes mote-mini-cluster-b {
+  0%,
+  18% {
+    transform: translate(8px, 3px);
+  }
+  48%,
+  82% {
+    transform: translate(0, 0);
+  }
+  100% {
+    transform: translate(8px, 3px);
+  }
+}
+
+@keyframes mote-mini-pill-pop {
+  0%,
+  36% {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  54%,
+  84% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(0.9);
+  }
+}
+
+@keyframes mote-mini-cluster-merge {
+  0%,
+  18% {
+    transform: translate(-18px, 0);
+    opacity: 0.7;
+  }
+  50%,
+  82% {
+    transform: translate(0, 0);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-18px, 0);
+    opacity: 0.7;
+  }
+}
+
+@keyframes mote-mini-split-left {
+  0%,
+  18% {
+    transform: translate(11px, 0);
+  }
+  48%,
+  80% {
+    transform: translate(0, 0);
+  }
+  100% {
+    transform: translate(11px, 0);
+  }
+}
+
+@keyframes mote-mini-split-right {
+  0%,
+  18% {
+    transform: translate(-11px, 0);
+  }
+  48%,
+  80% {
+    transform: translate(0, 0);
+  }
+  100% {
+    transform: translate(-11px, 0);
+  }
+}
+
+@keyframes mote-mini-short-drop {
+  0%,
+  14% {
+    opacity: 0.35;
+    transform: translate(-16px, -4px);
+  }
+  44%,
+  82% {
+    opacity: 1;
+    transform: translate(0, 0);
+  }
+  96%,
+  100% {
+    opacity: 0.35;
+    transform: translate(-16px, -4px);
+  }
+}
+
+.anim-rule-slide-assign {
+  animation: mote-rule-slide-assign 3.4s var(--mote-ease) infinite;
+}
+.anim-rule-tags-pop {
+  animation: mote-rule-tags-pop 3.4s var(--mote-ease) infinite;
+}
+.anim-rule-scan-beam {
+  animation: mote-rule-scan-beam 3.2s var(--mote-ease) infinite;
+}
+.anim-rule-shield-bounce {
+  animation: mote-rule-shield-bounce 3.2s var(--mote-ease) infinite;
+}
+.anim-rule-ripple {
+  animation: mote-rule-ripple 3.2s var(--mote-ease) infinite;
+}
+.anim-rule-lines-grow {
+  transform-origin: left center;
+  animation: mote-rule-lines-grow 3.2s var(--mote-ease) infinite;
+}
+.anim-rule-upgrade-hop {
+  animation: mote-rule-upgrade-hop 3.6s var(--mote-ease) infinite;
+}
+.anim-rule-direct-zip {
+  animation: mote-rule-direct-zip 3.2s var(--mote-ease) infinite;
+}
+.anim-rule-progress {
+  transform-origin: left center;
+  animation: mote-rule-progress 4.6s linear forwards;
+}
+.anim-mini-guard {
+  animation: mote-mini-guard 2.8s var(--mote-ease) infinite;
+}
+.anim-mini-scan {
+  animation: mote-mini-scan 2.8s var(--mote-ease) infinite;
+}
+.anim-mini-suggest {
+  animation: mote-mini-suggest 3s var(--mote-ease) infinite;
+}
+.anim-mini-cluster-a {
+  animation: mote-mini-cluster-a 3.2s var(--mote-ease) infinite;
+}
+.anim-mini-cluster-b {
+  animation: mote-mini-cluster-b 3.2s var(--mote-ease) infinite;
+}
+.anim-mini-pill-pop {
+  animation: mote-mini-pill-pop 3.2s var(--mote-ease) infinite;
+}
+.anim-mini-cluster-merge {
+  animation: mote-mini-cluster-merge 3s var(--mote-ease) infinite;
+}
+.anim-mini-split-left {
+  animation: mote-mini-split-left 3.2s var(--mote-ease) infinite;
+}
+.anim-mini-split-right {
+  animation: mote-mini-split-right 3.2s var(--mote-ease) infinite;
+}
+.anim-mini-short-drop {
+  animation: mote-mini-short-drop 3s var(--mote-ease) infinite;
+}
+
 /* 严格适配 prefers-reduced-motion */
 @media (prefers-reduced-motion: reduce) {
   *,

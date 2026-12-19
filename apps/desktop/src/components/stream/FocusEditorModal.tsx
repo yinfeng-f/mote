@@ -40,6 +40,36 @@ import type { RevisionSource } from "@/types/mote";
 type FocusLayoutMode = "split" | "notes" | "generated";
 type FocusViewMode = "preview" | "edit";
 
+const FOCUS_SPLIT_STORAGE_KEY = "mote.focusSplitRatio";
+const FOCUS_SPLIT_DEFAULT_RATIO = 0.38;
+const FOCUS_SPLIT_MIN_RATIO = 0.22;
+const FOCUS_SPLIT_MAX_RATIO = 0.78;
+
+function clampSplitRatio(ratio: number): number {
+  if (!Number.isFinite(ratio)) return FOCUS_SPLIT_DEFAULT_RATIO;
+  return Math.min(FOCUS_SPLIT_MAX_RATIO, Math.max(FOCUS_SPLIT_MIN_RATIO, ratio));
+}
+
+function readInitialSplitRatio(): number {
+  try {
+    const raw = window.localStorage.getItem(FOCUS_SPLIT_STORAGE_KEY);
+    if (!raw) return FOCUS_SPLIT_DEFAULT_RATIO;
+    const parsed = Number.parseFloat(raw);
+    if (Number.isFinite(parsed)) return clampSplitRatio(parsed);
+  } catch {
+    // 忽略存储异常
+  }
+  return FOCUS_SPLIT_DEFAULT_RATIO;
+}
+
+function saveSplitRatio(ratio: number): void {
+  try {
+    window.localStorage.setItem(FOCUS_SPLIT_STORAGE_KEY, ratio.toFixed(4));
+  } catch {
+    // 忽略存储异常
+  }
+}
+
 function toggleMarkdownTaskLine(text: string, lineIndex: number, nextChecked: boolean): string {
   const lines = text.split("\n");
   if (lineIndex < 0 || lineIndex >= lines.length) return text;
@@ -156,6 +186,8 @@ export function FocusEditorModal() {
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [savingHint, setSavingHint] = useState<"idle" | "saving" | "saved">("idle");
   const [pickingAudio, setPickingAudio] = useState(false);
+  const [splitRatio, setSplitRatio] = useState<number>(readInitialSplitRatio);
+  const [resizingSplit, setResizingSplit] = useState(false);
 
   // 严格绑定草稿快照元组与双区实时引用，彻底消灭跨笔记串写与左右栏互相覆盖
   const draftRef = useRef<PendingFocusDraft | null>(null);
@@ -170,6 +202,8 @@ export function FocusEditorModal() {
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const timePopoverRef = useRef<HTMLDivElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const splitResizeCleanupRef = useRef<(() => void) | null>(null);
 
   const isDraft = !note && Boolean(draftSession);
   const sessionKey = focusModalSessionKey ?? note?.meta.id ?? draftSession?.sessionId ?? null;
@@ -386,15 +420,77 @@ export function FocusEditorModal() {
   const flushDraftSnapshotRef = useRef(flushDraftSnapshot);
   flushDraftSnapshotRef.current = flushDraftSnapshot;
 
-  // 组件卸载兜底：清理残留定时器并刷盘
+  // 组件卸载兜底：清理残留定时器、拖拽监听并刷盘
   useEffect(() => {
     return () => {
+      splitResizeCleanupRef.current?.();
+      splitResizeCleanupRef.current = null;
       if (draftRef.current) {
         void flushDraftSnapshotRef.current(draftRef.current);
         draftRef.current = null;
       }
     };
   }, []);
+
+  const handleSplitResizePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    splitResizeCleanupRef.current?.();
+
+    const container = splitContainerRef.current;
+    if (!container) return;
+
+    let latestRatio = splitRatio;
+    let rafId: number | null = null;
+
+    setResizingSplit(true);
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const flushRatio = () => {
+      rafId = null;
+      container.style.setProperty("--split-left", `${latestRatio}fr`);
+      container.style.setProperty("--split-right", `${1 - latestRatio}fr`);
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      latestRatio = clampSplitRatio((ev.clientX - rect.left - 8) / Math.max(1, rect.width - 16));
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(flushRatio);
+      }
+    };
+
+    const finish = (persist = true) => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      splitResizeCleanupRef.current = null;
+      if (persist) {
+        container.style.setProperty("--split-left", `${latestRatio}fr`);
+        container.style.setProperty("--split-right", `${1 - latestRatio}fr`);
+        setResizingSplit(false);
+        setSplitRatio(latestRatio);
+        saveSplitRatio(latestRatio);
+      }
+    };
+
+    const onPointerUp = () => finish(true);
+
+    splitResizeCleanupRef.current = () => finish(false);
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+  }, [splitRatio]);
 
   // 外部更新标题后，若当前未编辑则同步最新标题
   useEffect(() => {
@@ -1232,8 +1328,8 @@ export function FocusEditorModal() {
             {(
               [
                 { mode: "notes", label: t("focus.tabNotes") },
-                { mode: "split", label: t("focus.tabSplit") },
                 { mode: "generated", label: t("focus.tabDoc") },
+                { mode: "split", label: t("focus.tabSplit") },
               ] as const
             ).map(({ mode, label }) => {
               const active = effectiveLayout === mode;
@@ -1579,17 +1675,74 @@ export function FocusEditorModal() {
             />
           )}
 
-          {/* 主编辑区：极简无框纯纸张分栏（38:62 + 左侧吸顶独立滚动） / 仅 AI 文档 / 仅手记 */}
+          {/* 主编辑区：极简无框纯纸张分栏（支持中间拖拽调宽与左侧吸顶独立滚动） / 仅 AI 文档 / 仅手记 */}
           {isSplitView ? (
-            <div className="grid grid-cols-1 gap-8 pt-2 lg:grid-cols-[minmax(0,38fr)_minmax(0,62fr)] lg:items-start lg:gap-0">
-              {/* 左栏：我的手记（无框、大屏平滑吸顶并独立滚动，不随右侧长文滚飞） */}
-              <section className="group/pane min-w-0 lg:sticky lg:top-6 lg:max-h-[calc(100vh-116px)] lg:overflow-y-auto lg:pr-8 mote-scroll">
+            <div
+              ref={splitContainerRef}
+              style={
+                {
+                  "--split-left": `${splitRatio}fr`,
+                  "--split-right": `${1 - splitRatio}fr`,
+                } as React.CSSProperties
+              }
+              className="grid grid-cols-1 gap-8 pt-2 lg:grid-cols-[minmax(0,var(--split-left))_16px_minmax(0,var(--split-right))] lg:items-start lg:gap-0"
+            >
+              {/* 左栏：我的手记 */}
+              <section className="group/pane min-w-0 lg:sticky lg:top-6 lg:max-h-[calc(100vh-116px)] lg:overflow-y-auto lg:pr-6 mote-scroll">
                 {renderHandNotesPaneHeader()}
                 {renderHandNotesPaneBody("min-h-[52vh]", false)}
               </section>
 
-              {/* 右栏：AI 生成文档（仅一条极淡竖向中缝分隔，回归纯纸张） */}
-              <section className="group/pane min-w-0 border-t border-[var(--mote-border)]/50 pt-6 lg:border-l lg:border-t-0 lg:border-[var(--mote-border)]/55 lg:pl-9 lg:pt-0">
+              {/* 中间可拖动分栏线（仅大屏双栏显示，双击恢复默认 38:62） */}
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t("focus.splitResizeAria")}
+                aria-valuemin={Math.round(FOCUS_SPLIT_MIN_RATIO * 100)}
+                aria-valuemax={Math.round(FOCUS_SPLIT_MAX_RATIO * 100)}
+                aria-valuenow={Math.round(splitRatio * 100)}
+                tabIndex={0}
+                title={t("focus.splitResizeTooltip")}
+                onPointerDown={handleSplitResizePointerDown}
+                onDoubleClick={() => {
+                  setSplitRatio(FOCUS_SPLIT_DEFAULT_RATIO);
+                  saveSplitRatio(FOCUS_SPLIT_DEFAULT_RATIO);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                    e.preventDefault();
+                    const delta = e.key === "ArrowLeft" ? -0.02 : 0.02;
+                    setSplitRatio((prev) => {
+                      const next = clampSplitRatio(prev + delta);
+                      saveSplitRatio(next);
+                      return next;
+                    });
+                  }
+                }}
+                className="group/splitter relative hidden cursor-col-resize select-none justify-center focus:outline-none lg:flex lg:self-stretch"
+              >
+                {/* 贯穿全高的极淡竖线，悬停或拖拽时轻柔点亮 */}
+                <div
+                  className={`h-full transition-all duration-150 ${
+                    resizingSplit
+                      ? "w-[2px] bg-[var(--mote-accent)]/75"
+                      : "w-px bg-[var(--mote-border)]/60 group-hover/splitter:w-[2px] group-hover/splitter:bg-[var(--mote-accent)]/50 group-focus-visible/splitter:w-[2px] group-focus-visible/splitter:bg-[var(--mote-accent)]/65"
+                  }`}
+                />
+                {/* 随视口吸顶的微型拖动胶囊提示，悬停/拖拽时柔和浮现 */}
+                <div className="pointer-events-none absolute top-0 flex h-full items-start justify-center">
+                  <span
+                    className={`sticky top-[44vh] mt-24 h-7 w-1 rounded-full transition-opacity duration-150 ${
+                      resizingSplit
+                        ? "bg-[var(--mote-accent)] opacity-90"
+                        : "bg-[var(--mote-accent)]/60 opacity-0 group-hover/splitter:opacity-100 group-focus-visible/splitter:opacity-100"
+                    }`}
+                  />
+                </div>
+              </div>
+
+              {/* 右栏：AI 生成文档（大屏移除 border-l，由中间拖拽线承担分隔） */}
+              <section className="group/pane min-w-0 border-t border-[var(--mote-border)]/50 pt-6 lg:border-t-0 lg:pl-6 lg:pt-0">
                 {renderGeneratedPaneHeader(false)}
                 {renderGeneratedPaneBody()}
               </section>

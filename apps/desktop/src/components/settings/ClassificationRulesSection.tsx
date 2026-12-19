@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ChevronDown,
   ChevronRight,
-  Info,
   Plus,
   Shield,
   Trash2,
@@ -18,10 +17,55 @@ import type {
 } from "@/types/mote";
 import {
   SettingListCard,
-  SettingRow,
   SettingsSection,
   type CommitConfigPatch,
 } from "./SettingsShared";
+import {
+  ClassificationHowItWorksStage,
+  RuleToggleVisual,
+  type RuleToggleVisualKind,
+} from "./ClassificationRuleVisuals";
+
+function VisualSettingRow({
+  visualKind,
+  visualActive,
+  label,
+  hint,
+  children,
+  stackOnSmall = false,
+}: {
+  visualKind: RuleToggleVisualKind;
+  visualActive: boolean;
+  label: string;
+  hint?: string;
+  children: ReactNode;
+  stackOnSmall?: boolean;
+}) {
+  return (
+    <div
+      className={`flex gap-3.5 px-4 py-3 ${
+        stackOnSmall
+          ? "flex-col sm:flex-row sm:items-center sm:justify-between"
+          : "items-center justify-between"
+      }`}
+    >
+      <div className="flex min-w-0 flex-1 items-center gap-3 pr-2">
+        <RuleToggleVisual kind={visualKind} active={visualActive} />
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-medium text-[var(--mote-text)]">
+            {label}
+          </div>
+          {hint && (
+            <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
+              {hint}
+            </p>
+          )}
+        </div>
+      </div>
+      <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
 
 interface ClassificationRulesSectionProps {
   config: GlobalConfig;
@@ -258,26 +302,20 @@ export function ClassificationRulesSection({
   return (
     <SettingsSection title={t("rules.sectionTitle")}>
       <div className="space-y-4">
-        {/* 1. 简明工作原理说明 */}
-        <div className="rounded-xl border border-[var(--mote-border)] bg-[var(--mote-paper)]/65 px-4 py-3">
-          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--mote-text)]">
-            <Info className="h-3.5 w-3.5 text-[var(--mote-accent)]" />
-            <span>{t("rules.guideTitle")}</span>
-          </div>
-          <ol className="mt-2 list-decimal space-y-1 pl-4 text-[11.5px] leading-relaxed text-[var(--mote-text-secondary)]">
-            <li>{t("rules.guide1")}</li>
-            <li>{t("rules.guide2")}</li>
-            <li>{t("rules.guide3")}</li>
-            <li>{t("rules.guide4")}</li>
-            <li>{t("rules.guide5")}</li>
-          </ol>
-        </div>
+        {/* 1. 工作原理互动小剧场（替代大段说明文字） */}
+        <ClassificationHowItWorksStage />
 
-        {/* 2. 核心行为开关 */}
+        {/* 2. 核心行为开关（左侧实时微动画联动当前开/关状态） */}
         <SettingListCard>
-          <SettingRow
+          <VisualSettingRow
+            visualKind="allowModifyManual"
+            visualActive={Boolean(config.audit_allow_modify_manual)}
             label={t("rules.allowModifyManualTitle")}
-            hint={t("rules.allowModifyManualDesc")}
+            hint={
+              config.audit_allow_modify_manual
+                ? t("rules.allowModifyManualOnDesc")
+                : t("rules.allowModifyManualOffDesc")
+            }
           >
             <ToggleSwitch
               checked={Boolean(config.audit_allow_modify_manual)}
@@ -287,11 +325,17 @@ export function ClassificationRulesSection({
                 })
               }
             />
-          </SettingRow>
+          </VisualSettingRow>
 
-          <SettingRow
+          <VisualSettingRow
+            visualKind="treatImportedAsManual"
+            visualActive={Boolean(config.audit_treat_imported_as_manual)}
             label={t("rules.treatImportedAsManualTitle")}
-            hint={t("rules.treatImportedAsManualDesc")}
+            hint={
+              config.audit_treat_imported_as_manual
+                ? t("rules.treatImportedAsManualOnDesc")
+                : t("rules.treatImportedAsManualOffDesc")
+            }
           >
             <ToggleSwitch
               checked={Boolean(config.audit_treat_imported_as_manual)}
@@ -302,11 +346,17 @@ export function ClassificationRulesSection({
                 })
               }
             />
-          </SettingRow>
+          </VisualSettingRow>
 
-          <SettingRow
+          <VisualSettingRow
+            visualKind="autoCreateStream"
+            visualActive={config.auto_create_stream_enabled ?? true}
             label={t("rules.autoCreateStreamTitle")}
-            hint={t("rules.autoCreateStreamDesc")}
+            hint={
+              config.auto_create_stream_enabled ?? true
+                ? t("rules.autoCreateStreamOnDesc")
+                : t("rules.autoCreateStreamOffDesc")
+            }
           >
             <ToggleSwitch
               checked={config.auto_create_stream_enabled ?? true}
@@ -318,11 +368,17 @@ export function ClassificationRulesSection({
                 })
               }
             />
-          </SettingRow>
+          </VisualSettingRow>
 
-          <SettingRow
+          <VisualSettingRow
+            visualKind="splitMixed"
+            visualActive={config.audit_split_mixed_streams ?? true}
             label={t("rules.splitMixedTitle")}
-            hint={t("rules.splitMixedDesc")}
+            hint={
+              config.audit_split_mixed_streams ?? true
+                ? t("rules.splitMixedOnDesc")
+                : t("rules.splitMixedOffDesc")
+            }
           >
             <ToggleSwitch
               checked={config.audit_split_mixed_streams ?? true}
@@ -334,11 +390,17 @@ export function ClassificationRulesSection({
                 })
               }
             />
-          </SettingRow>
+          </VisualSettingRow>
 
-          <SettingRow
+          <VisualSettingRow
+            visualKind="shortFallback"
+            visualActive={shortMode !== "uncategorized"}
             label={t("rules.shortFallbackTitle")}
-            hint={t("rules.shortFallbackDesc")}
+            hint={
+              shortMode !== "uncategorized"
+                ? t("rules.shortFallbackQuickDesc")
+                : t("rules.shortFallbackAllDesc")
+            }
             stackOnSmall
           >
             <div className="inline-flex rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] p-0.5 text-[11.5px]">
@@ -369,7 +431,7 @@ export function ClassificationRulesSection({
                 {t("rules.shortFallbackUncategorized")}
               </button>
             </div>
-          </SettingRow>
+          </VisualSettingRow>
         </SettingListCard>
 
         {/* 3. 瀑布流说明 & 按流标记手动来源 */}

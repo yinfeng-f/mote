@@ -425,10 +425,11 @@ export const Sidebar = React.memo(function Sidebar() {
             type="button"
             onClick={() => {
               if (view.kind === "all") {
+                if (settingsOpen) {
+                  closeSettings();
+                }
                 if (lensActive) {
                   void clearLens();
-                } else if (settingsOpen) {
-                  closeSettings();
                 }
               } else {
                 void setView({ kind: "all" }, { ...EMPTY_LENS });
