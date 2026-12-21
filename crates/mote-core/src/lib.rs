@@ -8,6 +8,7 @@ pub mod frontmatter;
 pub mod history;
 pub mod import;
 pub mod index;
+pub mod insights;
 pub mod learning;
 pub mod llm;
 pub mod local_asr;
@@ -54,6 +55,16 @@ pub use import::ExtractedDirClues;
 pub use index::{
     new_shared_vector_cache, AuditNoteRow, IndexDb, NoteTopicBatchUpdate, SharedVectorCache,
     VectorMatrixCache,
+};
+pub use insights::{
+    build_document_question_insights, build_evidence_bundles, compute_insights_content_hash,
+    extract_analysis_target, extract_document_questions, insert_insight_answer_into_body,
+    insights_dir, load_question_insights, parse_extracted_questions_json,
+    parse_synthesized_answers_json, purge_question_insights, retrieve_evidence_plans,
+    save_question_insights, synthesize_question_answers, update_question_insight_decision,
+    DocumentQuestionInsights, ExtractedQuestion, InsightAnswerStatus, InsightCitation,
+    InsightDecision, QuestionEvidenceBundle, QuestionInsightItem, QuestionInsightsSnapshot,
+    QuestionRetrievalPlan, RetrievedEvidence, MAX_EVIDENCE_PER_QUESTION, MAX_EXTRACTED_QUESTIONS,
 };
 pub use learning::{
     build_learned_preferences_prompt, clear_learned_preferences, confirm_learned_preference,

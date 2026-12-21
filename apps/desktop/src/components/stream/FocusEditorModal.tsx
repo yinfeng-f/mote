@@ -18,10 +18,12 @@ import {
   FileText,
   Loader2,
   History,
+  HelpCircle,
   Eye,
   Pencil,
 } from "lucide-react";
 import { MoteEditor } from "@/components/editor/MoteEditor";
+import { QuestionInsightsModal } from "@/components/overlays/QuestionInsightsModal";
 import { SafeMarkdownPreview } from "@/components/stream/SafeMarkdownPreview";
 import { CardVoiceBar } from "@/components/voice/CardVoiceBar";
 import { useMoteStore } from "@/store/useMoteStore";
@@ -35,7 +37,7 @@ import {
   type DocxExportScope,
 } from "@/lib/noteSections";
 import { moteApi } from "@/lib/moteApi";
-import type { RevisionSource } from "@/types/mote";
+import type { Note, RevisionSource } from "@/types/mote";
 
 type FocusLayoutMode = "split" | "notes" | "generated";
 type FocusViewMode = "preview" | "edit";
@@ -94,6 +96,18 @@ interface PendingFocusDraft {
 
 function hasMeaningfulDraftContent(body: string, title: string | null): boolean {
   return Boolean(body.trim() || (title ?? "").trim());
+}
+
+/** 解析放大专注视图顶栏应当展示的标题（与卡片列表显示规则一致，AI/自动标题同样带入，仅跳过占位与单行纯正文重复） */
+function resolveFocusDisplayTitle(note: Note): string {
+  const title = (note.meta.title ?? "").trim();
+  if (!title || title === "无标题笔记" || title === "无标题") {
+    return "";
+  }
+  if (note.meta.title_source === "auto" && title === note.body.trim()) {
+    return "";
+  }
+  return title;
 }
 
 const isMacPlatform =
@@ -165,8 +179,11 @@ export function FocusEditorModal() {
   const restoreNoteById = useMoteStore((s) => s.restoreNoteById);
   const purgeNoteById = useMoteStore((s) => s.purgeNoteById);
   const openHistoryDrawer = useMoteStore((s) => s.openHistoryDrawer);
+  const openFocusModal = useMoteStore((s) => s.openFocusModal);
+  const [questionInsightsOpen, setQuestionInsightsOpen] = useState(false);
   const showNotice = useMoteStore((s) => s.showNotice);
 
+  const [stateSessionKey, setStateSessionKey] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
   const [handNotes, setHandNotes] = useState("");
   const [generatedDoc, setGeneratedDoc] = useState<string | null>(null);
@@ -338,6 +355,8 @@ export function FocusEditorModal() {
         void flushDraftSnapshot(draftRef.current);
         draftRef.current = null;
       }
+      setStateSessionKey(null);
+      setQuestionInsightsOpen(false);
       return;
     }
 
@@ -346,9 +365,10 @@ export function FocusEditorModal() {
       useMoteStore.getState().focusBodySyncEvent?.nonce ?? 0;
 
     if (note) {
-      const nextTitle = note.meta.title_source === "user" ? note.meta.title : null;
+      const nextUserTitle = note.meta.title_source === "user" ? note.meta.title : null;
+      const displayTitle = resolveFocusDisplayTitle(note);
       const parsed = parseNoteSections(note.body);
-      setTitleDraft(nextTitle ?? "");
+      setTitleDraft(displayTitle);
       handNotesRef.current = parsed.handNotes;
       generatedDocRef.current = parsed.hasGenerated ? parsed.generatedDoc : null;
       setHandNotes(parsed.handNotes);
@@ -367,12 +387,13 @@ export function FocusEditorModal() {
         noteId: note.meta.id,
         draftSessionId: null,
         body: note.body,
-        title: nextTitle,
+        title: nextUserTitle,
         topics: note.meta.topics,
         topicsLocked: note.meta.topics_locked,
         dirty: false,
         isTrash,
       };
+      setLocalSyncNonce((n) => n + 1);
     } else if (draftSession) {
       setTitleDraft("");
       handNotesRef.current = "";
@@ -394,6 +415,8 @@ export function FocusEditorModal() {
       };
     }
 
+    setStateSessionKey(sessionKey);
+    setQuestionInsightsOpen(false);
     setConfirmPurge(false);
     setConfirmDeletePane(null);
     setDeletingPane(null);
@@ -492,15 +515,14 @@ export function FocusEditorModal() {
     window.addEventListener("pointercancel", onPointerUp);
   }, [splitRatio]);
 
-  // 外部更新标题后，若当前未编辑则同步最新标题
+  // 外部更新标题后，若当前未编辑则同步最新标题（同时保留 user/ai/auto 原来源，避免误锁）
   useEffect(() => {
     if (!note || draftRef.current?.dirty) return;
-    const synced = note.meta.title_source === "user" ? note.meta.title : "";
-    setTitleDraft(synced);
+    setTitleDraft(resolveFocusDisplayTitle(note));
     if (draftRef.current && draftRef.current.noteId === note.meta.id) {
       draftRef.current.title = note.meta.title_source === "user" ? note.meta.title : null;
     }
-  }, [note?.meta.id, note?.meta.title, note?.meta.title_source]);
+  }, [note?.meta.id, note?.meta.title, note?.meta.title_source, note?.body]);
 
   // 开始流式生成文档且已有手记时，自动切入左右分栏，左侧手记稳如泰山不被顶跑
   useEffect(() => {
@@ -830,9 +852,40 @@ export function FocusEditorModal() {
     ]),
   );
 
-  const hasGeneratedSection = generatedDoc !== null;
-  const hasGeneratedContent = Boolean(generatedDoc && generatedDoc.trim().length > 0);
-  const hasHandContent = handNotes.trim().length > 0;
+  // 会话首帧同步派生当前笔记内容，彻底避免 MoteEditor 首帧拿到空串/旧笔记内容且抢先聚焦后吞掉正文
+  const isSessionTransition = stateSessionKey !== sessionKey;
+  const transitionParsed = isSessionTransition && note ? parseNoteSections(note.body) : null;
+  const activeTitleDraft = isSessionTransition
+    ? note
+      ? resolveFocusDisplayTitle(note)
+      : ""
+    : titleDraft;
+  const activeHandNotes = isSessionTransition
+    ? transitionParsed
+      ? transitionParsed.handNotes
+      : ""
+    : handNotes;
+  const activeGeneratedDoc = isSessionTransition
+    ? transitionParsed && transitionParsed.hasGenerated
+      ? transitionParsed.generatedDoc
+      : null
+    : generatedDoc;
+  const activeLayoutMode: FocusLayoutMode = isSessionTransition
+    ? transitionParsed?.hasGenerated && transitionParsed.hasHandNotes
+      ? "split"
+      : transitionParsed?.hasGenerated
+        ? "generated"
+        : "notes"
+    : layoutMode;
+  const activeViewMode: FocusViewMode = isSessionTransition
+    ? isTrash
+      ? "preview"
+      : "edit"
+    : viewMode;
+
+  const hasGeneratedSection = activeGeneratedDoc !== null;
+  const hasGeneratedContent = Boolean(activeGeneratedDoc && activeGeneratedDoc.trim().length > 0);
+  const hasHandContent = activeHandNotes.trim().length > 0;
   const hasBothSections = hasGeneratedContent && hasHandContent;
   const isOrganizing = Boolean(currentNoteId && organizingNoteId === currentNoteId);
   const isRecordingThis = Boolean(currentNoteId && activeRecording?.note_id === currentNoteId);
@@ -846,9 +899,9 @@ export function FocusEditorModal() {
 
   // 是否展示左右分栏视图（双区同时存在 / 正在流式生成且有手记 / 用户主动点「补充手记」进入分栏）
   const showDualControls = hasGeneratedSection || isGeneratingThis;
-  const effectiveLayout: FocusLayoutMode = !showDualControls ? "notes" : layoutMode;
+  const effectiveLayout: FocusLayoutMode = !showDualControls ? "notes" : activeLayoutMode;
   const isSplitView = effectiveLayout === "split";
-  const isPreviewMode = isTrash || viewMode === "preview";
+  const isPreviewMode = isTrash || activeViewMode === "preview";
   const combinedSyncNonce = localSyncNonce;
 
   const applyDraftOrNoteTopics = async (nextTopics: string[], nextLocked: boolean) => {
@@ -1200,9 +1253,9 @@ export function FocusEditorModal() {
             title={isTrash ? undefined : t("focus.doubleClickToEdit")}
             className="min-h-[52vh] cursor-text"
           >
-            {generatedDoc && generatedDoc.trim() ? (
+            {activeGeneratedDoc && activeGeneratedDoc.trim() ? (
               <SafeMarkdownPreview
-                body={generatedDoc}
+                body={activeGeneratedDoc}
                 vaultPath={vaultPath}
                 noteId={currentNoteId ?? undefined}
                 readOnly={isTrash}
@@ -1229,7 +1282,7 @@ export function FocusEditorModal() {
               noteId={currentNoteId ?? ""}
               editorSessionKey={`${sessionKey}:generated`}
               ensureNoteId={ensureNoteIdForAsset}
-              initialBody={generatedDoc ?? ""}
+              initialBody={activeGeneratedDoc ?? ""}
               vaultPath={vaultPath}
               readOnly={isTrash}
               focusNonce={effectiveLayout === "generated" ? 1 : 0}
@@ -1251,9 +1304,9 @@ export function FocusEditorModal() {
           title={isTrash ? undefined : t("focus.doubleClickToEdit")}
           className={`${minHeightClass} cursor-text`}
         >
-          {handNotes.trim() ? (
+          {activeHandNotes.trim() ? (
             <SafeMarkdownPreview
-              body={handNotes}
+              body={activeHandNotes}
               vaultPath={vaultPath}
               noteId={currentNoteId ?? undefined}
               readOnly={isTrash}
@@ -1281,7 +1334,7 @@ export function FocusEditorModal() {
             noteId={currentNoteId ?? ""}
             editorSessionKey={`${sessionKey}:notes`}
             ensureNoteId={ensureNoteIdForAsset}
-            initialBody={handNotes}
+            initialBody={activeHandNotes}
             vaultPath={vaultPath}
             readOnly={isTrash}
             focusNonce={autoFocus ? 1 : 0}
@@ -1497,6 +1550,31 @@ export function FocusEditorModal() {
                 <Sparkles className={`h-3.5 w-3.5 ${isOrganizing ? "anim-breathe" : ""}`} />
               </button>
 
+              {currentNoteId && (
+                <button
+                  type="button"
+                  title={t("focus.questionInsightsTooltip")}
+                  aria-label={t("focus.questionInsightsTooltip")}
+                  onClick={() => {
+                    void (async () => {
+                      const bodyNow = composeNoteBody(
+                        handNotesRef.current,
+                        generatedDocRef.current,
+                      ).trim();
+                      if (!bodyNow) {
+                        showNotice(t("insights.emptyDocNotice"));
+                        return;
+                      }
+                      await flushSave();
+                      setQuestionInsightsOpen(true);
+                    })();
+                  }}
+                  className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-accent)]"
+                >
+                  <HelpCircle className="h-3.5 w-3.5" />
+                </button>
+              )}
+
               <button
                 type="button"
                 title={t("focus.splitTooltip")}
@@ -1643,7 +1721,7 @@ export function FocusEditorModal() {
           <input
             type="text"
             readOnly={isTrash}
-            value={titleDraft}
+            value={activeTitleDraft}
             onChange={(e) => {
               const val = e.target.value;
               setTitleDraft(val);
@@ -1924,6 +2002,17 @@ export function FocusEditorModal() {
           )}
         </div>
       </footer>
+
+      {questionInsightsOpen && currentNoteId && (
+        <QuestionInsightsModal
+          noteId={currentNoteId}
+          onClose={() => setQuestionInsightsOpen(false)}
+          onOpenSourceNote={(sourceId) => {
+            setQuestionInsightsOpen(false);
+            void flushSave().then(() => openFocusModal(sourceId));
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -626,6 +626,11 @@ interface MoteStoreState {
     revisionId: number,
     restoreTarget?: "before" | "after",
   ) => Promise<Note | null>;
+  adoptQuestionInsights: (
+    noteId: string,
+    itemIds: string[],
+    prefixLabel?: string | null,
+  ) => Promise<import("@/types/mote").AdoptQuestionInsightsResult | null>;
   updateCardMeta: (
     id: string,
     patch: {
@@ -4953,6 +4958,58 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       });
       get().showNotice(translate("history.restoredToast"));
       return updated;
+    } catch (err) {
+      get().showNotice(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  },
+
+  async adoptQuestionInsights(noteId, itemIds, prefixLabel) {
+    try {
+      pendingDraftByNote.delete(noteId);
+      await (saveChainByNote.get(noteId) ?? Promise.resolve()).catch(() => {});
+      pendingDraftByNote.delete(noteId);
+
+      markSelfMutation(1500);
+      const res = await moteApi.adoptNoteQuestionInsights(
+        noteId,
+        itemIds,
+        prefixLabel,
+      );
+      if (res.applied_count > 0) {
+        const updated = res.note;
+        const summary = noteToSummary(updated.meta);
+        const nextNonce = ++focusBodySyncSeq;
+        set((s) => {
+          const prev = s.cardsById[noteId];
+          return {
+            cardsById: prev
+              ? {
+                  ...s.cardsById,
+                  [noteId]: {
+                    ...prev,
+                    note: summary,
+                    body: updated.body,
+                    last_touched_at: updated.meta.updated_at,
+                    patina_level: 0,
+                  },
+                }
+              : s.cardsById,
+            focusModalNote:
+              s.focusModalNote?.meta.id === noteId ? updated : s.focusModalNote,
+            focusBodySyncEvent: {
+              noteId,
+              nonce: nextNonce,
+              source: "restore",
+            },
+            recentNotes: upsertRecentList(s.recentNotes, summary),
+          };
+        });
+        get().showNotice(
+          translate("insights.adoptedToast", { count: res.applied_count }),
+        );
+      }
+      return res;
     } catch (err) {
       get().showNotice(err instanceof Error ? err.message : String(err));
       return null;

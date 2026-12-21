@@ -977,3 +977,53 @@ export interface NoteRevisionDetail {
   before_body: string;
   after_body: string;
 }
+
+export type InsightAnswerStatus = "answered" | "reference" | "not_found";
+export type InsightDecision = "pending" | "accepted" | "ignored";
+
+export interface InsightCitation {
+  note_id: string;
+  title: string;
+  topics: string[];
+  updated_at: string;
+  snippet: string;
+  source_kind: string;
+  heading_path?: string | null;
+}
+
+export interface QuestionInsightItem {
+  id: string;
+  question: string;
+  original_excerpt: string;
+  section_heading?: string | null;
+  status: InsightAnswerStatus;
+  answer: string;
+  citations: InsightCitation[];
+  decision: InsightDecision;
+}
+
+export interface DocumentQuestionInsights {
+  note_id: string;
+  content_hash: string;
+  analyzed_at: string;
+  total_questions: number;
+  answered_count: number;
+  items: QuestionInsightItem[];
+}
+
+export interface QuestionInsightsSnapshot {
+  insights: DocumentQuestionInsights | null;
+  is_stale: boolean;
+}
+
+export interface QuestionInsightsProgressEvent {
+  note_id: string;
+  stage: "extracting" | "searching" | "synthesizing" | "done" | string;
+  total_questions?: number | null;
+}
+
+export interface AdoptQuestionInsightsResult {
+  note: Note;
+  insights: DocumentQuestionInsights;
+  applied_count: number;
+}

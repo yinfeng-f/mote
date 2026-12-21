@@ -8,6 +8,12 @@ use base64::Engine as _;
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 use mote_core::config::{expand_tilde, merge_hotwords, AsrPreset, WritingStyle};
 use mote_core::frontmatter::{fallback_meta_from_raw, parse_note_file, validate_note_id};
+use mote_core::insights::{
+    self, build_document_question_insights, build_evidence_bundles, compute_insights_content_hash,
+    extract_analysis_target, extract_document_questions, insert_insight_answer_into_body,
+    retrieve_evidence_plans, synthesize_question_answers, DocumentQuestionInsights,
+    InsightAnswerStatus, InsightDecision, QuestionInsightsSnapshot,
+};
 use mote_core::learning::{self, DraftSnapshot, LearnedPreference};
 use mote_core::local_asr::{
     parse_transcript_markdown, AsrConnectionTestResult, AsrModelStatus, AsrPresetsSnapshot,
@@ -4351,6 +4357,332 @@ pub async fn clear_learned_preferences(state: State<'_, AppState>) -> Result<(),
     })
     .await
     .map_err(|e| format!("清空写作习惯异常: {}", e))?
+}
+
+// ============================================================================
+// 文档疑问联想（跨笔记库检索历史参考答复 + 证据链 + 问题下一行精准回填）
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuestionInsightsProgressEvent {
+    pub note_id: String,
+    /// "extracting" | "searching" | "synthesizing" | "done"
+    pub stage: String,
+    pub total_questions: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AdoptQuestionInsightsResult {
+    pub note: Note,
+    pub insights: DocumentQuestionInsights,
+    pub applied_count: usize,
+}
+
+fn emit_question_insights_progress(
+    app: &AppHandle,
+    note_id: &str,
+    stage: &str,
+    total_questions: Option<usize>,
+) {
+    let _ = app.emit(
+        "question-insights-progress",
+        QuestionInsightsProgressEvent {
+            note_id: note_id.to_string(),
+            stage: stage.to_string(),
+            total_questions,
+        },
+    );
+}
+
+#[tauri::command]
+pub async fn get_note_question_insights(
+    state: State<'_, AppState>,
+    note_id: String,
+) -> Result<QuestionInsightsSnapshot, String> {
+    let (vault_path, _config) = state.snapshot_vault_and_config()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let note = read_note_lockfree(&vault_path, &note_id, false)?;
+        let current_hash = compute_insights_content_hash(&note.meta.title, &note.body);
+        let cached = insights::load_question_insights(&vault_path, &note_id).map_err(map_err)?;
+        let is_stale = cached
+            .as_ref()
+            .map(|c| c.content_hash != current_hash)
+            .unwrap_or(false);
+        Ok::<_, String>(QuestionInsightsSnapshot {
+            insights: cached,
+            is_stale,
+        })
+    })
+    .await
+    .map_err(|e| format!("读取文档疑问联想缓存异常: {}", e))?
+}
+
+#[tauri::command]
+pub async fn analyze_note_question_insights(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    force: Option<bool>,
+) -> Result<DocumentQuestionInsights, String> {
+    let (vault_path, config, embedder, reranker, read_pool) = state.snapshot_ask_context()?;
+    let is_recording = state.is_recording_active();
+    let asr_manager = state.asr_manager().ok();
+    let force_refresh = force.unwrap_or(false);
+
+    if !config.has_llm_config() {
+        return Err(
+            "尚未配置 LLM API，请前往「设置 → 归类与 AI」配置 Base URL 与模型后再使用文档疑问联想"
+                .to_string(),
+        );
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let note = read_note_lockfree(&vault_path, &note_id, false)?;
+        let (target_text, _from_summary) = extract_analysis_target(&note.body);
+        if target_text.chars().count() < 15 {
+            let empty =
+                build_document_question_insights(&note_id, &note.meta.title, &note.body, Vec::new());
+            let _ = insights::save_question_insights(&vault_path, &empty);
+            emit_question_insights_progress(&app, &note_id, "done", Some(0));
+            return Ok(empty);
+        }
+
+        let current_hash = compute_insights_content_hash(&note.meta.title, &note.body);
+        if !force_refresh {
+            if let Ok(Some(cached)) = insights::load_question_insights(&vault_path, &note_id) {
+                if cached.content_hash == current_hash {
+                    emit_question_insights_progress(
+                        &app,
+                        &note_id,
+                        "done",
+                        Some(cached.total_questions),
+                    );
+                    return Ok(cached);
+                }
+            }
+        }
+
+        let llm_client = LlmClient::from_config(&config).ok_or_else(|| {
+            "尚未配置 LLM API，请前往「设置 → 归类与 AI」配置后再试".to_string()
+        })?;
+
+        // Step 1: 语义抽取文档中真实提及的疑问
+        emit_question_insights_progress(&app, &note_id, "extracting", None);
+        let extracted =
+            extract_document_questions(&llm_client, &note.meta.title, &target_text)
+                .map_err(map_err)?;
+
+        if extracted.is_empty() {
+            let empty =
+                build_document_question_insights(&note_id, &note.meta.title, &note.body, Vec::new());
+            insights::save_question_insights(&vault_path, &empty).map_err(map_err)?;
+            emit_question_insights_progress(&app, &note_id, "done", Some(0));
+            return Ok(empty);
+        }
+
+        // Step 2: 全库跨流混合检索 + 三模型内存协调精排（排除当前笔记自身）
+        emit_question_insights_progress(&app, &note_id, "searching", Some(extracted.len()));
+
+        let hw = detect_system_hardware(&vault_path);
+        let policy = decide_rerank_execution_policy(
+            is_recording,
+            hw.available_memory_gb,
+            reranker.is_local_onnx(),
+        );
+        if policy.unload_idle_asr_before {
+            if let Some(ref asr) = asr_manager {
+                asr.force_unload();
+            }
+        }
+
+        let recall_limit = policy.coarse_top_k.min(18);
+        let note_id_for_search = note_id.clone();
+        let plans = read_pool.with_conn(|db| {
+            retrieve_evidence_plans(
+                db,
+                &note_id_for_search,
+                &extracted,
+                embedder.as_ref(),
+                recall_limit,
+            )
+            .map_err(map_err)
+        })?;
+
+        if policy.unload_embedder_before_rerank {
+            embedder.force_unload();
+        }
+
+        let effective_reranker: Arc<dyn Reranker> = match policy.mode {
+            RerankExecutionMode::DegradeToFallback => resolve_degraded_reranker(&config),
+            _ => Arc::clone(&reranker),
+        };
+        let mut unload_guard =
+            RerankerUnloadGuard::new(Arc::clone(&effective_reranker), policy.unload_reranker_after);
+
+        let rerank_opts = RerankOptions {
+            top_k: None,
+            max_threads: policy.max_threads,
+            batch_size: None,
+        };
+        let vault_for_read = vault_path.clone();
+        let read_note_content = move |nid: &str| -> Option<(String, String)> {
+            let n = read_note_lockfree(&vault_for_read, nid, false).ok()?;
+            let mut transcripts = Vec::new();
+            for rec in &n.meta.recordings {
+                if let Ok(t_path) =
+                    resolve_recording_abs_path(&vault_for_read, &rec.transcript_rel_path)
+                {
+                    if let Ok(raw) = fs::read_to_string(&t_path) {
+                        if !raw.trim().is_empty() {
+                            transcripts.push(raw);
+                        }
+                    }
+                }
+            }
+            Some((n.body, transcripts.join("\n\n")))
+        };
+
+        let bundles = build_evidence_bundles(
+            plans,
+            effective_reranker.as_ref(),
+            &rerank_opts,
+            read_note_content,
+        )
+        .map_err(map_err)?;
+        unload_guard.unload_now();
+
+        // Step 3: 批量带证核验与参考答复合成
+        emit_question_insights_progress(&app, &note_id, "synthesizing", Some(extracted.len()));
+        let items =
+            synthesize_question_answers(&llm_client, &note.meta.title, &bundles).map_err(map_err)?;
+
+        let result = build_document_question_insights(&note_id, &note.meta.title, &note.body, items);
+        insights::save_question_insights(&vault_path, &result).map_err(map_err)?;
+        emit_question_insights_progress(&app, &note_id, "done", Some(result.total_questions));
+
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("文档疑问联想任务异常: {}", e))?
+}
+
+#[tauri::command]
+pub async fn adopt_note_question_insights(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    note_id: String,
+    item_ids: Vec<String>,
+    prefix_label: Option<String>,
+) -> Result<AdoptQuestionInsightsResult, String> {
+    if item_ids.is_empty() {
+        return Err("请选择至少一条需要采纳的参考答复".to_string());
+    }
+    let label = prefix_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("参考答复")
+        .to_string();
+
+    let history = state.history.clone();
+    let note_id_write = note_id.clone();
+
+    let (updated_note, updated_insights, applied_count) = run_with_runtime(&state, move |rt| {
+        let mut cached = insights::load_question_insights(&rt.vault_path, &note_id_write)
+            .map_err(map_err)?
+            .ok_or_else(|| "未找到该文档的疑问联想记录，请重新分析".to_string())?;
+
+        let latest = rt.vault.get_note(&note_id_write).map_err(map_err)?;
+        let before_title = latest.meta.title.clone();
+        let before_body = latest.body.clone();
+        let mut working_body = before_body.clone();
+
+        let id_set: std::collections::HashSet<String> = item_ids.into_iter().collect();
+        let mut applied_count = 0usize;
+
+        for item in &mut cached.items {
+            if !id_set.contains(&item.id) {
+                continue;
+            }
+            if item.status == InsightAnswerStatus::NotFound || item.answer.trim().is_empty() {
+                continue;
+            }
+            let (next_body, inserted) =
+                insert_insight_answer_into_body(&working_body, item, &label);
+            if inserted {
+                working_body = next_body;
+                applied_count += 1;
+            }
+            item.decision = InsightDecision::Accepted;
+        }
+
+        let final_note = if applied_count > 0 && working_body != before_body {
+            let saved = rt
+                .vault
+                .update_note_content(&note_id_write, working_body, None, None)
+                .map_err(map_err)?;
+            history.record(
+                rt.vault_path.clone(),
+                mote_core::RecordRevisionInput {
+                    note_id: saved.meta.id.clone(),
+                    note_title: saved.meta.title.clone(),
+                    primary_topic: saved.meta.topics.first().cloned().unwrap_or_default(),
+                    source: mote_core::RevisionSource::AiGenerate,
+                    detail: format!("采纳 {} 条疑问参考答复", applied_count),
+                    before_title,
+                    after_title: saved.meta.title.clone(),
+                    before_body,
+                    after_body: saved.body.clone(),
+                    timestamp: None,
+                },
+            );
+            saved
+        } else {
+            latest
+        };
+
+        // 同步刷新缓存内容哈希，避免采纳自身修改导致缓存立即显示过期
+        cached.content_hash =
+            compute_insights_content_hash(&final_note.meta.title, &final_note.body);
+        insights::save_question_insights(&rt.vault_path, &cached).map_err(map_err)?;
+
+        Ok::<_, String>((final_note, cached, applied_count))
+    })
+    .await?;
+
+    if applied_count > 0 {
+        emit_vault_changed(
+            &app,
+            vec![updated_note.path.to_string_lossy().to_string()],
+            Some(&updated_note.meta.id),
+        );
+    }
+
+    Ok(AdoptQuestionInsightsResult {
+        note: updated_note,
+        insights: updated_insights,
+        applied_count,
+    })
+}
+
+#[tauri::command]
+pub async fn dismiss_note_question_insight(
+    state: State<'_, AppState>,
+    note_id: String,
+    item_id: String,
+) -> Result<DocumentQuestionInsights, String> {
+    let (vault_path, _config) = state.snapshot_vault_and_config()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        insights::update_question_insight_decision(
+            &vault_path,
+            &note_id,
+            &item_id,
+            InsightDecision::Ignored,
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("更新疑问处置状态异常: {}", e))?
 }
 
 // ============================================================================

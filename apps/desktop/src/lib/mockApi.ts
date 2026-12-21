@@ -8,12 +8,15 @@ import {
 import { stripMarkdownPreview } from "@/lib/ime";
 import type {
   ActiveRecordingState,
+  AdoptQuestionInsightsResult,
   AppInfoDto,
   ApplyAuditNoteChange,
   ApplyAuditResult,
   AppStateDto,
   AskNotesResponse,
   AskNotesStageEvent,
+  DocumentQuestionInsights,
+  QuestionInsightsSnapshot,
   AsrConnectionTestResult,
   AsrDownloadAndCheckResult,
   AsrDownloadProgress,
@@ -3008,6 +3011,71 @@ export const mockApi = {
 
   async clearLearnedPreferences(): Promise<void> {
     mockLearnedPreferences = [];
+  },
+
+  async getNoteQuestionInsights(
+    _noteId: string,
+  ): Promise<QuestionInsightsSnapshot> {
+    return { insights: null, is_stale: false };
+  },
+
+  async analyzeNoteQuestionInsights(
+    noteId: string,
+    _force = false,
+  ): Promise<DocumentQuestionInsights> {
+    emitMockEvent("question-insights-progress", {
+      note_id: noteId,
+      stage: "extracting",
+      total_questions: null,
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    emitMockEvent("question-insights-progress", {
+      note_id: noteId,
+      stage: "done",
+      total_questions: 0,
+    });
+    return {
+      note_id: noteId,
+      content_hash: "mock",
+      analyzed_at: new Date().toISOString(),
+      total_questions: 0,
+      answered_count: 0,
+      items: [],
+    };
+  },
+
+  async adoptNoteQuestionInsights(
+    noteId: string,
+    _itemIds: string[],
+    _prefixLabel?: string | null,
+  ): Promise<AdoptQuestionInsightsResult> {
+    const note = mockNotes.find((n) => n.meta.id === noteId) ?? mockNotes[0];
+    return {
+      note,
+      insights: {
+        note_id: noteId,
+        content_hash: "mock",
+        analyzed_at: new Date().toISOString(),
+        total_questions: 0,
+        answered_count: 0,
+        items: [],
+      },
+      applied_count: 0,
+    };
+  },
+
+  async dismissNoteQuestionInsight(
+    noteId: string,
+    _itemId: string,
+  ): Promise<DocumentQuestionInsights> {
+    return {
+      note_id: noteId,
+      content_hash: "mock",
+      analyzed_at: new Date().toISOString(),
+      total_questions: 0,
+      answered_count: 0,
+      items: [],
+    };
   },
 
   async getAppInfo(): Promise<AppInfoDto> {

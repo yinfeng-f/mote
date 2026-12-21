@@ -2,12 +2,16 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveRecordingState,
+  AdoptQuestionInsightsResult,
   AppInfoDto,
   ApplyAuditNoteChange,
   ApplyAuditResult,
   AppStateDto,
   AskNotesResponse,
   AskNotesStageEvent,
+  DocumentQuestionInsights,
+  QuestionInsightsProgressEvent,
+  QuestionInsightsSnapshot,
   AsrConnectionTestResult,
   AsrDownloadAndCheckResult,
   AsrModelStatus,
@@ -1297,6 +1301,77 @@ export const moteApi = {
       return;
     }
     await (await getMockApi()).clearLearnedPreferences();
+  },
+
+  async getNoteQuestionInsights(
+    noteId: string,
+  ): Promise<QuestionInsightsSnapshot> {
+    if (isTauriEnv()) {
+      return invoke<QuestionInsightsSnapshot>("get_note_question_insights", {
+        noteId,
+      });
+    }
+    return (await getMockApi()).getNoteQuestionInsights(noteId);
+  },
+
+  async analyzeNoteQuestionInsights(
+    noteId: string,
+    force = false,
+  ): Promise<DocumentQuestionInsights> {
+    if (isTauriEnv()) {
+      return invoke<DocumentQuestionInsights>(
+        "analyze_note_question_insights",
+        {
+          noteId,
+          force,
+        },
+      );
+    }
+    return (await getMockApi()).analyzeNoteQuestionInsights(noteId, force);
+  },
+
+  async adoptNoteQuestionInsights(
+    noteId: string,
+    itemIds: string[],
+    prefixLabel?: string | null,
+  ): Promise<AdoptQuestionInsightsResult> {
+    if (isTauriEnv()) {
+      return invoke<AdoptQuestionInsightsResult>(
+        "adopt_note_question_insights",
+        {
+          noteId,
+          itemIds,
+          prefixLabel: prefixLabel ?? null,
+        },
+      );
+    }
+    return (await getMockApi()).adoptNoteQuestionInsights(
+      noteId,
+      itemIds,
+      prefixLabel,
+    );
+  },
+
+  async dismissNoteQuestionInsight(
+    noteId: string,
+    itemId: string,
+  ): Promise<DocumentQuestionInsights> {
+    if (isTauriEnv()) {
+      return invoke<DocumentQuestionInsights>("dismiss_note_question_insight", {
+        noteId,
+        itemId,
+      });
+    }
+    return (await getMockApi()).dismissNoteQuestionInsight(noteId, itemId);
+  },
+
+  onQuestionInsightsProgress(
+    cb: (payload: QuestionInsightsProgressEvent) => void,
+  ): () => void {
+    return subscribeEvent<QuestionInsightsProgressEvent>(
+      "question-insights-progress",
+      cb,
+    );
   },
 
   async getAppInfo(): Promise<AppInfoDto> {
