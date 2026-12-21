@@ -1001,6 +1001,189 @@ fn clean_semantic_query(raw_remaining: &str) -> String {
     kept_segments.join(" ")
 }
 
+/// 清洗自然语言问句中的中英文口语疑问壳词与高频停用词，提取高信息量关键词用于 **问答 FTS 分支**。
+///
+/// 设计边界：
+/// - 仅用于「问笔记」的 FTS 关键词召回分支，绝不用于常规即时搜索或语义向量编码（语义模型需要完整问句语境）；
+/// - 过滤掉「上次/之前/一下/帮我/请问/什么/怎么/为什么/哪里/有没有/提到/讨论/说了/讲了/最后/定了/总结」等口语壳词；
+/// - 若过滤后结果为空（例如用户只问了纯虚词短句），自动回退为规范化后的原始问句，保证永不返回意外空串。
+pub fn purify_question_for_fts(query: &str) -> String {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // 1. 先清理标点与高频多字口语壳短语（长短语优先，避免 jieba 切碎后残留无实义碎片）
+    let mut cleaned: String = trimmed
+        .chars()
+        .map(|c| {
+            if matches!(
+                c,
+                '，' | ',' | '。' | '；' | ';' | '：' | ':' | '、' | '？' | '?' | '！' | '!'
+                    | '（' | '）' | '(' | ')' | '【' | '】' | '[' | ']' | '「' | '」'
+                    | '《' | '》' | '"' | '\'' | '“' | '”' | '‘' | '’' | '—' | '…' | '~'
+            ) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    const CN_SHELL_PHRASES: &[&str] = &[
+        "帮我总结一下",
+        "帮我整理一下",
+        "帮我梳理一下",
+        "帮我查一下",
+        "帮我找一下",
+        "帮我搜一下",
+        "帮我看一下",
+        "麻烦帮我",
+        "能不能告诉我",
+        "可以告诉我",
+        "请问一下",
+        "有没有提到",
+        "有没有讨论",
+        "有没有说过",
+        "有没有讲过",
+        "有没有记录",
+        "最后定了什么",
+        "最后怎么定的",
+        "到底怎么",
+        "是怎么回事",
+        "是什么意思",
+        "是什么样的",
+        "有哪些内容",
+        "有什么内容",
+        "我想知道",
+        "我想了解",
+        "我想问一下",
+        "帮我看看",
+        "帮我总结",
+        "帮我整理",
+        "帮我梳理",
+        "帮我查",
+        "帮我找",
+        "帮我搜",
+        "帮我看",
+        "查一下",
+        "找一下",
+        "看一下",
+        "搜一下",
+        "问一下",
+        "聊一下",
+        "说一下",
+        "讲一下",
+        "有没有",
+        "是不是",
+        "能不能",
+        "可不可以",
+        "为什么",
+        "怎么样",
+        "怎么回事",
+        "什么是",
+        "在哪里",
+        "在哪儿",
+        "提到过",
+        "讨论过",
+        "聊到过",
+        "说过什么",
+        "讲过什么",
+        "定了什么",
+        "上次",
+        "之前",
+        "一下",
+        "帮我",
+        "请问",
+        "什么",
+        "怎么",
+        "哪里",
+        "哪儿",
+        "提到",
+        "讨论",
+        "说了",
+        "讲了",
+        "最后",
+        "定了",
+        "总结",
+    ];
+    for &phrase in CN_SHELL_PHRASES {
+        while let Some((start, end)) = find_term_match(&cleaned, phrase) {
+            cleaned.replace_range(start..end, " ");
+        }
+    }
+
+    const CN_STOPWORDS: &[&str] = &[
+        "上次", "之前", "以前", "刚才", "刚刚", "前面", "曾经", "那次", "那天", "最近", "最后",
+        "最终", "后来", "当时", "一下", "一下子", "帮我", "帮忙", "麻烦", "请问", "请", "什么",
+        "怎么", "怎样", "如何", "为什么", "为何", "哪里", "哪儿", "哪个", "哪些", "哪", "谁",
+        "多少", "几", "是否", "有没有", "有无", "啥", "提到", "提及", "提过", "谈到", "谈及",
+        "谈过", "讨论", "聊到", "聊过", "沟通", "说了", "说过", "讲了", "讲过", "写了", "写过",
+        "记了", "记过", "定了", "总结", "汇总", "概括", "梳理", "整理", "列出", "列举", "看看",
+        "查查", "找找", "搜搜", "关于", "有关", "涉及", "以及", "或者", "还是", "但是", "不过",
+        "然后", "而且", "因为", "所以", "如果", "已经", "就是", "只是", "都是", "可以", "能够",
+        "应该", "需要", "知道", "记得", "笔记", "记录", "内容", "东西", "事情", "我们", "你们",
+        "他们", "她们", "它们", "大家", "自己", "这个", "那个", "这些", "那些", "这里", "那里",
+        "这么", "那么", "一下", "一点", "一些", "一个", "一种", "的", "地", "得", "了", "着",
+        "过", "吗", "呢", "吧", "啊", "呀", "哦", "哈", "嗯", "是", "在", "有", "和", "与",
+        "跟", "同", "对", "把", "被", "给", "让", "向", "从", "到", "为", "于", "中", "里",
+        "上", "下", "这", "那", "我", "你", "他", "她", "它", "想", "要", "去", "来", "做",
+        "说", "讲", "提", "聊", "写", "记", "看", "找", "查", "搜", "定", "问", "帮", "吗",
+        "么", "很", "也", "都", "就", "还", "又", "再", "才", "却", "而", "但", "并", "且",
+        "或", "不", "没", "没有", "会", "能",
+    ];
+
+    const EN_STOPWORDS: &[&str] = &[
+        "what", "how", "why", "where", "when", "who", "whom", "whose", "which", "is", "are",
+        "was", "were", "be", "been", "being", "do", "does", "did", "can", "could", "would",
+        "should", "will", "shall", "may", "might", "have", "has", "had", "the", "a", "an",
+        "of", "in", "on", "at", "to", "for", "from", "with", "about", "by", "as", "into",
+        "through", "during", "before", "after", "above", "below", "between", "out", "off",
+        "over", "under", "again", "further", "then", "once", "here", "there", "all", "any",
+        "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor", "not",
+        "only", "own", "same", "so", "than", "too", "very", "just", "now", "last", "previous",
+        "previously", "earlier", "time", "please", "help", "me", "my", "we", "our", "us",
+        "you", "your", "i", "it", "its", "they", "their", "them", "this", "that", "these",
+        "those", "and", "or", "but", "if", "while", "because", "mention", "mentioned",
+        "discuss", "discussed", "talk", "talked", "say", "said", "tell", "told", "summarize",
+        "summary", "find", "search", "show", "list", "note", "notes", "anything", "something",
+        "finally", "decide", "decided",
+    ];
+
+    let tokens = crate::tokenizer::tokenize_for_query(&cleaned);
+    let mut kept: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for tok in tokens {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.is_ascii() {
+            let lc = t.to_ascii_lowercase();
+            if EN_STOPWORDS.contains(&lc.as_str()) {
+                continue;
+            }
+            if seen.insert(lc.clone()) {
+                kept.push(lc);
+            }
+        } else {
+            if CN_STOPWORDS.contains(&t) {
+                continue;
+            }
+            if seen.insert(t.to_string()) {
+                kept.push(t.to_string());
+            }
+        }
+    }
+
+    if kept.is_empty() {
+        collapse_whitespace(trimmed)
+    } else {
+        kept.join(" ")
+    }
+}
+
 fn collapse_whitespace(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1405,5 +1588,63 @@ mod tests {
         let until = today_q.until.unwrap();
         assert_eq!((since.hour(), since.minute(), since.second()), (0, 0, 0));
         assert_eq!((until.hour(), until.minute(), until.second()), (23, 59, 59));
+    }
+
+    #[test]
+    fn purify_question_for_fts_strips_chinese_and_english_question_shells() {
+        let q1 = purify_question_for_fts("上次和远邦开会讨论的报价方案最后定了什么？");
+        assert!(q1.contains("远邦"), "got: {}", q1);
+        assert!(q1.contains("报价"), "got: {}", q1);
+        assert!(q1.contains("方案"), "got: {}", q1);
+        assert!(!q1.contains("上次"), "got: {}", q1);
+        assert!(!q1.contains("讨论"), "got: {}", q1);
+        assert!(!q1.contains("最后"), "got: {}", q1);
+        assert!(!q1.contains("定了"), "got: {}", q1);
+        assert!(!q1.contains("什么"), "got: {}", q1);
+
+        let q2 = purify_question_for_fts("请问之前有没有提到 Redis 缓存穿透怎么解决？");
+        assert!(q2.contains("redis"), "got: {}", q2);
+        assert!(q2.contains("缓存"), "got: {}", q2);
+        assert!(q2.contains("穿透"), "got: {}", q2);
+        assert!(q2.contains("解决"), "got: {}", q2);
+        assert!(!q2.contains("请问"), "got: {}", q2);
+        assert!(!q2.contains("之前"), "got: {}", q2);
+        assert!(!q2.contains("有没有"), "got: {}", q2);
+        assert!(!q2.contains("提到"), "got: {}", q2);
+        assert!(!q2.contains("怎么"), "got: {}", q2);
+
+        let q3 = purify_question_for_fts("帮我总结一下为什么导出延迟变高了");
+        assert!(q3.contains("导出"), "got: {}", q3);
+        assert!(q3.contains("延迟"), "got: {}", q3);
+        assert!(!q3.contains("帮我"), "got: {}", q3);
+        assert!(!q3.contains("总结"), "got: {}", q3);
+        assert!(!q3.contains("一下"), "got: {}", q3);
+        assert!(!q3.contains("为什么"), "got: {}", q3);
+
+        let q4 = purify_question_for_fts(
+            "What did we discuss about SQLite FTS5 indexing last time?",
+        );
+        assert!(q4.contains("sqlite"), "got: {}", q4);
+        assert!(q4.contains("fts5"), "got: {}", q4);
+        assert!(q4.contains("indexing"), "got: {}", q4);
+        assert!(!q4.split_whitespace().any(|w| w == "what" || w == "discuss" || w == "last"));
+    }
+
+    #[test]
+    fn purify_question_for_fts_falls_back_when_all_stopwords_or_empty() {
+        assert_eq!(purify_question_for_fts("   "), "");
+        assert_eq!(
+            purify_question_for_fts("请问上次说了什么？"),
+            "请问上次说了什么？"
+        );
+        assert_eq!(
+            purify_question_for_fts("what did we say last time?"),
+            "what did we say last time?"
+        );
+        // 去重保持确定性
+        let dedup = purify_question_for_fts("Redis 和 Redis 集群哪里出了故障？");
+        assert_eq!(dedup.matches("redis").count(), 1);
+        assert!(dedup.contains("集群"));
+        assert!(dedup.contains("故障"));
     }
 }

@@ -755,7 +755,18 @@ pub struct AskCitation {
     pub note_id: String,
     pub title: String,
     pub snippet: String,
+    /// 命中证据来源："body" | "transcript"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    /// 命中段落所属 Markdown 标题路径
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading_path: Option<String>,
 }
+
+pub use crate::reranker::{
+    ActiveRerankerStatus, RerankerConnectionTestResult, RerankerDownloadProgress,
+    RerankerPresetInfo, RerankerPresetsSnapshot,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AskNotesResponse {
