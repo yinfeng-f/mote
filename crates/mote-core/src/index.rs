@@ -7776,27 +7776,9 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSummary> {
     })
 }
 
-/// 按 UTF-8 字符起止偏移安全截取子串（越界自动钳制，永不因多字节字符边界 panic）
+/// 按 UTF-8 字符起止偏移安全截取子串（委托 `chunker::slice_chars`，保证全库偏移语义单一事实源）
 pub fn slice_chars_range(text: &str, start_char: usize, end_char: usize) -> &str {
-    if start_char >= end_char || text.is_empty() {
-        return "";
-    }
-    let mut start_byte = text.len();
-    let mut end_byte = text.len();
-    for (ci, (bi, _)) in text.char_indices().enumerate() {
-        if ci == start_char {
-            start_byte = bi;
-        }
-        if ci == end_char {
-            end_byte = bi;
-            break;
-        }
-    }
-    if start_byte >= end_byte || start_byte >= text.len() {
-        ""
-    } else {
-        &text[start_byte..end_byte]
-    }
+    crate::chunker::slice_chars(text, start_char, end_char)
 }
 
 fn count_newlines_before_char(text: &str, char_offset: usize) -> usize {

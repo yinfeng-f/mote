@@ -13,6 +13,10 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
+use crate::chunker::{
+    build_parent_child_chunks, extract_relevant_context, slice_chars,
+    LONG_NOTE_CHUNK_THRESHOLD_CHARS,
+};
 use crate::config::GlobalConfig;
 use crate::embedder::{cosine_similarity, dot_product, l2_normalize, Embedder, LocalLexicalEmbedder};
 use crate::error::{MoteError, Result};
@@ -24,11 +28,12 @@ use crate::import::{
     extract_dir_clues, extract_file_timestamps, rewrite_embedded_assets, scan_source_dir,
 };
 use crate::index::{
-    build_embed_text, new_shared_vector_cache, AuditNoteRow, IndexDb, NoteTopicBatchUpdate,
-    PreTokenizedBatchItem, SharedVectorCache,
+    build_embed_text, new_shared_vector_cache, AskRecallCandidate, AuditNoteRow, ChunkInsertItem,
+    IndexDb, NoteTopicBatchUpdate, PreTokenizedBatchItem, SharedVectorCache,
 };
 use crate::llm::{
-    AuditLlmReviewItem, CandidateStreamContext, ClassificationPromptPolicy, LlmClient,
+    AskContextBlock, AuditLlmReviewItem, CandidateStreamContext, ClassificationPromptPolicy,
+    LlmClient,
 };
 use crate::local_asr::{format_transcript_markdown, parse_transcript_markdown};
 use crate::local_embed::LocalModelManager;
@@ -52,12 +57,17 @@ use crate::organize::{
     save_taxonomy_store, strip_leading_sort_prefix, strip_non_semantic_markup, truncate_chars,
     BodyAnalysis,
 };
-use crate::query_parser::{parse_natural_query as parse_natural_query_core, ParsedNaturalQuery};
+use crate::query_parser::{
+    parse_natural_query as parse_natural_query_core, purify_question_for_fts, ParsedNaturalQuery,
+};
+use crate::reranker::{
+    HeuristicReranker, LocalRerankerManager, RerankCandidate, RerankOptions, Reranker,
+};
 use crate::storage::{
     extract_referenced_assets, save_conflict_copy, sha256_hex, sync_dir, write_atomic,
     write_atomic_fast,
 };
-use crate::tokenizer::{tokenize_for_index, tokenize_vec};
+use crate::tokenizer::{tokenize_for_index, tokenize_for_query, tokenize_vec};
 use crate::watcher::SUPPRESSED_DELETED_SENTINEL;
 
 /// 进程级 64 桶分段笔记写锁：
@@ -878,6 +888,9 @@ impl Vault {
             note_vec,
             skip_embedding,
         )?;
+        if !skip_embedding {
+            self.sync_note_chunks_for_active(&meta, &input.body, "")?;
+        }
 
         Ok((
             Note {
@@ -908,6 +921,8 @@ impl Vault {
             &vec,
             Local::now(),
         )?;
+        // 若为长笔记，同步补算子块向量（短笔记 ≤1200 字直接跳过零开销）
+        self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
 
         if self.auto_organize_enabled && !note.meta.topics_locked && note.meta.topics.is_empty() {
             let taxonomy = self.load_taxonomy_cached()?;
@@ -1971,6 +1986,128 @@ impl Vault {
         self.ask_notes_in_topic(question, limit, None, cfg)
     }
 
+    /// 为单篇活跃笔记同步长文父子分层子块向量：
+    /// - 短笔记（正文+逐字稿 ≤ 1200 字）零切块，仅按需清理旧子块；
+    /// - 长笔记批量向量化后原子写入 `note_chunks` 并同步常驻 `ChunkVectorCache`。
+    fn sync_note_chunks_for_active(
+        &self,
+        meta: &NoteMeta,
+        body: &str,
+        transcript_text: &str,
+    ) -> Result<usize> {
+        let specs = build_parent_child_chunks(&meta.id, &meta.title, body, transcript_text);
+        if specs.is_empty() {
+            self.index.delete_note_chunks(&meta.id)?;
+            return Ok(0);
+        }
+        let texts: Vec<String> = specs.iter().map(|s| s.embed_text.clone()).collect();
+        let vecs = self.embedder.try_embed_documents_batch(&texts);
+        let items: Vec<ChunkInsertItem> = specs
+            .into_iter()
+            .zip(vecs.into_iter())
+            .filter_map(|(spec, vec_opt)| {
+                let vector = vec_opt?;
+                if vector.is_empty() {
+                    return None;
+                }
+                Some(ChunkInsertItem {
+                    chunk_id: spec.chunk_id,
+                    source_kind: spec.source_kind,
+                    seq: spec.seq,
+                    heading_path: spec.heading_path,
+                    parent_idx: spec.parent_idx,
+                    parent_start: spec.parent_start,
+                    parent_end: spec.parent_end,
+                    child_start: spec.child_start,
+                    child_end: spec.child_end,
+                    vector,
+                })
+            })
+            .collect();
+        let count = items.len();
+        self.index.replace_note_chunks(
+            &meta.id,
+            self.embedder.model_id(),
+            &items,
+            &meta.updated_at.to_rfc3339(),
+        )?;
+        Ok(count)
+    }
+
+    /// 后台幂等增量补算长笔记子块向量（每次最多补算 `batch_limit` 篇，不阻塞冷启动），返回本次成功补算的笔记篇数
+    pub fn backfill_long_note_chunks(&self, batch_limit: usize) -> Result<usize> {
+        let cancel = AtomicBool::new(false);
+        self.backfill_long_note_chunks_cancellable(&cancel, batch_limit)
+    }
+
+    /// 可取消的后台长笔记子块增量补算（受 `cancel` 令牌保护，供桌面端空闲后台任务与全量重建复用）
+    pub fn backfill_long_note_chunks_cancellable(
+        &self,
+        cancel: &AtomicBool,
+        batch_limit: usize,
+    ) -> Result<usize> {
+        if batch_limit == 0 || cancel.load(Ordering::Relaxed) {
+            return Ok(0);
+        }
+        let candidates = self.index.list_notes_needing_chunk_backfill(
+            self.embedder.model_id(),
+            LONG_NOTE_CHUNK_THRESHOLD_CHARS,
+            batch_limit,
+        )?;
+        let mut processed = 0usize;
+        for cand in candidates {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let specs = build_parent_child_chunks(
+                &cand.note_id,
+                &cand.title,
+                &cand.body_raw,
+                &cand.transcript_text,
+            );
+            if specs.is_empty() {
+                continue;
+            }
+            let texts: Vec<String> = specs.iter().map(|s| s.embed_text.clone()).collect();
+            let vecs = self.embedder.try_embed_documents_batch(&texts);
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let items: Vec<ChunkInsertItem> = specs
+                .into_iter()
+                .zip(vecs.into_iter())
+                .filter_map(|(spec, vec_opt)| {
+                    let vector = vec_opt?;
+                    if vector.is_empty() {
+                        return None;
+                    }
+                    Some(ChunkInsertItem {
+                        chunk_id: spec.chunk_id,
+                        source_kind: spec.source_kind,
+                        seq: spec.seq,
+                        heading_path: spec.heading_path,
+                        parent_idx: spec.parent_idx,
+                        parent_start: spec.parent_start,
+                        parent_end: spec.parent_end,
+                        child_start: spec.child_start,
+                        child_end: spec.child_end,
+                        vector,
+                    })
+                })
+                .collect();
+            if !items.is_empty() {
+                self.index.replace_note_chunks(
+                    &cand.note_id,
+                    self.embedder.model_id(),
+                    &items,
+                    &cand.updated_at,
+                )?;
+                processed += 1;
+            }
+        }
+        Ok(processed)
+    }
+
     pub fn ask_notes_in_topic(
         &self,
         question: &str,
@@ -1978,130 +2115,31 @@ impl Vault {
         topic_scope: Option<&str>,
         cfg: &GlobalConfig,
     ) -> Result<AskNotesResponse> {
-        let trimmed_q = question.trim();
-        if trimmed_q.is_empty() {
-            return Ok(AskNotesResponse {
-                answer: "请输入你想向笔记库提出的问题。".to_string(),
-                used_llm: false,
-                citations: Vec::new(),
-                parsed_query: None,
-            });
-        }
-
-        let effective_limit = if limit == 0 { 6 } else { limit.min(20) };
-        let explicit_topic = topic_scope
-            .map(|s| s.trim().trim_start_matches('#').trim().to_string())
-            .filter(|s| !s.is_empty());
-        let parsed = self.parse_natural_query(trimmed_q).unwrap_or_else(|_| {
-            parse_natural_query_core(trimmed_q, Local::now(), &[])
-        });
-        let has_structured = parsed.has_structured_filters();
-        let parsed_for_resp = has_structured.then_some(parsed.clone());
-
-        let apply_single_topic_scope = |q: &mut SearchQuery| {
-            if let Some(ref tp) = explicit_topic {
-                // 单流极简：存在显式单流范围时强制以该流为唯一流筛选，绝不与自然语言意图拼成双流 AND 交集
-                q.topic = Some(tp.clone());
-                q.topics = vec![tp.clone()];
-                q.soft_topics = false;
-            }
+        let reranker = LocalRerankerManager::from_config(cfg).build_shared_reranker(cfg);
+        let llm_client = LlmClient::from_config(cfg);
+        let opts = AskNotesExecutionOptions {
+            limit: if limit == 0 { 6 } else { limit.min(20) },
+            recall_limit: 25,
+            topic_scope: topic_scope.map(String::from),
+            rerank_options: RerankOptions::default(),
+            precomputed_query_vec: None,
+            max_parents_per_note: 2,
         };
-
-        let mut hits = if has_structured {
-            let mut structured_q = parsed.to_search_query(effective_limit);
-            apply_single_topic_scope(&mut structured_q);
-            self.search_notes(&structured_q)?
-        } else {
-            let mut fallback_q = SearchQuery {
-                query: trimmed_q.to_string(),
-                limit: Some(effective_limit),
-                mode: SearchMode::Hybrid,
-                ..Default::default()
-            };
-            apply_single_topic_scope(&mut fallback_q);
-            self.search_notes(&fallback_q)?
-        };
-
-        if hits.is_empty() && has_structured {
-            let mut fallback_q = SearchQuery {
-                query: trimmed_q.to_string(),
-                limit: Some(effective_limit),
-                mode: SearchMode::Hybrid,
-                ..Default::default()
-            };
-            apply_single_topic_scope(&mut fallback_q);
-            hits = self.search_notes(&fallback_q)?;
-        }
-
-        if hits.is_empty() {
-            let empty_msg = match explicit_topic {
-                Some(ref tp) => format!("在瀑布流「{}」中未检索到与「{}」直接相关的笔记。", tp, trimmed_q),
-                None => format!("在当前笔记库中未检索到与「{}」直接相关的笔记。", trimmed_q),
-            };
-            return Ok(AskNotesResponse {
-                answer: empty_msg,
-                used_llm: false,
-                citations: Vec::new(),
-                parsed_query: parsed_for_resp,
-            });
-        }
-
-        let citations: Vec<AskCitation> = hits
-            .iter()
-            .enumerate()
-            .map(|(i, hit)| AskCitation {
-                index: i + 1,
-                note_id: hit.note.id.clone(),
-                title: hit.note.title.clone(),
-                snippet: hit.snippet.clone(),
-                source_kind: None,
-                heading_path: None,
-            })
-            .collect();
-
-        if let Some(client) = LlmClient::from_config(cfg) {
-            let bodies: Vec<String> = hits
-                .iter()
-                .map(|h| {
-                    self.get_note(&h.note.id)
-                        .map(|n| n.body)
-                        .unwrap_or_else(|_| h.snippet.clone())
-                })
-                .collect();
-            let sources: Vec<(&SearchHit, &str)> = hits
-                .iter()
-                .zip(bodies.iter())
-                .map(|(h, b)| (h, b.as_str()))
-                .collect();
-
-            match client.ask_notes_with_bodies(trimmed_q, &sources) {
-                Ok(answer) if !answer.trim().is_empty() => {
-                    return Ok(AskNotesResponse {
-                        answer,
-                        used_llm: true,
-                        citations,
-                        parsed_query: parsed_for_resp,
-                    });
-                }
-                Ok(_) | Err(_) => {
-                    let fallback = build_local_ask_summary(trimmed_q, &hits, true);
-                    return Ok(AskNotesResponse {
-                        answer: fallback,
-                        used_llm: false,
-                        citations,
-                        parsed_query: parsed_for_resp,
-                    });
-                }
-            }
-        }
-
-        let answer = build_local_ask_summary(trimmed_q, &hits, false);
-        Ok(AskNotesResponse {
-            answer,
-            used_llm: false,
-            citations,
-            parsed_query: parsed_for_resp,
-        })
+        execute_ask_notes(
+            &self.index,
+            question,
+            &opts,
+            self.embedder.as_ref(),
+            reranker.as_ref(),
+            llm_client.as_ref(),
+            |note_id| {
+                let note = self.get_note(note_id).ok()?;
+                let transcript = self.collect_note_transcript_text(&note.meta);
+                Some((note.body, transcript))
+            },
+            |_| {},
+            || {},
+        )
     }
 
     fn collect_note_transcript_text(&self, meta: &NoteMeta) -> String {
@@ -2171,6 +2209,7 @@ impl Vault {
             precomputed_vec,
             false,
         )?;
+        self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
         Ok(())
     }
 
@@ -2229,6 +2268,7 @@ impl Vault {
             false,
             self.embedder.as_ref(),
         )?;
+        self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
         Ok(note)
     }
 
@@ -5525,7 +5565,7 @@ impl Vault {
             self.register_suppressed_hash(&note.path, &hash);
         }
 
-        // 同步刷新该笔记的 SQLite FTS5 与形态索引
+        // 同步刷新该笔记的 SQLite FTS5、形态与长文逐字稿子块索引
         self.index.upsert_note_with_transcript(
             &note.meta,
             &note.body,
@@ -5534,6 +5574,7 @@ impl Vault {
             false,
             self.embedder.as_ref(),
         )?;
+        self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
 
         Ok((rec, markdown))
     }
@@ -5952,6 +5993,18 @@ impl Vault {
         drop(batch_items);
         drop(all_prepared);
         drop(files);
+
+        // 主索引提交后，幂等为库中超长笔记补算父子分层子块（短笔记 ≤1200 字零开销；取消仅中止子块补算，不影响主索引）
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let filled = self.backfill_long_note_chunks_cancellable(cancel, 64)?;
+            if filled == 0 {
+                break;
+            }
+        }
+
         crate::storage::release_unused_heap_memory();
         on_progress(indexed, total);
         Ok(indexed)
@@ -6029,6 +6082,9 @@ impl Vault {
             in_trash,
             self.embedder.as_ref(),
         )?;
+        if !in_trash {
+            self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
+        }
         Ok(true)
     }
 
@@ -6467,6 +6523,565 @@ fn extract_local_keywords(title: &str, body: &str, max_tags: usize) -> Vec<Strin
     ranked.into_iter().take(max_tags).map(|(k, _)| k).collect()
 }
 
+/// 统一「问笔记」全链路编排选项（Vault / CLI / Tauri 桌面端共享）
+#[derive(Debug, Clone)]
+pub struct AskNotesExecutionOptions {
+    /// 最终引用与送入 LLM 的最大上下文条数（默认 6，上限 20）
+    pub limit: usize,
+    /// 粗排宽召回候选上限（默认 25，录音限流模式可设为 15）
+    pub recall_limit: usize,
+    /// 可选显式单流范围（强制覆盖自然语言拆出的流）
+    pub topic_scope: Option<String>,
+    /// 重排选项（透传 `max_threads` / `batch_size` 给本地 ONNX Reranker）
+    pub rerank_options: RerankOptions,
+    /// 可选外部预计算好的查询向量（方便调用方提前卸载 Embedder 后再进入检索/重排）
+    pub precomputed_query_vec: Option<Vec<f32>>,
+    /// 单篇笔记最多保留的不同父块数（默认 2）
+    pub max_parents_per_note: usize,
+}
+
+impl Default for AskNotesExecutionOptions {
+    fn default() -> Self {
+        Self {
+            limit: 6,
+            recall_limit: 25,
+            topic_scope: None,
+            rerank_options: RerankOptions::default(),
+            precomputed_query_vec: None,
+            max_parents_per_note: 2,
+        }
+    }
+}
+
+/// 问答第一阶段（只读检索）产物：可脱离 `IndexDb` 连接跨阶段传给 `finalize_ask_plan`，
+/// 避免 Rerank 与 LLM 网络请求长时间占用只读 SQLite 连接池。
+#[derive(Debug, Clone)]
+pub struct PreparedAskRetrieval {
+    pub question: String,
+    pub explicit_topic: Option<String>,
+    pub parsed_for_resp: Option<ParsedNaturalQuery>,
+    pub effective_limit: usize,
+    pub candidates: Vec<AskRecallCandidate>,
+}
+
+/// 问答第一阶段：自然语言意图拆解 + 问句 FTS 净化 + 宽召回（Top-20~25，含整篇短笔记与长文子块）
+pub fn retrieve_ask_plan(
+    db: &IndexDb,
+    question: &str,
+    options: &AskNotesExecutionOptions,
+    embedder: &dyn Embedder,
+) -> Result<PreparedAskRetrieval> {
+    let trimmed_q = question.trim().to_string();
+    let effective_limit = if options.limit == 0 {
+        6
+    } else {
+        options.limit.min(20)
+    };
+    let recall_limit = options.recall_limit.max(effective_limit).clamp(1, 50);
+    let explicit_topic = options
+        .topic_scope
+        .as_deref()
+        .map(|s| s.trim().trim_start_matches('#').trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if trimmed_q.is_empty() {
+        return Ok(PreparedAskRetrieval {
+            question: trimmed_q,
+            explicit_topic,
+            parsed_for_resp: None,
+            effective_limit,
+            candidates: Vec::new(),
+        });
+    }
+
+    let known_topics = db.list_distinct_topics().unwrap_or_default();
+    let parsed = parse_natural_query_core(&trimmed_q, Local::now(), &known_topics);
+    let has_structured = parsed.has_structured_filters();
+    let parsed_for_resp = has_structured.then_some(parsed.clone());
+
+    let apply_single_topic_scope = |q: &mut SearchQuery| {
+        if let Some(ref tp) = explicit_topic {
+            // 单流极简：存在显式单流范围时强制以该流为唯一流筛选，绝不拼成双流 AND 交集
+            q.topic = Some(tp.clone());
+            q.topics = vec![tp.clone()];
+            q.soft_topics = false;
+        }
+    };
+
+    let purified_full = purify_question_for_fts(&trimmed_q);
+    let pre_vec = options.precomputed_query_vec.as_deref();
+
+    let mut candidates = if has_structured {
+        let mut structured_q = parsed.to_search_query(recall_limit);
+        apply_single_topic_scope(&mut structured_q);
+        let kw_base = parsed.semantic_query.trim();
+        let fts_q = if kw_base.is_empty() {
+            String::new()
+        } else {
+            purify_question_for_fts(kw_base)
+        };
+        let sem_q = kw_base;
+        let q_vec_for_structured = if sem_q == trimmed_q { pre_vec } else { None };
+        let mut primary = db.search_for_ask(
+            &fts_q,
+            sem_q,
+            &structured_q,
+            embedder,
+            q_vec_for_structured,
+            recall_limit,
+        )?;
+
+        // 若自然语言解析了软流线索且未指定显式单流，且精确命中不足 recall_limit，补充无流限定的宽召回
+        if structured_q.soft_topics
+            && explicit_topic.is_none()
+            && !structured_q.required_topics().is_empty()
+            && primary.len() < recall_limit
+        {
+            let mut soft_filter = structured_q.clone();
+            soft_filter.topic = None;
+            soft_filter.topics = Vec::new();
+            soft_filter.soft_topics = false;
+            let soft_fts = if fts_q.is_empty() {
+                structured_q.required_topics().join(" ")
+            } else {
+                fts_q.clone()
+            };
+            let soft_sem = if sem_q.is_empty() {
+                trimmed_q.as_str()
+            } else {
+                sem_q
+            };
+            let extra = db.search_for_ask(
+                &soft_fts,
+                soft_sem,
+                &soft_filter,
+                embedder,
+                if soft_sem == trimmed_q { pre_vec } else { None },
+                recall_limit,
+            )?;
+            let mut seen_cand: HashSet<String> =
+                primary.iter().map(|c| c.candidate_id.clone()).collect();
+            for mut c in extra {
+                if seen_cand.insert(c.candidate_id.clone()) {
+                    c.recall_score *= 0.85;
+                    primary.push(c);
+                    if primary.len() >= recall_limit {
+                        break;
+                    }
+                }
+            }
+        }
+        primary
+    } else {
+        let mut base_filter = SearchQuery {
+            query: trimmed_q.clone(),
+            limit: Some(recall_limit),
+            mode: SearchMode::Hybrid,
+            ..Default::default()
+        };
+        apply_single_topic_scope(&mut base_filter);
+        db.search_for_ask(
+            &purified_full,
+            &trimmed_q,
+            &base_filter,
+            embedder,
+            pre_vec,
+            recall_limit,
+        )?
+    };
+
+    // 结构化条件命中为空时自动回退无结构化过滤（仍尊重显式单流范围）
+    if candidates.is_empty() && has_structured {
+        let mut fallback_filter = SearchQuery {
+            query: trimmed_q.clone(),
+            limit: Some(recall_limit),
+            mode: SearchMode::Hybrid,
+            ..Default::default()
+        };
+        apply_single_topic_scope(&mut fallback_filter);
+        candidates = db.search_for_ask(
+            &purified_full,
+            &trimmed_q,
+            &fallback_filter,
+            embedder,
+            pre_vec,
+            recall_limit,
+        )?;
+    }
+
+    Ok(PreparedAskRetrieval {
+        question: trimmed_q,
+        explicit_topic,
+        parsed_for_resp,
+        effective_limit,
+        candidates,
+    })
+}
+
+struct PreparedAskItem {
+    note: NoteSummary,
+    source_kind: String,
+    heading_path: Option<String>,
+    parent_key: (String, usize),
+    context_text: String,
+    snippet: String,
+    rerank_candidate: RerankCandidate,
+}
+
+fn build_local_ask_summary_from_citations(
+    question: &str,
+    items: &[&PreparedAskItem],
+    llm_failed: bool,
+) -> String {
+    let mut lines = Vec::new();
+    if llm_failed {
+        lines.push(format!(
+            "远端 LLM 暂时不可用，已自动基于本地混合检索整理出与「{}」最相关的 {} 条上下文：",
+            question,
+            items.len()
+        ));
+    } else {
+        lines.push(format!(
+            "围绕「{}」，共检索到 {} 条高相关内容（未配置 LLM，展示结构化原文摘录）：",
+            question,
+            items.len()
+        ));
+    }
+    lines.push(String::new());
+
+    for (idx, item) in items.iter().enumerate() {
+        let num = idx + 1;
+        let mut meta_parts = Vec::new();
+        if !item.note.topics.is_empty() {
+            meta_parts.push(format!("主题：{}", item.note.topics.join("、")));
+        }
+        if item.source_kind == "transcript" {
+            meta_parts.push("逐字稿".to_string());
+        }
+        if let Some(ref hp) = item.heading_path {
+            if !hp.trim().is_empty() {
+                meta_parts.push(format!("章节：{}", hp.trim()));
+            }
+        }
+        let meta_suffix = if meta_parts.is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", meta_parts.join(" · "))
+        };
+        let snippet_clean = truncate_chars(item.snippet.replace('\n', " ").trim(), 160);
+        lines.push(format!(
+            "- [{}] **{}**{}：{}",
+            num, item.note.title, meta_suffix, snippet_clean
+        ));
+    }
+
+    lines.join("\n")
+}
+
+/// 问答第二/三阶段（脱离 SQLite 连接）：父块回溯/动态窗口提取 → Reranker 精排（单篇最多保留 N 个不同父块）→ LLM 生成带 `[1][2]` 引用回答
+pub fn finalize_ask_plan<FRead, FStage>(
+    plan: PreparedAskRetrieval,
+    options: &AskNotesExecutionOptions,
+    reranker: &dyn Reranker,
+    llm_client: Option<&LlmClient>,
+    mut read_note_content: FRead,
+    mut on_stage: FStage,
+) -> Result<AskNotesResponse>
+where
+    FRead: FnMut(&str) -> Option<(String, String)>,
+    FStage: FnMut(&str),
+{
+    let trimmed_q = plan.question.trim();
+    if trimmed_q.is_empty() {
+        return Ok(AskNotesResponse {
+            answer: "请输入你想向笔记库提出的问题。".to_string(),
+            used_llm: false,
+            citations: Vec::new(),
+            parsed_query: None,
+        });
+    }
+
+    if plan.candidates.is_empty() {
+        let empty_msg = match plan.explicit_topic {
+            Some(ref tp) => format!(
+                "在瀑布流「{}」中未检索到与「{}」直接相关的笔记。",
+                tp, trimmed_q
+            ),
+            None => format!("在当前笔记库中未检索到与「{}」直接相关的笔记。", trimmed_q),
+        };
+        return Ok(AskNotesResponse {
+            answer: empty_msg,
+            used_llm: false,
+            citations: Vec::new(),
+            parsed_query: plan.parsed_for_resp,
+        });
+    }
+
+    on_stage("reranking");
+
+    let purified_q = purify_question_for_fts(trimmed_q);
+    let query_tokens = tokenize_for_query(&purified_q);
+
+    // 同一篇笔记多子块候选共用一次磁盘读取缓存，避免重复读盘
+    let mut disk_cache: HashMap<String, Option<(String, String)>> = HashMap::new();
+    let mut prepared_items: Vec<PreparedAskItem> = Vec::with_capacity(plan.candidates.len());
+
+    for cand in plan.candidates {
+        let live_pair = disk_cache
+            .entry(cand.note.id.clone())
+            .or_insert_with(|| read_note_content(&cand.note.id));
+        let (body, transcript): (&str, &str) = match live_pair.as_ref() {
+            Some((b, t)) => (b.as_str(), t.as_str()),
+            None => (cand.body_raw.as_str(), cand.transcript_text.as_str()),
+        };
+
+        let (source_kind, heading_path, parent_key, context_text, rerank_text, snippet) =
+            if let Some(ref ch) = cand.chunk {
+                let is_transcript = ch.source_kind.eq_ignore_ascii_case("transcript");
+                let src = if is_transcript { transcript } else { body };
+                let parent_slice = slice_chars(src, ch.parent_start, ch.parent_end).trim();
+                let child_slice = slice_chars(src, ch.child_start, ch.child_end).trim();
+                let hp = (!ch.heading_path.trim().is_empty()).then(|| ch.heading_path.trim().to_string());
+                if !parent_slice.is_empty() {
+                    let sk = if is_transcript {
+                        "transcript".to_string()
+                    } else {
+                        "body".to_string()
+                    };
+                    // Small-to-Big：重排阶段送紧凑高信号子块（含标题/章节锚点），LLM 阶段送完整父块上下文
+                    let core_for_rerank = if !child_slice.is_empty() {
+                        child_slice
+                    } else {
+                        parent_slice
+                    };
+                    let rerank_body = match hp.as_deref() {
+                        Some(h) => format!("[{} | {}]\n{}", cand.note.title, h, core_for_rerank),
+                        None => format!("[{}]\n{}", cand.note.title, core_for_rerank),
+                    };
+                    let raw_snip = if !child_slice.is_empty() {
+                        child_slice
+                    } else {
+                        parent_slice
+                    };
+                    // 在命中子块内按问句关键词居中提取紧凑摘要，避免答案位于子块后半段时被直接截头
+                    let focused =
+                        extract_relevant_context(raw_snip, "", trimmed_q, &query_tokens, 180);
+                    let snip = if !focused.snippet.trim().is_empty() {
+                        focused.snippet
+                    } else {
+                        truncate_chars(&raw_snip.replace('\n', " "), 160)
+                    };
+                    (
+                        sk.clone(),
+                        hp,
+                        (sk, ch.parent_idx),
+                        parent_slice.to_string(),
+                        truncate_chars(&rerank_body, 750),
+                        snip,
+                    )
+                } else {
+                    let ext = extract_relevant_context(body, transcript, trimmed_q, &query_tokens, 1400);
+                    let snip = if ext.snippet.trim().is_empty() {
+                        truncate_chars(&ext.text.replace('\n', " "), 160)
+                    } else {
+                        ext.snippet
+                    };
+                    let rk = truncate_chars(&ext.text, 700);
+                    let sk = ext.source_kind;
+                    (sk.clone(), ext.heading_path, (sk, usize::MAX), ext.text, rk, snip)
+                }
+            } else {
+                let ext = extract_relevant_context(body, transcript, trimmed_q, &query_tokens, 1400);
+                let snip = if ext.snippet.trim().is_empty() {
+                    truncate_chars(&ext.text.replace('\n', " "), 160)
+                } else {
+                    ext.snippet
+                };
+                let rk = truncate_chars(&ext.text, 700);
+                let sk = ext.source_kind;
+                (sk.clone(), ext.heading_path, (sk, usize::MAX), ext.text, rk, snip)
+            };
+
+        let rerank_candidate = RerankCandidate {
+            id: cand.candidate_id.clone(),
+            note_id: cand.note.id.clone(),
+            text: rerank_text,
+            title: cand.note.title.clone(),
+            tags: cand.tags.clone(),
+            dense_sim: (cand.dense_sim > 0.0).then_some(cand.dense_sim as f32),
+            coarse_score: cand.recall_score,
+            updated_at_ms: Some(cand.updated_at_ms),
+            parent_idx: cand.chunk.as_ref().map(|c| c.parent_idx),
+            source_kind: Some(source_kind.clone()),
+            heading_path: heading_path.clone(),
+        };
+
+        prepared_items.push(PreparedAskItem {
+            note: cand.note,
+            source_kind,
+            heading_path,
+            parent_key,
+            context_text,
+            snippet,
+            rerank_candidate,
+        });
+    }
+
+    let rerank_inputs: Vec<RerankCandidate> = prepared_items
+        .iter()
+        .map(|p| p.rerank_candidate.clone())
+        .collect();
+    let mut full_rerank_opts = options.rerank_options.clone();
+    // 拿到全部候选举分，再按父块去重与单篇上限截断至 effective_limit
+    full_rerank_opts.top_k = None;
+
+    let ranked = match reranker.rerank(trimmed_q, &rerank_inputs, &full_rerank_opts) {
+        Ok(res) if !res.is_empty() => res,
+        _ => HeuristicReranker
+            .rerank(trimmed_q, &rerank_inputs, &full_rerank_opts)
+            .unwrap_or_else(|_| {
+                rerank_inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| crate::reranker::RerankResult {
+                        index: i,
+                        id: c.id.clone(),
+                        note_id: c.note_id.clone(),
+                        score: c.coarse_score,
+                        raw_score: None,
+                    })
+                    .collect()
+            }),
+    };
+
+    let max_parents = options.max_parents_per_note.max(1);
+    let mut selected: Vec<&PreparedAskItem> = Vec::with_capacity(plan.effective_limit);
+    let mut seen_parent_keys: HashSet<(String, String, usize)> = HashSet::new();
+    let mut note_counts: HashMap<&str, usize> = HashMap::new();
+
+    for r in ranked {
+        let Some(item) = prepared_items.get(r.index) else {
+            continue;
+        };
+        let pkey = (
+            item.note.id.clone(),
+            item.parent_key.0.clone(),
+            item.parent_key.1,
+        );
+        if !seen_parent_keys.insert(pkey) {
+            continue;
+        }
+        let count_entry = note_counts.entry(item.note.id.as_str()).or_insert(0);
+        if *count_entry >= max_parents {
+            continue;
+        }
+        *count_entry += 1;
+        selected.push(item);
+        if selected.len() >= plan.effective_limit {
+            break;
+        }
+    }
+
+    on_stage("generating");
+
+    let citations: Vec<AskCitation> = selected
+        .iter()
+        .enumerate()
+        .map(|(i, item)| AskCitation {
+            index: i + 1,
+            note_id: item.note.id.clone(),
+            title: item.note.title.clone(),
+            snippet: item.snippet.clone(),
+            source_kind: Some(item.source_kind.clone()),
+            heading_path: item.heading_path.clone(),
+        })
+        .collect();
+
+    if let Some(client) = llm_client {
+        let context_blocks: Vec<AskContextBlock> = selected
+            .iter()
+            .map(|item| AskContextBlock {
+                title: item.note.title.clone(),
+                topics: item.note.topics.clone(),
+                updated_at: item.note.updated_at.format("%Y-%m-%d %H:%M").to_string(),
+                source_kind: item.source_kind.clone(),
+                heading_path: item.heading_path.clone(),
+                context_text: item.context_text.clone(),
+            })
+            .collect();
+
+        match client.ask_notes_with_contexts(trimmed_q, &context_blocks) {
+            Ok(answer) if !answer.trim().is_empty() => {
+                return Ok(AskNotesResponse {
+                    answer,
+                    used_llm: true,
+                    citations,
+                    parsed_query: plan.parsed_for_resp,
+                });
+            }
+            Ok(_) | Err(_) => {
+                let fallback = build_local_ask_summary_from_citations(trimmed_q, &selected, true);
+                return Ok(AskNotesResponse {
+                    answer: fallback,
+                    used_llm: false,
+                    citations,
+                    parsed_query: plan.parsed_for_resp,
+                });
+            }
+        }
+    }
+
+    let answer = build_local_ask_summary_from_citations(trimmed_q, &selected, false);
+    Ok(AskNotesResponse {
+        answer,
+        used_llm: false,
+        citations,
+        parsed_query: plan.parsed_for_resp,
+    })
+}
+
+/// 统一「问笔记」全链路编排内核（Vault / CLI / Tauri 桌面端单一事实源）：
+/// 问句 FTS 净化 → 宽召回 Top-20~25 → 可选 `on_before_rerank` 阶段接力钩子（如录音期释放 Embedder）
+/// → Reranker 精排（单篇最多保留 2 个不同 `parent_idx`）→ 父块/动态窗口回溯（含逐字稿）→ LLM 生成带 `[1][2]` 引用回答。
+#[allow(clippy::too_many_arguments)]
+pub fn execute_ask_notes<FRead, FStage, FRelay>(
+    db: &IndexDb,
+    question: &str,
+    options: &AskNotesExecutionOptions,
+    embedder: &dyn Embedder,
+    reranker: &dyn Reranker,
+    llm_client: Option<&LlmClient>,
+    read_note_content: FRead,
+    mut on_stage: FStage,
+    mut on_before_rerank: FRelay,
+) -> Result<AskNotesResponse>
+where
+    FRead: FnMut(&str) -> Option<(String, String)>,
+    FStage: FnMut(&str),
+    FRelay: FnMut(),
+{
+    if question.trim().is_empty() {
+        return Ok(AskNotesResponse {
+            answer: "请输入你想向笔记库提出的问题。".to_string(),
+            used_llm: false,
+            citations: Vec::new(),
+            parsed_query: None,
+        });
+    }
+
+    on_stage("retrieving");
+    let plan = retrieve_ask_plan(db, question, options, embedder)?;
+    on_before_rerank();
+    finalize_ask_plan(
+        plan,
+        options,
+        reranker,
+        llm_client,
+        read_note_content,
+        on_stage,
+    )
+}
+
 pub fn build_local_ask_summary(question: &str, hits: &[SearchHit], llm_failed: bool) -> String {
     let mut lines = Vec::new();
     if llm_failed {
@@ -6518,5 +7133,237 @@ fn ensure_meeting_topic_clue(meta: &mut NoteMeta, rejected: &HashSet<String>) {
         meta.topics = vec![MEETING_TOPIC.to_string()];
         meta.topic_sources
             .insert(MEETING_TOPIC.to_string(), TopicSource::Ai);
+    }
+}
+
+#[cfg(test)]
+mod rag_pipeline_tests {
+    use super::*;
+    use crate::model::AudioTrack;
+    use tempfile::tempdir;
+
+    #[test]
+    fn long_note_chunking_short_note_zero_chunks_and_stream_rename_preserves_chunks() {
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        // 1. 短笔记（≤1200 字）零子块
+        let short = vault
+            .create_note(CreateNoteInput {
+                title: Some("短随手记".into()),
+                body: "这是一条简短的笔记，不会触发分层切块。".into(),
+                topics: Some(vec!["随手记".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 2. 长笔记（>1200 字）自动建子块
+        let filler = "第一部分讨论前端交互布局与响应式栅格细节，确保桌面端体验流畅。".repeat(45);
+        let tail_section = "\n\n## 第五章：支付风控熔断方案\n当支付网关错误率在 30 秒内超过 8% 时触发二级熔断，并将交易降级至新加坡容灾集群。\n";
+        let long_body = format!("# 架构白皮书\n\n{}{}", filler, tail_section);
+        let long = vault
+            .create_note(CreateNoteInput {
+                title: Some("架构白皮书".into()),
+                body: long_body.clone(),
+                topics: Some(vec!["旧流名".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 验证短笔记无子块，长笔记已入 note_chunks 且无需再补算
+        assert!(vault
+            .index
+            .list_notes_needing_chunk_backfill(
+                vault.embedder.model_id(),
+                LONG_NOTE_CHUNK_THRESHOLD_CHARS,
+                20
+            )
+            .unwrap()
+            .is_empty());
+        let q_vec = vault.embedder.embed_query("支付风控熔断 新加坡容灾集群");
+        let hits = vault
+            .index
+            .search_chunks_semantic_filtered(&q_vec, vault.embedder.model_id(), 0.05, None, 10)
+            .unwrap();
+        assert!(hits.iter().any(|h| h.note_id == long.meta.id));
+        assert!(!hits.iter().any(|h| h.note_id == short.meta.id));
+
+        // 3. 改流（organize_note + rename_stream）绝不删除或重算 note_chunks
+        vault
+            .organize_note(
+                &long.meta.id,
+                OrganizeNoteInput {
+                    topics: Some(vec!["支付架构".into()]),
+                    lock_topics: Some(true),
+                    force_override_locked: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        vault.rename_stream("支付架构", "风控架构").unwrap();
+
+        let hits_after_rename = vault
+            .index
+            .search_chunks_semantic_filtered(&q_vec, vault.embedder.model_id(), 0.05, None, 10)
+            .unwrap();
+        assert!(hits_after_rename.iter().any(|h| h.note_id == long.meta.id));
+
+        // 4. 手动删除子块后，backfill_long_note_chunks 可幂等补算回来
+        vault.index.delete_note_chunks(&long.meta.id).unwrap();
+        let backfilled = vault.backfill_long_note_chunks(10).unwrap();
+        assert_eq!(backfilled, 1);
+        assert_eq!(vault.backfill_long_note_chunks(10).unwrap(), 0);
+
+        // 5. 全量重建索引也自动重建长笔记子块
+        vault.reindex().unwrap();
+        let hits_after_reindex = vault
+            .index
+            .search_chunks_semantic_filtered(&q_vec, vault.embedder.model_id(), 0.05, None, 10)
+            .unwrap();
+        assert!(hits_after_reindex.iter().any(|h| h.note_id == long.meta.id));
+
+        // 6. 长笔记改短后自动清理旧子块
+        let latest_long = vault.get_note(&long.meta.id).unwrap();
+        vault
+            .update_note_content(
+                &long.meta.id,
+                "删减成一句极短内容".into(),
+                None,
+                Some(latest_long.meta.version),
+            )
+            .unwrap();
+        let hits_after_shrink = vault
+            .index
+            .search_chunks_semantic_filtered(&q_vec, vault.embedder.model_id(), 0.05, None, 10)
+            .unwrap();
+        assert!(hits_after_shrink.is_empty());
+    }
+
+    #[test]
+    fn execute_ask_notes_recalls_long_tail_and_transcript_with_stages_and_relay() {
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        // 1. 构造一篇 2500+ 字长笔记，答案藏在末尾章节
+        let filler = "这是前期背景调研与竞品对比记录，介绍若干基础架构选型。".repeat(80);
+        let long_body = format!(
+            "# 2026 存储选型方案\n\n{}\n\n## 最终结论\n团队最终拍板使用 DuckDB 做离线分析，并保留 SQLite WAL 作为主事务引擎。",
+            filler
+        );
+        let n_long = vault
+            .create_note(CreateNoteInput {
+                title: Some("2026 存储选型方案".into()),
+                body: long_body,
+                topics: Some(vec!["系统架构".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 2. 构造一篇带长逐字稿的会议笔记
+        let n_meeting = vault
+            .create_note(CreateNoteInput {
+                title: Some("海外节点评审会".into()),
+                body: "参会人：张三、李四。议题：亚太区多活架构。".into(),
+                topics: Some(vec!["会议纪要".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let rec = RecordingMeta {
+            id: "rec-20260501-100000-0001".into(),
+            created_at: Local::now(),
+            duration_secs: 600,
+            audio_rel_path: format!(".mote/recordings/{}/rec.m4a", n_meeting.meta.id),
+            transcript_rel_path: format!(
+                ".mote/recordings/{}/rec.transcript.md",
+                n_meeting.meta.id
+            ),
+            dual_track: false,
+            template_id: None,
+        };
+        vault.attach_recording(&n_meeting.meta.id, rec.clone()).unwrap();
+        let mut segs = Vec::new();
+        for i in 0..40 {
+            segs.push(TranscriptSegment {
+                start_ms: i * 10000,
+                end_ms: (i + 1) * 10000,
+                track: AudioTrack::Me,
+                text: "前面我们先过一下日常排期与常规运维巡检清单，没有新增阻塞项。".into(),
+            });
+        }
+        segs.push(TranscriptSegment {
+            start_ms: 410_000,
+            end_ms: 420_000,
+            track: AudioTrack::Other,
+            text: "最后确定把法兰克福灾备节点的冷启动预算压缩到每小时两美元以内。".into(),
+        });
+        vault
+            .replace_recording_transcript(&n_meeting.meta.id, &rec.id, &segs)
+            .unwrap();
+
+        // 测试 A：口语长问句查询 2500 字长文末尾结论，验证阶段回调顺序 + 阶段接力钩子 + heading_path 标注
+        let mut stages: Vec<String> = Vec::new();
+        let mut relay_called = false;
+        let opts = AskNotesExecutionOptions::default();
+        let resp = execute_ask_notes(
+            &vault.index,
+            "请问上次讨论的 DuckDB 离线分析最终结论是什么？",
+            &opts,
+            vault.embedder.as_ref(),
+            &HeuristicReranker,
+            None,
+            |nid| {
+                let n = vault.get_note(nid).ok()?;
+                let t = vault.collect_note_transcript_text(&n.meta);
+                Some((n.body, t))
+            },
+            |st| stages.push(st.to_string()),
+            || relay_called = true,
+        )
+        .unwrap();
+
+        assert_eq!(stages, vec!["retrieving", "reranking", "generating"]);
+        assert!(relay_called);
+        assert!(!resp.citations.is_empty());
+        assert_eq!(resp.citations[0].note_id, n_long.meta.id);
+        assert_eq!(resp.citations[0].source_kind.as_deref(), Some("body"));
+        assert!(
+            resp.citations[0]
+                .heading_path
+                .as_deref()
+                .unwrap_or("")
+                .contains("最终结论"),
+            "expected heading_path to contain 最终结论, got {:?}",
+            resp.citations[0].heading_path
+        );
+        assert!(resp.citations[0].snippet.contains("DuckDB"));
+
+        // 测试 B：查询逐字稿末尾内容，验证 source_kind == "transcript"
+        let resp_t = execute_ask_notes(
+            &vault.index,
+            "帮我查一下法兰克福灾备节点冷启动预算定了多少？",
+            &opts,
+            vault.embedder.as_ref(),
+            &HeuristicReranker,
+            None,
+            |nid| {
+                let n = vault.get_note(nid).ok()?;
+                let t = vault.collect_note_transcript_text(&n.meta);
+                Some((n.body, t))
+            },
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        assert!(!resp_t.citations.is_empty());
+        assert_eq!(resp_t.citations[0].note_id, n_meeting.meta.id);
+        assert_eq!(
+            resp_t.citations[0].source_kind.as_deref(),
+            Some("transcript")
+        );
+        assert!(resp_t.citations[0].snippet.contains("法兰克福"));
     }
 }
