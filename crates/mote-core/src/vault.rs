@@ -2054,6 +2054,8 @@ impl Vault {
                 note_id: hit.note.id.clone(),
                 title: hit.note.title.clone(),
                 snippet: hit.snippet.clone(),
+                source_kind: None,
+                heading_path: None,
             })
             .collect();
 

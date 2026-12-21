@@ -1,3 +1,4 @@
+pub mod chunker;
 pub mod config;
 pub mod docx;
 pub mod docx_template;
@@ -14,6 +15,7 @@ pub mod local_embed;
 pub mod model;
 pub mod organize;
 pub mod query_parser;
+pub mod reranker;
 pub mod storage;
 pub mod styles;
 pub mod templates;
@@ -21,9 +23,13 @@ pub mod tokenizer;
 pub mod vault;
 pub mod watcher;
 
+pub use chunker::{
+    build_parent_child_chunks, char_offset_to_byte, extract_relevant_context, slice_chars,
+    ExtractedContext, NoteChunkSpec, LONG_NOTE_CHUNK_THRESHOLD_CHARS,
+};
 pub use config::{
     config_file_path, default_vault_path, merge_hotwords, models_cache_dir, resolve_vault_path,
-    AsrPreset, EmbeddingPreset, GlobalConfig, ThemeMode, WritingStyle,
+    AsrPreset, EmbeddingPreset, GlobalConfig, RerankerPreset, ThemeMode, WritingStyle,
 };
 pub use docx::{
     extract_docx_content_from_bytes, extract_docx_content_from_path, extract_docx_text_from_path,
@@ -86,7 +92,15 @@ pub use model::{
     TopicInfo, TopicKeywordRule, TopicSource, TranscriptSegment, UndoAuditResult,
 };
 pub use organize::infer_note_kind;
-pub use query_parser::{parse_natural_query, ParsedNaturalQuery};
+pub use query_parser::{parse_natural_query, purify_question_for_fts, ParsedNaturalQuery};
+pub use reranker::{
+    normalize_rerank_url, ActiveRerankerStatus, HeuristicReranker, IdleManagedReranker,
+    LocalRerankerManager, RemoteHttpReranker, RerankCandidate, RerankOptions, RerankResult,
+    Reranker, RerankerConnectionTestResult, RerankerDownloadProgress, RerankerPresetInfo,
+    RerankerPresetsSnapshot,
+};
+#[cfg(feature = "local-onnx")]
+pub use reranker::OnnxLocalReranker;
 pub use storage::release_unused_heap_memory;
 pub use styles::{
     builtin_writing_styles, delete_writing_style, format_writing_style_directive,
