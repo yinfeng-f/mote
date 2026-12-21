@@ -6,7 +6,7 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
 
 use crate::embedder::{
-    decode_vector_le, dot_product, encode_vector_le, l2_normalize, rrf_fuse, Embedder,
+    decode_vector_le, dot_product, encode_vector_le, hybrid_fuse_gated, l2_normalize, Embedder,
 };
 use crate::error::{MoteError, Result};
 use crate::model::{
@@ -21,9 +21,15 @@ use crate::tokenizer::{tokenize_for_index, tokenize_for_query};
 
 /// 单飞加载锁：避免只读连接池并发失效时多个线程同时全量扫描 `note_embeddings` 引发缓存击穿
 static VECTOR_CACHE_LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// 子块向量缓存独立单飞加载锁（与整篇向量缓存解耦，杜绝互斥等待）
+static CHUNK_VECTOR_CACHE_LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn vector_cache_load_lock() -> &'static Mutex<()> {
     VECTOR_CACHE_LOAD_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn chunk_vector_cache_load_lock() -> &'static Mutex<()> {
+    CHUNK_VECTOR_CACHE_LOAD_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 const MAX_AUX_VECTOR_CACHE_ENTRIES: usize = 4096;
@@ -93,7 +99,7 @@ pub fn pack_note_flags(
 /// - 同步缓存 `flags_by_row`、`updated_at_ms_by_row` 与 `tags_lc_by_row`，让带特征/主题/时间过滤的混合检索完全跳过 SQLite ID 集查询与 HashSet 分配
 /// - 同步增量维护 `centroid_sums` 与 `centroids_arc`，实现单篇更新 O(1) 质心维护与零拷贝读取
 /// - 内嵌 `aux_vectors`（带容量上限）缓存纠偏样本与候选流名向量
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct VectorMatrixCache {
     pub model_id: String,
     pub dims: usize,
@@ -121,6 +127,35 @@ pub struct VectorMatrixCache {
     centroid_sums: HashMap<String, (Vec<f32>, usize)>,
     /// 供 `load_topic_centroids_arc` 零拷贝读取的质心快照
     centroids_arc: Arc<HashMap<String, Vec<f32>>>,
+    /// 与该整篇缓存成对共享的独立长文子块向量缓存句柄（确保旧版 `open_with_cache`/`open_read_only` 零改动即可共享）
+    paired_chunk_cache: SharedChunkVectorCache,
+}
+
+impl Default for VectorMatrixCache {
+    fn default() -> Self {
+        Self {
+            model_id: String::new(),
+            dims: 0,
+            data: Vec::new(),
+            ids: Vec::new(),
+            id_to_row: HashMap::new(),
+            topics_by_row: Vec::new(),
+            locked_by_row: Vec::new(),
+            centroids: HashMap::new(),
+            centroids_dirty: false,
+            loaded: false,
+            db_rev: 0,
+            aux_vectors: HashMap::new(),
+            flags_by_row: Vec::new(),
+            note_kind_by_row: Vec::new(),
+            created_at_ms_by_row: Vec::new(),
+            updated_at_ms_by_row: Vec::new(),
+            tags_lc_by_row: Vec::new(),
+            centroid_sums: HashMap::new(),
+            centroids_arc: Arc::new(HashMap::new()),
+            paired_chunk_cache: new_shared_chunk_vector_cache(),
+        }
+    }
 }
 
 impl VectorMatrixCache {
@@ -602,6 +637,176 @@ impl VectorMatrixCache {
 
 pub type SharedVectorCache = Arc<RwLock<VectorMatrixCache>>;
 
+/// 长文子块行级元数据（与 `ChunkVectorCache.data` 中的连续向量行一一对应）
+#[derive(Debug, Clone)]
+pub struct ChunkMetaRow {
+    pub chunk_id: String,
+    pub note_id: String,
+    pub source_kind: String,
+    pub seq: usize,
+    pub heading_path: String,
+    pub parent_idx: usize,
+    pub parent_start: usize,
+    pub parent_end: usize,
+    pub child_start: usize,
+    pub child_end: usize,
+}
+
+/// 独立常驻内存长文子块向量矩阵缓存（与 `VectorMatrixCache` 同构）：
+/// - 扁平连续 `data` 向量矩阵，配合 NEON SIMD `dot_product` 实现万级子块毫秒扫描；
+/// - 维护 `note_to_rows` 实现单篇笔记更新/删除的 O(chunks) 增量 swap-remove 同步；
+/// - 基于共享 `vec_rev` / `vec_changelog` 增量同步，改流/重洗（`"M"` / `"MR"`）零回表、零重载；
+/// - 检索过滤时复用 `VectorMatrixCache` 的行级 `note_id` 元数据，避免重复存储 topics/tags/flags。
+#[derive(Debug, Default)]
+pub struct ChunkVectorCache {
+    pub model_id: String,
+    pub dims: usize,
+    pub data: Vec<f32>,
+    pub metas: Vec<ChunkMetaRow>,
+    pub note_to_rows: HashMap<String, Vec<usize>>,
+    pub loaded: bool,
+    pub db_rev: i64,
+}
+
+impl ChunkVectorCache {
+    pub fn clear(&mut self) {
+        self.dims = 0;
+        self.data.clear();
+        self.metas.clear();
+        self.note_to_rows.clear();
+        self.loaded = false;
+    }
+
+    pub fn remove_note(&mut self, note_id: &str) {
+        if !self.loaded {
+            return;
+        }
+        let Some(mut rows) = self.note_to_rows.remove(note_id) else {
+            return;
+        };
+        if self.dims == 0 {
+            return;
+        }
+        // 按行号降序 swap-remove，确保每次交换的 last_row 不会指向待删除列表中的行
+        rows.sort_unstable_by(|a, b| b.cmp(a));
+        for row in rows {
+            if row >= self.metas.len() {
+                continue;
+            }
+            let last_row = self.metas.len() - 1;
+            if row != last_row {
+                let dst_start = row * self.dims;
+                let src_start = last_row * self.dims;
+                self.data
+                    .copy_within(src_start..src_start + self.dims, dst_start);
+                self.metas.swap(row, last_row);
+                let moved_note_id = self.metas[row].note_id.clone();
+                if let Some(moved_rows) = self.note_to_rows.get_mut(&moved_note_id) {
+                    for r in moved_rows.iter_mut() {
+                        if *r == last_row {
+                            *r = row;
+                            break;
+                        }
+                    }
+                }
+            }
+            self.metas.pop();
+            self.data.truncate(self.metas.len() * self.dims);
+        }
+    }
+
+    pub fn replace_note(&mut self, note_id: &str, items: Vec<(ChunkMetaRow, Vec<f32>)>) {
+        if !self.loaded {
+            return;
+        }
+        self.remove_note(note_id);
+        if items.is_empty() {
+            return;
+        }
+        for (meta, vec) in items {
+            if vec.is_empty() {
+                continue;
+            }
+            if self.dims == 0 {
+                self.dims = vec.len();
+            } else if self.dims != vec.len() {
+                self.loaded = false;
+                return;
+            }
+            let row = self.metas.len();
+            self.data.extend_from_slice(&vec);
+            self.note_to_rows
+                .entry(meta.note_id.clone())
+                .or_default()
+                .push(row);
+            self.metas.push(meta);
+        }
+    }
+}
+
+pub type SharedChunkVectorCache = Arc<RwLock<ChunkVectorCache>>;
+
+pub fn new_shared_chunk_vector_cache() -> SharedChunkVectorCache {
+    Arc::new(RwLock::new(ChunkVectorCache::default()))
+}
+
+/// 写入 `note_chunks` 的单条子块记录（偏移均为 UTF-8 字符偏移）
+#[derive(Debug, Clone)]
+pub struct ChunkInsertItem {
+    pub chunk_id: String,
+    pub source_kind: String,
+    pub seq: usize,
+    pub heading_path: String,
+    pub parent_idx: usize,
+    pub parent_start: usize,
+    pub parent_end: usize,
+    pub child_start: usize,
+    pub child_end: usize,
+    pub vector: Vec<f32>,
+}
+
+/// 子块向量语义检索的单条命中结果
+#[derive(Debug, Clone)]
+pub struct ChunkSearchHit {
+    pub chunk_id: String,
+    pub note_id: String,
+    pub source_kind: String,
+    pub seq: usize,
+    pub heading_path: String,
+    pub parent_idx: usize,
+    pub parent_start: usize,
+    pub parent_end: usize,
+    pub child_start: usize,
+    pub child_end: usize,
+    pub sim: f64,
+}
+
+/// 后台增量补算长文子块时，从 SQLite 选出的待补算笔记候选（零磁盘读）
+#[derive(Debug, Clone)]
+pub struct ChunkBackfillCandidate {
+    pub note_id: String,
+    pub title: String,
+    pub body_raw: String,
+    pub transcript_text: String,
+    pub updated_at: String,
+}
+
+/// 问答专用宽召回单条候选（包含整篇短笔记或长文命中的子块，供下游 Reranker 与父块回溯使用）
+#[derive(Debug, Clone)]
+pub struct AskRecallCandidate {
+    pub candidate_id: String,
+    pub note: NoteSummary,
+    pub body_raw: String,
+    pub transcript_text: String,
+    pub tags: Vec<String>,
+    pub updated_at_ms: i64,
+    pub keyword_score: f64,
+    pub dense_sim: f64,
+    pub recall_score: f64,
+    pub match_kind: MatchKind,
+    pub chunk: Option<ChunkSearchHit>,
+}
+
 /// 经验分布自适应相似度阈值校准结果
 #[derive(Debug, Clone, Copy)]
 pub struct SimilarityCalibration {
@@ -720,6 +925,7 @@ pub fn build_embed_text(meta: &NoteMeta, body: &str, transcript_text: &str) -> S
 pub struct IndexDb {
     conn: Connection,
     vector_cache: SharedVectorCache,
+    chunk_vector_cache: SharedChunkVectorCache,
     read_only: bool,
 }
 
@@ -730,8 +936,21 @@ impl IndexDb {
         Self::open_with_cache(db_path, new_shared_vector_cache())
     }
 
-    /// 打开或初始化 SQLite 索引库并共享外部常驻向量缓存
+    /// 打开或初始化 SQLite 索引库并共享外部常驻向量缓存（自动共享成对的 `SharedChunkVectorCache`）
     pub fn open_with_cache(db_path: &Path, cache: SharedVectorCache) -> Result<Self> {
+        let chunk_cache = {
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&guard.paired_chunk_cache)
+        };
+        Self::open_with_caches(db_path, cache, chunk_cache)
+    }
+
+    /// 打开或初始化 SQLite 索引库并显式传入整篇向量缓存与子块向量缓存
+    pub fn open_with_caches(
+        db_path: &Path,
+        cache: SharedVectorCache,
+        chunk_cache: SharedChunkVectorCache,
+    ) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -751,6 +970,7 @@ impl IndexDb {
         let db = Self {
             conn,
             vector_cache: cache,
+            chunk_vector_cache: chunk_cache,
             read_only: false,
         };
         db.init_schema()?;
@@ -759,6 +979,19 @@ impl IndexDb {
 
     /// 只读模式打开 SQLite 索引库（供 Tauri 只读连接池并发服务读请求，彻底摆脱写锁阻塞）
     pub fn open_read_only(db_path: &Path, cache: SharedVectorCache) -> Result<Self> {
+        let chunk_cache = {
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(&guard.paired_chunk_cache)
+        };
+        Self::open_read_only_with_caches(db_path, cache, chunk_cache)
+    }
+
+    /// 只读模式打开 SQLite 索引库并显式传入整篇向量缓存与子块向量缓存
+    pub fn open_read_only_with_caches(
+        db_path: &Path,
+        cache: SharedVectorCache,
+        chunk_cache: SharedChunkVectorCache,
+    ) -> Result<Self> {
         let conn = Connection::open_with_flags(
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -775,12 +1008,17 @@ impl IndexDb {
         Ok(Self {
             conn,
             vector_cache: cache,
+            chunk_vector_cache: chunk_cache,
             read_only: true,
         })
     }
 
     pub fn vector_cache(&self) -> SharedVectorCache {
         Arc::clone(&self.vector_cache)
+    }
+
+    pub fn chunk_vector_cache(&self) -> SharedChunkVectorCache {
+        Arc::clone(&self.chunk_vector_cache)
     }
 
     fn init_schema(&self) -> Result<()> {
@@ -866,6 +1104,26 @@ impl IndexDb {
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY(note_id) REFERENCES notes_meta(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS note_chunks (
+                chunk_id TEXT PRIMARY KEY,
+                note_id TEXT NOT NULL,
+                source_kind TEXT NOT NULL DEFAULT 'body',
+                seq INTEGER NOT NULL DEFAULT 0,
+                heading_path TEXT NOT NULL DEFAULT '',
+                parent_idx INTEGER NOT NULL DEFAULT 0,
+                parent_start INTEGER NOT NULL DEFAULT 0,
+                parent_end INTEGER NOT NULL DEFAULT 0,
+                child_start INTEGER NOT NULL DEFAULT 0,
+                child_end INTEGER NOT NULL DEFAULT 0,
+                model_id TEXT NOT NULL,
+                dims INTEGER NOT NULL,
+                vector BLOB NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES notes_meta(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_note_chunks_note ON note_chunks(note_id);
+            CREATE INDEX IF NOT EXISTS idx_note_chunks_model ON note_chunks(model_id, note_id);
 
             CREATE TABLE IF NOT EXISTS auxiliary_embeddings (
                 cache_key TEXT NOT NULL,
@@ -1550,15 +1808,24 @@ impl IndexDb {
                     .collect();
 
                 let needs_full = changes.is_empty()
-                    || changes.iter().any(|(_, op)| op == "R")
+                    || changes.iter().any(|(_, op)| op == "R" || op == "MR")
                     || changes.len() > MAX_INCREMENTAL_VEC_REV_GAP as usize;
 
                 if !needs_full {
                     let mut touched_ids: HashSet<String> = HashSet::with_capacity(changes.len());
-                    for (nid, _) in &changes {
-                        if !nid.is_empty() {
+                    for (nid, op) in &changes {
+                        // op == "C" 仅代表长文子块变更，不影响整篇向量缓存
+                        if op != "C" && !nid.is_empty() {
                             touched_ids.insert(nid.clone());
                         }
+                    }
+
+                    if touched_ids.is_empty() {
+                        let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+                        if guard.loaded && guard.model_id == model_id && db_rev >= guard.db_rev {
+                            guard.db_rev = db_rev;
+                        }
+                        return Ok(());
                     }
 
                     let mut latest_rows: HashMap<
@@ -1819,15 +2086,525 @@ impl IndexDb {
         load_res
     }
 
+    /// 确保常驻长文子块向量矩阵缓存已针对当前 `model_id` 与数据库版本号就绪：
+    /// - 独立单飞锁防并发击穿；
+    /// - 纯元数据改流（`"M"` / `"MR"`）零回表、零重载，直接推进 `db_rev`；
+    /// - 跨进程小步增量更新走 `vec_changelog` O(Δ) 同步；全量加载使用 `as_blob()` 零拷贝直写。
+    pub fn ensure_chunk_vector_cache_loaded(&self, model_id: &str) -> Result<()> {
+        let fast_rev = self.current_db_rev();
+        {
+            let guard = self
+                .chunk_vector_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.loaded && guard.model_id == model_id && guard.db_rev == fast_rev {
+                return Ok(());
+            }
+        }
+
+        let _load_guard = chunk_vector_cache_load_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let (cached_loaded, cached_same_model, cached_rev) = {
+            let guard = self
+                .chunk_vector_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            (guard.loaded, guard.model_id == model_id, guard.db_rev)
+        };
+
+        let started_read_tx = self.conn.is_autocommit();
+        if started_read_tx {
+            self.conn.execute_batch("BEGIN DEFERRED;")?;
+        }
+        let load_res = (|| -> Result<()> {
+            let db_rev = self.current_db_rev();
+            if cached_loaded && cached_same_model && cached_rev == db_rev {
+                return Ok(());
+            }
+
+            // 尝试 O(Δ) 增量追平
+            if cached_loaded
+                && cached_same_model
+                && cached_rev > 0
+                && db_rev > cached_rev
+                && (db_rev - cached_rev) <= MAX_INCREMENTAL_VEC_REV_GAP
+            {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT note_id, op FROM vec_changelog WHERE rev > ?1 AND rev <= ?2 ORDER BY rev ASC",
+                )?;
+                let changes: Vec<(String, String)> = stmt
+                    .query_map(params![cached_rev, db_rev], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?
+                    .filter_map(|r| r.ok())
+                    .collect();
+
+                let needs_full = changes.is_empty()
+                    || changes.iter().any(|(_, op)| op == "R")
+                    || changes.len() > MAX_INCREMENTAL_VEC_REV_GAP as usize;
+
+                if !needs_full {
+                    let mut touched_ids: HashSet<String> = HashSet::with_capacity(changes.len());
+                    for (nid, op) in &changes {
+                        // 纯改流/元数据变更（"M" / "MR"）绝不触碰子块向量
+                        if op != "M" && op != "MR" && !nid.is_empty() {
+                            touched_ids.insert(nid.clone());
+                        }
+                    }
+
+                    if touched_ids.is_empty() {
+                        let mut guard = self
+                            .chunk_vector_cache
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if guard.loaded && guard.model_id == model_id && db_rev >= guard.db_rev {
+                            guard.db_rev = db_rev;
+                        }
+                        return Ok(());
+                    }
+
+                    let mut latest_by_note: HashMap<String, Vec<(ChunkMetaRow, Vec<f32>)>> =
+                        HashMap::with_capacity(touched_ids.len());
+                    let mut fetch_stmt = self.conn.prepare_cached(
+                        "SELECT c.chunk_id, c.note_id, c.source_kind, c.seq, c.heading_path,
+                                c.parent_idx, c.parent_start, c.parent_end, c.child_start, c.child_end,
+                                c.vector
+                         FROM note_chunks c
+                         JOIN notes_meta m ON m.id = c.note_id
+                         WHERE c.note_id = ?1 AND c.model_id = ?2 AND m.in_trash = 0
+                         ORDER BY c.seq ASC",
+                    )?;
+                    for nid in &touched_ids {
+                        let mut rows = fetch_stmt.query(params![nid, model_id])?;
+                        let mut list = Vec::new();
+                        while let Some(r) = rows.next()? {
+                            let blob = r.get_ref(10)?.as_blob().map_err(|e| {
+                                rusqlite::Error::FromSqlConversionFailure(
+                                    10,
+                                    rusqlite::types::Type::Blob,
+                                    Box::new(e),
+                                )
+                            })?;
+                            if blob.is_empty() || blob.len() % 4 != 0 {
+                                continue;
+                            }
+                            let vec = decode_vector_le(blob);
+                            let meta = ChunkMetaRow {
+                                chunk_id: r.get(0)?,
+                                note_id: r.get(1)?,
+                                source_kind: r.get(2)?,
+                                seq: r.get::<_, i64>(3)?.max(0) as usize,
+                                heading_path: r.get(4)?,
+                                parent_idx: r.get::<_, i64>(5)?.max(0) as usize,
+                                parent_start: r.get::<_, i64>(6)?.max(0) as usize,
+                                parent_end: r.get::<_, i64>(7)?.max(0) as usize,
+                                child_start: r.get::<_, i64>(8)?.max(0) as usize,
+                                child_end: r.get::<_, i64>(9)?.max(0) as usize,
+                            };
+                            list.push((meta, vec));
+                        }
+                        latest_by_note.insert(nid.clone(), list);
+                    }
+
+                    let mut guard = self
+                        .chunk_vector_cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.loaded && guard.model_id == model_id && db_rev >= guard.db_rev {
+                        for nid in touched_ids {
+                            let list = latest_by_note.remove(&nid).unwrap_or_default();
+                            guard.replace_note(&nid, list);
+                        }
+                        if guard.loaded {
+                            guard.db_rev = db_rev;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            // 全量加载
+            let (est_rows, est_dims): (i64, i64) = self
+                .conn
+                .prepare_cached(
+                    "SELECT COUNT(*), COALESCE(MAX(c.dims), 0)
+                     FROM note_chunks c
+                     JOIN notes_meta m ON m.id = c.note_id
+                     WHERE m.in_trash = 0 AND c.model_id = ?1",
+                )?
+                .query_row(params![model_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let est_rows = est_rows.max(0) as usize;
+            let est_dims = est_dims.max(0) as usize;
+
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT c.chunk_id, c.note_id, c.source_kind, c.seq, c.heading_path,
+                        c.parent_idx, c.parent_start, c.parent_end, c.child_start, c.child_end,
+                        c.dims, c.vector
+                 FROM note_chunks c
+                 JOIN notes_meta m ON m.id = c.note_id
+                 WHERE m.in_trash = 0 AND c.model_id = ?1",
+            )?;
+
+            let mut metas = Vec::with_capacity(est_rows);
+            let mut note_to_rows: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut data = Vec::with_capacity(est_rows.saturating_mul(est_dims));
+            let mut matrix_dims = 0usize;
+
+            let mut rows = stmt.query(params![model_id])?;
+            while let Some(row) = rows.next()? {
+                let blob = row.get_ref(11)?.as_blob().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        11,
+                        rusqlite::types::Type::Blob,
+                        Box::new(e),
+                    )
+                })?;
+                let vec_len = blob.len() / 4;
+                if vec_len == 0 || blob.len() % 4 != 0 {
+                    continue;
+                }
+                let dims_hint = row.get::<_, i64>(10)?.max(0) as usize;
+                if matrix_dims == 0 {
+                    matrix_dims = if dims_hint > 0 && dims_hint == vec_len {
+                        dims_hint
+                    } else {
+                        vec_len
+                    };
+                } else if vec_len != matrix_dims {
+                    continue;
+                }
+
+                let note_id: String = row.get(1)?;
+                let meta = ChunkMetaRow {
+                    chunk_id: row.get(0)?,
+                    note_id: note_id.clone(),
+                    source_kind: row.get(2)?,
+                    seq: row.get::<_, i64>(3)?.max(0) as usize,
+                    heading_path: row.get(4)?,
+                    parent_idx: row.get::<_, i64>(5)?.max(0) as usize,
+                    parent_start: row.get::<_, i64>(6)?.max(0) as usize,
+                    parent_end: row.get::<_, i64>(7)?.max(0) as usize,
+                    child_start: row.get::<_, i64>(8)?.max(0) as usize,
+                    child_end: row.get::<_, i64>(9)?.max(0) as usize,
+                };
+                let row_idx = metas.len();
+                metas.push(meta);
+                note_to_rows.entry(note_id).or_default().push(row_idx);
+                for chunk in blob.chunks_exact(4) {
+                    data.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+            }
+
+            let mut guard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if !guard.loaded || guard.model_id != model_id || db_rev >= guard.db_rev {
+                guard.model_id = model_id.to_string();
+                guard.dims = matrix_dims;
+                guard.data = data;
+                guard.metas = metas;
+                guard.note_to_rows = note_to_rows;
+                guard.loaded = true;
+                guard.db_rev = db_rev;
+            }
+            Ok(())
+        })();
+
+        if started_read_tx {
+            let _ = self.conn.execute_batch("COMMIT;");
+        }
+        load_res
+    }
+
+    /// 原子替换单篇笔记在 `note_chunks` 中的所有长文子块向量，并增量同步常驻 `ChunkVectorCache`
+    pub fn replace_note_chunks(
+        &self,
+        note_id: &str,
+        model_id: &str,
+        chunks: &[ChunkInsertItem],
+        updated_at: &str,
+    ) -> Result<()> {
+        let rev = self.run_in_immediate_tx(|| {
+            // 确认该笔记存在且未进回收站，防止并发删除/软删后写入孤儿子块
+            let in_trash_opt: Option<i64> = self
+                .conn
+                .prepare_cached("SELECT in_trash FROM notes_meta WHERE id = ?1")?
+                .query_row(params![note_id], |r| r.get(0))
+                .optional()?;
+            let Some(in_trash) = in_trash_opt else {
+                return Ok(self.current_db_rev());
+            };
+            self.conn
+                .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?
+                .execute(params![note_id])?;
+            if in_trash == 0 && !chunks.is_empty() {
+                let mut ins = self.conn.prepare_cached(
+                    "INSERT INTO note_chunks (
+                        chunk_id, note_id, source_kind, seq, heading_path,
+                        parent_idx, parent_start, parent_end, child_start, child_end,
+                        model_id, dims, vector, updated_at
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5,
+                        ?6, ?7, ?8, ?9, ?10,
+                        ?11, ?12, ?13, ?14
+                    )",
+                )?;
+                for item in chunks {
+                    if item.vector.is_empty() {
+                        continue;
+                    }
+                    let blob = encode_vector_le(&item.vector);
+                    ins.execute(params![
+                        item.chunk_id,
+                        note_id,
+                        item.source_kind,
+                        item.seq as i64,
+                        item.heading_path,
+                        item.parent_idx as i64,
+                        item.parent_start as i64,
+                        item.parent_end as i64,
+                        item.child_start as i64,
+                        item.child_end as i64,
+                        model_id,
+                        item.vector.len() as i64,
+                        blob,
+                        updated_at,
+                    ])?;
+                }
+            }
+            let rev = self.bump_db_rev()?;
+            self.record_vec_changelog(rev, note_id, "C")?;
+            Ok(rev)
+        })?;
+
+        // 同步推进整篇缓存 db_rev（无需重载整篇矩阵）
+        {
+            let mut doc_guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+            if doc_guard.loaded && rev >= doc_guard.db_rev {
+                doc_guard.db_rev = rev;
+            }
+        }
+
+        // 增量同步常驻子块缓存
+        {
+            let mut guard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.loaded && guard.model_id == model_id {
+                let cache_items: Vec<(ChunkMetaRow, Vec<f32>)> = chunks
+                    .iter()
+                    .filter(|c| !c.vector.is_empty())
+                    .map(|c| {
+                        (
+                            ChunkMetaRow {
+                                chunk_id: c.chunk_id.clone(),
+                                note_id: note_id.to_string(),
+                                source_kind: c.source_kind.clone(),
+                                seq: c.seq,
+                                heading_path: c.heading_path.clone(),
+                                parent_idx: c.parent_idx,
+                                parent_start: c.parent_start,
+                                parent_end: c.parent_end,
+                                child_start: c.child_start,
+                                child_end: c.child_end,
+                            },
+                            c.vector.clone(),
+                        )
+                    })
+                    .collect();
+                guard.replace_note(note_id, cache_items);
+                if guard.loaded && rev >= guard.db_rev {
+                    guard.db_rev = rev;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 删除单篇笔记的全部子块向量并增量同步常驻 `ChunkVectorCache`
+    pub fn delete_note_chunks(&self, note_id: &str) -> Result<()> {
+        let rev_opt = self.run_in_immediate_tx(|| {
+            let deleted = self
+                .conn
+                .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?
+                .execute(params![note_id])?;
+            if deleted > 0 {
+                let rev = self.bump_db_rev()?;
+                self.record_vec_changelog(rev, note_id, "C")?;
+                Ok(Some(rev))
+            } else {
+                Ok(None)
+            }
+        })?;
+
+        if let Some(rev) = rev_opt {
+            {
+                let mut doc_guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+                if doc_guard.loaded && rev >= doc_guard.db_rev {
+                    doc_guard.db_rev = rev;
+                }
+            }
+            let mut guard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if guard.loaded {
+                guard.remove_note(note_id);
+                if rev >= guard.db_rev {
+                    guard.db_rev = rev;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 查出尚未拥有当前 `model_id` 子块向量的活跃长笔记（`length(body_raw) + length(transcript_text) > threshold_chars`），
+    /// 供后台幂等增量补算调用（按最近更新优先，零磁盘读）
+    pub fn list_notes_needing_chunk_backfill(
+        &self,
+        model_id: &str,
+        threshold_chars: usize,
+        limit: usize,
+    ) -> Result<Vec<ChunkBackfillCandidate>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.title, m.body_raw, m.transcript_text, m.updated_at
+             FROM notes_meta m
+             WHERE m.in_trash = 0
+               AND (length(m.body_raw) + length(m.transcript_text)) > ?1
+               AND NOT EXISTS (
+                   SELECT 1 FROM note_chunks c
+                   WHERE c.note_id = m.id AND c.model_id = ?2
+               )
+             ORDER BY m.updated_at_ms DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![threshold_chars as i64, model_id, limit as i64],
+            |r| {
+                Ok(ChunkBackfillCandidate {
+                    note_id: r.get(0)?,
+                    title: r.get(1)?,
+                    body_raw: r.get(2)?,
+                    transcript_text: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    updated_at: r.get(4)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 在常驻 `ChunkVectorCache` 上执行 NEON SIMD 子块语义检索，并复用 `VectorMatrixCache` 行级 `note_id` 元数据零 SQL 过滤
+    pub fn search_chunks_semantic_filtered(
+        &self,
+        q_vec: &[f32],
+        model_id: &str,
+        threshold: f64,
+        search_filter: Option<&SearchQuery>,
+        top_k: usize,
+    ) -> Result<Vec<ChunkSearchHit>> {
+        if q_vec.is_empty() || top_k == 0 {
+            return Ok(Vec::new());
+        }
+        if search_filter.is_some() {
+            self.ensure_vector_cache_loaded(model_id)?;
+        }
+        self.ensure_chunk_vector_cache_loaded(model_id)?;
+
+        // 固定锁序：始终先读 vector_cache，再读 chunk_vector_cache
+        let doc_guard_opt = search_filter.map(|_| {
+            self.vector_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        let chunk_guard = self
+            .chunk_vector_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let dims = chunk_guard.dims;
+        if dims == 0 || q_vec.len() != dims || chunk_guard.metas.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut scored: Vec<(usize, f64)> = Vec::new();
+        for row in 0..chunk_guard.metas.len() {
+            if let (Some(q), Some(ref doc_guard)) = (search_filter, &doc_guard_opt) {
+                let nid = &chunk_guard.metas[row].note_id;
+                match doc_guard.id_to_row.get(nid) {
+                    Some(&doc_row) => {
+                        if !doc_guard.row_matches_search_filter(doc_row, q) {
+                            continue;
+                        }
+                    }
+                    None => continue,
+                }
+            }
+            let row_vec = &chunk_guard.data[row * dims..(row + 1) * dims];
+            let sim = dot_product(q_vec, row_vec);
+            if sim >= threshold {
+                scored.push((row, sim));
+            }
+        }
+
+        if scored.len() > top_k {
+            scored.select_nth_unstable_by(top_k, |a, b| {
+                b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            scored.truncate(top_k);
+        }
+        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let hits = scored
+            .into_iter()
+            .map(|(row, sim)| {
+                let m = &chunk_guard.metas[row];
+                ChunkSearchHit {
+                    chunk_id: m.chunk_id.clone(),
+                    note_id: m.note_id.clone(),
+                    source_kind: m.source_kind.clone(),
+                    seq: m.seq,
+                    heading_path: m.heading_path.clone(),
+                    parent_idx: m.parent_idx,
+                    parent_start: m.parent_start,
+                    parent_end: m.parent_end,
+                    child_start: m.child_start,
+                    child_end: m.child_end,
+                    sim,
+                }
+            })
+            .collect();
+        Ok(hits)
+    }
+
     pub fn invalidate_vector_cache(&self) {
-        let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.clear_matrix();
+        {
+            let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+            guard.clear_matrix();
+        }
+        {
+            let mut cguard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            cguard.clear();
+        }
     }
 
     pub fn clear_all(&self) -> Result<()> {
         let rev = self.run_in_immediate_tx(|| {
             self.conn.execute_batch(
                 "
+                DELETE FROM note_chunks;
                 DELETE FROM note_embeddings;
                 DELETE FROM note_topics;
                 DELETE FROM note_tags;
@@ -1841,9 +2618,19 @@ impl IndexDb {
             self.record_vec_changelog(rev, "", "R")?;
             Ok(rev)
         })?;
-        let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.clear_matrix();
-        guard.db_rev = rev;
+        {
+            let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+            guard.clear_matrix();
+            guard.db_rev = rev;
+        }
+        {
+            let mut cguard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            cguard.clear();
+            cguard.db_rev = rev;
+        }
         Ok(())
     }
 
@@ -1961,7 +2748,7 @@ impl IndexDb {
             None
         };
 
-        let rev = self.run_in_immediate_tx(|| {
+        let (rev, should_drop_chunks) = self.run_in_immediate_tx(|| {
             let mut stmt_meta = self.conn.prepare_cached(
                 "
                 INSERT INTO notes_meta (
@@ -2011,11 +2798,24 @@ impl IndexDb {
                     END
                 ",
             )?;
-            let existed_rowid: Option<i64> = self
+            let existed_info: Option<(i64, String, String)> = self
                 .conn
-                .prepare_cached("SELECT rowid FROM notes_meta WHERE id = ?1")?
-                .query_row(params![meta.id], |r| r.get(0))
+                .prepare_cached("SELECT rowid, body_raw, transcript_text FROM notes_meta WHERE id = ?1")?
+                .query_row(params![meta.id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    ))
+                })
                 .optional()?;
+            let existed_rowid = existed_info.as_ref().map(|(r, _, _)| *r);
+            let content_changed = match existed_info.as_ref() {
+                Some((_, old_body, old_transcript)) => {
+                    old_body != body || old_transcript != transcript_text
+                }
+                None => false,
+            };
 
             stmt_meta.execute(params![
                 meta.id,
@@ -2166,45 +2966,79 @@ impl IndexDb {
                     .execute(params![meta.id])?;
             }
 
+            // 仅当进回收站，或非 skip_embedding 路径下正文/逐字稿确实变化或无有效向量时清理陈旧子块；
+            // 纯元数据更新（persist_active_note_metadata_only -> skip_embedding=true）绝不删除或重算 note_chunks！
+            let should_drop_chunks =
+                in_trash || (!skip_embedding && (content_changed || computed_vec.is_none()));
+            if should_drop_chunks {
+                self.conn
+                    .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?
+                    .execute(params![meta.id])?;
+            }
+
             let rev = self.bump_db_rev()?;
-            self.record_vec_changelog(rev, &meta.id, if in_trash { "D" } else { "U" })?;
-            Ok(rev)
+            let changelog_op = if in_trash {
+                "D"
+            } else if skip_embedding && !should_drop_chunks {
+                "M"
+            } else {
+                "U"
+            };
+            self.record_vec_changelog(rev, &meta.id, changelog_op)?;
+            Ok((rev, should_drop_chunks))
         })?;
 
         // 增量同步常驻向量矩阵缓存（O(1) 质心维护 + 元数据位标志同步）
-        let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
-        if guard.loaded && guard.model_id == embedder.model_id() {
-            if in_trash {
-                guard.remove_row(&meta.id);
-            } else if let Some(ref vec) = computed_vec {
-                let tags_lc: Vec<String> = meta.tags.iter().map(|t| t.to_lowercase()).collect();
-                guard.upsert_row_full(
-                    &meta.id,
-                    vec,
-                    meta.topics.clone(),
-                    meta.topics_locked,
-                    cache_flags,
-                    meta.note_kind,
-                    created_at_ms,
-                    updated_at_ms,
-                    tags_lc,
-                );
-            } else if skip_embedding {
-                let tags_lc: Vec<String> = meta.tags.iter().map(|t| t.to_lowercase()).collect();
-                guard.update_row_meta_full(
-                    &meta.id,
-                    meta.topics.clone(),
-                    meta.topics_locked,
-                    cache_flags,
-                    meta.note_kind,
-                    updated_at_ms,
-                    tags_lc,
-                );
-            } else {
-                guard.remove_row(&meta.id);
+        {
+            let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.loaded && guard.model_id == embedder.model_id() {
+                if in_trash {
+                    guard.remove_row(&meta.id);
+                } else if let Some(ref vec) = computed_vec {
+                    let tags_lc: Vec<String> = meta.tags.iter().map(|t| t.to_lowercase()).collect();
+                    guard.upsert_row_full(
+                        &meta.id,
+                        vec,
+                        meta.topics.clone(),
+                        meta.topics_locked,
+                        cache_flags,
+                        meta.note_kind,
+                        created_at_ms,
+                        updated_at_ms,
+                        tags_lc,
+                    );
+                } else if skip_embedding {
+                    let tags_lc: Vec<String> = meta.tags.iter().map(|t| t.to_lowercase()).collect();
+                    guard.update_row_meta_full(
+                        &meta.id,
+                        meta.topics.clone(),
+                        meta.topics_locked,
+                        cache_flags,
+                        meta.note_kind,
+                        updated_at_ms,
+                        tags_lc,
+                    );
+                } else {
+                    guard.remove_row(&meta.id);
+                }
+                if rev >= guard.db_rev {
+                    guard.db_rev = rev;
+                }
             }
-            if rev >= guard.db_rev {
-                guard.db_rev = rev;
+        }
+        // 同步常驻子块缓存：进回收站或正文变更清理陈旧子块；纯元数据改流仅推进 db_rev
+        {
+            let mut cguard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if cguard.loaded {
+                if should_drop_chunks {
+                    cguard.remove_note(&meta.id);
+                }
+                if rev >= cguard.db_rev {
+                    cguard.db_rev = rev;
+                }
             }
         }
         Ok(())
@@ -2500,6 +3334,9 @@ impl IndexDb {
         let mut stmt_del_emb = self
             .conn
             .prepare_cached("DELETE FROM note_embeddings WHERE note_id = ?1")?;
+        let mut stmt_del_chunks = self
+            .conn
+            .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?;
         let mut stmt_ins_emb = self.conn.prepare_cached(
             "INSERT INTO note_embeddings (note_id, model_id, dims, vector, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -2631,6 +3468,7 @@ impl IndexDb {
                 }
             } else if !skip_delete_existing {
                 stmt_del_emb.execute(params![meta.id])?;
+                stmt_del_chunks.execute(params![meta.id])?;
             }
         }
         Ok(())
@@ -2663,42 +3501,64 @@ impl IndexDb {
             Ok(rev)
         })?;
 
-        let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
-        if guard.loaded && guard.model_id == model_id {
-            if items.len() <= 64 {
-                for item in items {
-                    if item.in_trash {
-                        guard.remove_row(&item.meta.id);
-                    } else if let Some(vec) = item.embedding {
-                        if !vec.is_empty() {
-                            let flags = pack_note_flags(
-                                item.meta.has_image,
-                                item.meta.has_code,
-                                item.meta.has_todo,
-                                item.meta.has_link,
-                                item.meta.has_audio || !item.meta.recordings.is_empty(),
-                            );
-                            let tags_lc: Vec<String> =
-                                item.meta.tags.iter().map(|t| t.to_lowercase()).collect();
-                            guard.upsert_row_full(
-                                &item.meta.id,
-                                vec,
-                                item.meta.topics.clone(),
-                                item.meta.topics_locked,
-                                flags,
-                                item.meta.note_kind,
-                                item.meta.created_at.timestamp_millis(),
-                                item.meta.updated_at.timestamp_millis(),
-                                tags_lc,
-                            );
+        {
+            let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.loaded && guard.model_id == model_id {
+                if items.len() <= 64 {
+                    for item in items {
+                        if item.in_trash {
+                            guard.remove_row(&item.meta.id);
+                        } else if let Some(vec) = item.embedding {
+                            if !vec.is_empty() {
+                                let flags = pack_note_flags(
+                                    item.meta.has_image,
+                                    item.meta.has_code,
+                                    item.meta.has_todo,
+                                    item.meta.has_link,
+                                    item.meta.has_audio || !item.meta.recordings.is_empty(),
+                                );
+                                let tags_lc: Vec<String> =
+                                    item.meta.tags.iter().map(|t| t.to_lowercase()).collect();
+                                guard.upsert_row_full(
+                                    &item.meta.id,
+                                    vec,
+                                    item.meta.topics.clone(),
+                                    item.meta.topics_locked,
+                                    flags,
+                                    item.meta.note_kind,
+                                    item.meta.created_at.timestamp_millis(),
+                                    item.meta.updated_at.timestamp_millis(),
+                                    tags_lc,
+                                );
+                            }
                         }
                     }
+                    if rev >= guard.db_rev {
+                        guard.db_rev = rev;
+                    }
+                } else {
+                    guard.clear_matrix();
                 }
-                if rev >= guard.db_rev {
-                    guard.db_rev = rev;
+            }
+        }
+        {
+            let mut cguard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if cguard.loaded && cguard.model_id == model_id {
+                if items.len() <= 64 {
+                    for item in items {
+                        if item.in_trash {
+                            cguard.remove_note(&item.meta.id);
+                        }
+                    }
+                    if rev >= cguard.db_rev {
+                        cguard.db_rev = rev;
+                    }
+                } else {
+                    cguard.clear();
                 }
-            } else {
-                guard.clear_matrix();
             }
         }
         Ok(())
@@ -2714,6 +3574,7 @@ impl IndexDb {
         let rev = self.run_in_immediate_tx(|| {
             self.conn.execute_batch(
                 "
+                DELETE FROM note_chunks;
                 DELETE FROM note_embeddings;
                 DELETE FROM note_topics;
                 DELETE FROM note_tags;
@@ -2839,6 +3700,16 @@ impl IndexDb {
         guard.loaded = true;
         guard.db_rev = rev;
         drop(guard);
+        {
+            let mut cguard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            cguard.clear();
+            cguard.model_id = model_id.to_string();
+            cguard.loaded = true;
+            cguard.db_rev = rev;
+        }
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok(())
     }
@@ -2941,27 +3812,39 @@ impl IndexDb {
             let rev = self.bump_db_rev()?;
             if updates.len() <= 32 {
                 for u in updates {
-                    self.record_vec_changelog(rev, &u.id, "U")?;
+                    self.record_vec_changelog(rev, &u.id, "M")?;
                 }
             } else {
-                self.record_vec_changelog(rev, "", "R")?;
+                self.record_vec_changelog(rev, "", "MR")?;
             }
             Ok(rev)
         })?;
 
-        let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
-        if guard.loaded {
-            if updates.len() <= 64 {
-                for u in updates {
-                    guard.update_row_meta(&u.id, u.topics.clone(), u.topics_locked);
+        {
+            let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.loaded {
+                if updates.len() <= 64 {
+                    for u in updates {
+                        guard.update_row_meta(&u.id, u.topics.clone(), u.topics_locked);
+                    }
+                } else {
+                    for u in updates {
+                        guard.update_row_meta_deferred(&u.id, u.topics.clone(), u.topics_locked);
+                    }
                 }
-            } else {
-                for u in updates {
-                    guard.update_row_meta_deferred(&u.id, u.topics.clone(), u.topics_locked);
+                if rev >= guard.db_rev {
+                    guard.db_rev = rev;
                 }
             }
-            if rev >= guard.db_rev {
-                guard.db_rev = rev;
+        }
+        // 批量改流/重洗绝不触碰 note_chunks，同步推进 chunk_vector_cache 的 db_rev 避免误重载
+        {
+            let mut cguard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if cguard.loaded && rev >= cguard.db_rev {
+                cguard.db_rev = rev;
             }
         }
         if updates.len() >= 500 {
@@ -2989,6 +3872,9 @@ impl IndexDb {
                     .execute(params![rowid])?;
             }
             self.conn
+                .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?
+                .execute(params![id])?;
+            self.conn
                 .prepare_cached("DELETE FROM note_embeddings WHERE note_id = ?1")?
                 .execute(params![id])?;
             self.conn
@@ -3005,11 +3891,25 @@ impl IndexDb {
             Ok(rev)
         })?;
 
-        let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
-        if guard.loaded {
-            guard.remove_row(id);
-            if rev >= guard.db_rev {
-                guard.db_rev = rev;
+        {
+            let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+            if guard.loaded {
+                guard.remove_row(id);
+                if rev >= guard.db_rev {
+                    guard.db_rev = rev;
+                }
+            }
+        }
+        {
+            let mut cguard = self
+                .chunk_vector_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if cguard.loaded {
+                cguard.remove_note(id);
+                if rev >= cguard.db_rev {
+                    cguard.db_rev = rev;
+                }
             }
         }
         Ok(())
@@ -3944,14 +4844,78 @@ impl IndexDb {
             Vec::new()
         };
 
-        // 2. 语义检索（直接基于常驻连续向量矩阵元数据位标志零 SQL 过滤 + NEON SIMD 点积）
+        // 2. 语义检索：只算一次查询向量，同时扫描整篇 VectorMatrixCache 与长文子块 ChunkVectorCache，
+        //    按 note_id 聚合取 max(doc_sim, best_chunk_sim) 并记录最佳命中子块偏移区间
+        let mut best_chunk_by_note: HashMap<String, ChunkSearchHit> = HashMap::new();
+        let mut doc_sim_by_note: HashMap<String, f64> = HashMap::new();
         let semantic_ranked = if q.mode != SearchMode::Keyword {
-            self.run_semantic_search_filtered(query_trimmed, has_extra_filter.then_some(q), embedder)?
+            if let Some(q_vec) = embedder.try_embed_query(query_trimmed) {
+                let threshold = embedder.semantic_search_threshold();
+                let filter_opt = has_extra_filter.then_some(q);
+                let doc_sem = self.run_semantic_search_with_vec(
+                    &q_vec,
+                    embedder.model_id(),
+                    threshold,
+                    filter_opt,
+                    50,
+                )?;
+                let chunk_sem = self.search_chunks_semantic_filtered(
+                    &q_vec,
+                    embedder.model_id(),
+                    threshold,
+                    filter_opt,
+                    80,
+                )?;
+
+                let mut combined_sem: HashMap<String, f64> =
+                    HashMap::with_capacity(doc_sem.len() + chunk_sem.len());
+                for (nid, sim) in doc_sem {
+                    doc_sim_by_note.insert(nid.clone(), sim);
+                    combined_sem.insert(nid, sim);
+                }
+                for hit in chunk_sem {
+                    let nid = hit.note_id.clone();
+                    let sim = hit.sim;
+                    combined_sem
+                        .entry(nid.clone())
+                        .and_modify(|e| {
+                            if sim > *e {
+                                *e = sim;
+                            }
+                        })
+                        .or_insert(sim);
+                    best_chunk_by_note
+                        .entry(nid)
+                        .and_modify(|existing| {
+                            if sim > existing.sim {
+                                *existing = hit.clone();
+                            }
+                        })
+                        .or_insert(hit);
+                }
+
+                let mut ranked: Vec<(String, f64)> = combined_sem.into_iter().collect();
+                const SEM_TOP_K: usize = 50;
+                if ranked.len() > SEM_TOP_K {
+                    ranked.select_nth_unstable_by(SEM_TOP_K, |a, b| {
+                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    ranked.truncate(SEM_TOP_K);
+                }
+                ranked.sort_by(|a, b| {
+                    b.1.partial_cmp(&a.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.0.cmp(&b.0))
+                });
+                ranked
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
 
-        // 3. 排序融合
+        // 3. 排序融合（Hybrid 升级为置信度门控融合 hybrid_fuse_gated）
         let kw_set: HashSet<&str> = keyword_ranked.iter().map(|(id, _)| id.as_str()).collect();
         let sem_set: HashSet<&str> = semantic_ranked.iter().map(|(id, _)| id.as_str()).collect();
 
@@ -3964,25 +4928,25 @@ impl IndexDb {
                 .iter()
                 .map(|(id, sc)| (id.clone(), *sc, MatchKind::Semantic))
                 .collect(),
-            SearchMode::Hybrid => {
-                let kw_ids: Vec<String> = keyword_ranked.iter().map(|(id, _)| id.clone()).collect();
-                let sem_ids: Vec<String> =
-                    semantic_ranked.iter().map(|(id, _)| id.clone()).collect();
-                rrf_fuse(&kw_ids, &sem_ids, 60.0)
-                    .into_iter()
-                    .map(|(id, sc)| {
-                        let kind = match (
-                            kw_set.contains(id.as_str()),
-                            sem_set.contains(id.as_str()),
-                        ) {
-                            (true, true) => MatchKind::Hybrid,
-                            (true, false) => MatchKind::Keyword,
-                            _ => MatchKind::Semantic,
-                        };
-                        (id, sc, kind)
-                    })
-                    .collect()
-            }
+            SearchMode::Hybrid => hybrid_fuse_gated(
+                &keyword_ranked,
+                &semantic_ranked,
+                embedder.is_dense_semantic(),
+                60.0,
+            )
+            .into_iter()
+            .map(|(id, sc)| {
+                let kind = match (
+                    kw_set.contains(id.as_str()),
+                    sem_set.contains(id.as_str()),
+                ) {
+                    (true, true) => MatchKind::Hybrid,
+                    (true, false) => MatchKind::Keyword,
+                    _ => MatchKind::Semantic,
+                };
+                (id, sc, kind)
+            })
+            .collect(),
         };
 
         let page_items: Vec<(String, f64, MatchKind)> =
@@ -4026,19 +4990,74 @@ impl IndexDb {
         let mut hits = Vec::with_capacity(page_items.len());
         for (id, score, match_kind) in page_items {
             if let Some((note, body, transcript)) = fetched_map.remove(&id) {
-                let (mut snippet, match_line) =
-                    build_highlighted_snippet(&note.title, &body, &query_tokens, query_trimmed);
-                if match_line.is_none() && !transcript.trim().is_empty() {
-                    let (t_snippet, t_line) = build_highlighted_snippet(
-                        &note.title,
-                        &transcript,
-                        &query_tokens,
-                        query_trimmed,
-                    );
-                    if t_line.is_some() {
-                        snippet = format!("[逐字稿] {}", t_snippet);
+                let mut resolved: Option<(String, Option<usize>)> = None;
+
+                // 若该笔记由长文子块命中（含逐字稿子块），优先在命中子块区间内提取高亮片段
+                if let Some(chunk_hit) = best_chunk_by_note.get(&id) {
+                    let doc_sim = doc_sim_by_note.get(&id).copied().unwrap_or(0.0);
+                    let chunk_dominant = match_kind == MatchKind::Semantic
+                        || chunk_hit.sim >= doc_sim - 0.03;
+                    if chunk_dominant {
+                        let is_transcript =
+                            chunk_hit.source_kind.eq_ignore_ascii_case("transcript");
+                        let src_text = if is_transcript { &transcript } else { &body };
+                        let mut slice = slice_chars_range(
+                            src_text,
+                            chunk_hit.child_start,
+                            chunk_hit.child_end,
+                        );
+                        let mut base_char_offset = chunk_hit.child_start;
+                        if slice.trim().is_empty() {
+                            slice = slice_chars_range(
+                                src_text,
+                                chunk_hit.parent_start,
+                                chunk_hit.parent_end,
+                            );
+                            base_char_offset = chunk_hit.parent_start;
+                        }
+                        if !slice.trim().is_empty() {
+                            let (c_snippet, c_local_line) = build_highlighted_snippet(
+                                &note.title,
+                                slice,
+                                &query_tokens,
+                                query_trimmed,
+                            );
+                            let line_no = if is_transcript {
+                                None
+                            } else {
+                                let base_lines =
+                                    count_newlines_before_char(src_text, base_char_offset);
+                                Some(base_lines + c_local_line.unwrap_or(1))
+                            };
+                            let final_snippet = if is_transcript {
+                                format!("[逐字稿] {}", c_snippet)
+                            } else {
+                                c_snippet
+                            };
+                            resolved = Some((final_snippet, line_no));
+                        }
                     }
                 }
+
+                let (snippet, match_line) = if let Some(pair) = resolved {
+                    pair
+                } else {
+                    let (mut snippet, match_line) =
+                        build_highlighted_snippet(&note.title, &body, &query_tokens, query_trimmed);
+                    if match_line.is_none() && !transcript.trim().is_empty() {
+                        let (t_snippet, t_line) = build_highlighted_snippet(
+                            &note.title,
+                            &transcript,
+                            &query_tokens,
+                            query_trimmed,
+                        );
+                        if t_line.is_some() {
+                            snippet = format!("[逐字稿] {}", t_snippet);
+                        }
+                    }
+                    (snippet, match_line)
+                };
+
                 hits.push(SearchHit {
                     note,
                     snippet,
@@ -4051,6 +5070,316 @@ impl IndexDb {
         }
 
         Ok(hits)
+    }
+
+    /// 问答专用宽召回接口：
+    /// - 分别接受净化后的 `fts_query`（关键词路）与原始 `semantic_query`（整篇 + 长文子块语义路）；
+    /// - 支持传入外部 `precomputed_query_vec`（便于桌面端三模型协调器在重排前阶段接力卸载 Embedder）；
+    /// - 返回 Top-20~25 候选（含整篇短笔记与长文命中的子块，单篇最多保留 2 个不同 `parent_idx` 父块），
+    ///   并带齐 `body_raw` / `transcript_text` / `dense_sim` / `tags` / `updated_at_ms` 供重排与父块回溯。
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_for_ask(
+        &self,
+        fts_query: &str,
+        semantic_query: &str,
+        filter: &SearchQuery,
+        embedder: &dyn Embedder,
+        precomputed_query_vec: Option<&[f32]>,
+        recall_limit: usize,
+    ) -> Result<Vec<AskRecallCandidate>> {
+        let recall_limit = recall_limit.clamp(1, 50);
+        let (where_sql, base_params, has_extra_filter) = Self::build_search_structured_where(filter);
+
+        let fts_trimmed = fts_query.trim();
+        let sem_trimmed = semantic_query.trim();
+
+        // 若问句无检索词（如纯结构化过滤“上周全部待办”），直接按结构化条件返回最近更新候选
+        if fts_trimmed.is_empty() && sem_trimmed.is_empty() {
+            let mut params = base_params;
+            params.push(Value::Integer(recall_limit as i64));
+            let sql = format!(
+                "
+                SELECT m.id, m.title, m.title_source, m.summary, m.created_at, m.updated_at, m.deleted_at,
+                       m.version, m.topics_json, m.topics_locked, m.tags_json,
+                       m.has_image, m.has_code, m.has_todo, m.has_link, m.has_audio, m.recording_count,
+                       m.note_kind,
+                       m.body_raw, m.transcript_text, m.updated_at_ms
+                FROM notes_meta m
+                WHERE {}
+                ORDER BY m.updated_at_ms DESC, m.id DESC
+                LIMIT ?
+                ",
+                where_sql
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+                let summary = row_to_summary(row)?;
+                let body: String = row.get(18)?;
+                let transcript: String = row.get::<_, Option<String>>(19)?.unwrap_or_default();
+                let updated_at_ms: i64 = row.get(20)?;
+                Ok((summary, body, transcript, updated_at_ms))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (note, body_raw, transcript_text, updated_at_ms) = r?;
+                let tags = note.tags.clone();
+                let candidate_id = note.id.clone();
+                out.push(AskRecallCandidate {
+                    candidate_id,
+                    note,
+                    body_raw,
+                    transcript_text,
+                    tags,
+                    updated_at_ms,
+                    keyword_score: 0.0,
+                    dense_sim: 0.0,
+                    recall_score: 1.0,
+                    match_kind: MatchKind::Keyword,
+                    chunk: None,
+                });
+            }
+            return Ok(out);
+        }
+
+        // 1. 关键词路：使用净化后的 FTS query；若净化后命中为空且与原始问句不同，自动回退原始问句兜底
+        let mut keyword_ranked = if !fts_trimmed.is_empty() {
+            let fts_tokens = tokenize_for_query(fts_trimmed);
+            self.run_fts_search_sql(&fts_tokens, fts_trimmed, &where_sql, &base_params)?
+        } else {
+            Vec::new()
+        };
+        if keyword_ranked.is_empty() && !sem_trimmed.is_empty() && sem_trimmed != fts_trimmed {
+            let sem_tokens = tokenize_for_query(sem_trimmed);
+            keyword_ranked =
+                self.run_fts_search_sql(&sem_tokens, sem_trimmed, &where_sql, &base_params)?;
+        }
+
+        // 2. 语义路（整篇 + 长文子块）：宽松阈值以保证宽召回覆盖率，交给下游 Reranker 精排
+        let owned_q_vec: Option<Vec<f32>> = if precomputed_query_vec.is_some() {
+            None
+        } else if !sem_trimmed.is_empty() {
+            embedder.try_embed_query(sem_trimmed)
+        } else if !fts_trimmed.is_empty() {
+            embedder.try_embed_query(fts_trimmed)
+        } else {
+            None
+        };
+        let q_vec_opt: Option<&[f32]> = precomputed_query_vec.or(owned_q_vec.as_deref());
+
+        let mut doc_sim_map: HashMap<String, f64> = HashMap::new();
+        let mut chunks_by_note: HashMap<String, Vec<ChunkSearchHit>> = HashMap::new();
+        let mut note_best_sem: HashMap<String, f64> = HashMap::new();
+
+        if let Some(q_vec) = q_vec_opt {
+            let ask_threshold = (embedder.semantic_search_threshold() - 0.05).max(0.10);
+            let filter_opt = has_extra_filter.then_some(filter);
+            let doc_sem = self.run_semantic_search_with_vec(
+                q_vec,
+                embedder.model_id(),
+                ask_threshold,
+                filter_opt,
+                60,
+            )?;
+            let chunk_sem = self.search_chunks_semantic_filtered(
+                q_vec,
+                embedder.model_id(),
+                ask_threshold,
+                filter_opt,
+                100,
+            )?;
+
+            for (nid, sim) in doc_sem {
+                doc_sim_map.insert(nid.clone(), sim);
+                note_best_sem.insert(nid, sim);
+            }
+            for hit in chunk_sem {
+                let nid = hit.note_id.clone();
+                let sim = hit.sim;
+                note_best_sem
+                    .entry(nid.clone())
+                    .and_modify(|e| {
+                        if sim > *e {
+                            *e = sim;
+                        }
+                    })
+                    .or_insert(sim);
+                chunks_by_note.entry(nid).or_default().push(hit);
+            }
+        }
+
+        let mut semantic_ranked: Vec<(String, f64)> = note_best_sem.into_iter().collect();
+        semantic_ranked.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        semantic_ranked.truncate(60);
+
+        // 3. 笔记级置信度门控融合，再展开长文子块（每篇最多保留 2 个不同 parent_idx）
+        let kw_map: HashMap<&str, f64> = keyword_ranked
+            .iter()
+            .map(|(id, sc)| (id.as_str(), *sc))
+            .collect();
+        let sem_set: HashSet<&str> = semantic_ranked.iter().map(|(id, _)| id.as_str()).collect();
+
+        let fused_notes = hybrid_fuse_gated(
+            &keyword_ranked,
+            &semantic_ranked,
+            embedder.is_dense_semantic(),
+            60.0,
+        );
+        if fused_notes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        struct PendingCandidate {
+            candidate_id: String,
+            note_id: String,
+            keyword_score: f64,
+            dense_sim: f64,
+            recall_score: f64,
+            match_kind: MatchKind,
+            chunk: Option<ChunkSearchHit>,
+        }
+
+        let mut pending: Vec<PendingCandidate> = Vec::with_capacity(recall_limit * 2);
+        for (note_id, fused_score) in fused_notes.into_iter().take(recall_limit * 2) {
+            let kw_sc = kw_map.get(note_id.as_str()).copied().unwrap_or(0.0);
+            let in_kw = kw_sc > 0.0;
+            let in_sem = sem_set.contains(note_id.as_str());
+            let match_kind = match (in_kw, in_sem) {
+                (true, true) => MatchKind::Hybrid,
+                (true, false) => MatchKind::Keyword,
+                _ => MatchKind::Semantic,
+            };
+
+            if let Some(mut note_chunks) = chunks_by_note.remove(&note_id) {
+                note_chunks.sort_by(|a, b| {
+                    b.sim
+                        .partial_cmp(&a.sim)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.seq.cmp(&b.seq))
+                });
+                let mut seen_parents: HashSet<(String, usize)> = HashSet::new();
+                let mut kept = 0usize;
+                let top_chunk_sim = note_chunks.first().map(|c| c.sim).unwrap_or(0.0);
+                for ch in note_chunks {
+                    let pkey = (ch.source_kind.clone(), ch.parent_idx);
+                    if !seen_parents.insert(pkey) {
+                        continue;
+                    }
+                    // 第二父块给予轻微衰减（保留同篇另一相关章节，同时避免压过多篇独立相关笔记）
+                    let slot_factor = if kept == 0 {
+                        1.0
+                    } else {
+                        let rel = if top_chunk_sim > 1e-6 {
+                            (ch.sim / top_chunk_sim).clamp(0.5, 1.0)
+                        } else {
+                            0.85
+                        };
+                        0.88 * rel
+                    };
+                    pending.push(PendingCandidate {
+                        candidate_id: ch.chunk_id.clone(),
+                        note_id: note_id.clone(),
+                        keyword_score: kw_sc,
+                        dense_sim: ch.sim,
+                        recall_score: fused_score * slot_factor,
+                        match_kind,
+                        chunk: Some(ch),
+                    });
+                    kept += 1;
+                    if kept >= 2 {
+                        break;
+                    }
+                }
+            } else {
+                let doc_sim = doc_sim_map.get(&note_id).copied().unwrap_or(0.0);
+                pending.push(PendingCandidate {
+                    candidate_id: note_id.clone(),
+                    note_id,
+                    keyword_score: kw_sc,
+                    dense_sim: doc_sim,
+                    recall_score: fused_score,
+                    match_kind,
+                    chunk: None,
+                });
+            }
+        }
+
+        pending.sort_by(|a, b| {
+            b.recall_score
+                .partial_cmp(&a.recall_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+        });
+        pending.truncate(recall_limit);
+
+        if pending.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // 4. 一次性回表拉取去重后的 notes_meta（含 body_raw / transcript_text / updated_at_ms）
+        let mut unique_note_ids: Vec<String> = Vec::with_capacity(pending.len());
+        let mut seen_ids: HashSet<String> = HashSet::with_capacity(pending.len());
+        for p in &pending {
+            if seen_ids.insert(p.note_id.clone()) {
+                unique_note_ids.push(p.note_id.clone());
+            }
+        }
+
+        let mut fetched_map: HashMap<String, (NoteSummary, String, String, i64)> =
+            HashMap::with_capacity(unique_note_ids.len());
+        for batch in unique_note_ids.chunks(200) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let fetch_sql = format!(
+                "
+                SELECT id, title, title_source, summary, created_at, updated_at, deleted_at,
+                       version, topics_json, topics_locked, tags_json,
+                       has_image, has_code, has_todo, has_link, has_audio, recording_count,
+                       note_kind,
+                       body_raw, transcript_text, updated_at_ms
+                FROM notes_meta
+                WHERE in_trash = 0 AND id IN ({})
+                ",
+                placeholders
+            );
+            let mut stmt = self.conn.prepare_cached(&fetch_sql)?;
+            let fetch_params: Vec<Value> = batch.iter().cloned().map(Value::Text).collect();
+            let rows = stmt.query_map(params_from_iter(fetch_params.iter()), |row| {
+                let summary = row_to_summary(row)?;
+                let body: String = row.get(18)?;
+                let transcript: String = row.get::<_, Option<String>>(19)?.unwrap_or_default();
+                let updated_at_ms: i64 = row.get(20)?;
+                Ok((summary, body, transcript, updated_at_ms))
+            })?;
+            for r in rows {
+                let (s, body, transcript, updated_at_ms) = r?;
+                fetched_map.insert(s.id.clone(), (s, body, transcript, updated_at_ms));
+            }
+        }
+
+        let mut out = Vec::with_capacity(pending.len());
+        for p in pending {
+            if let Some((note, body_raw, transcript_text, updated_at_ms)) =
+                fetched_map.get(&p.note_id)
+            {
+                out.push(AskRecallCandidate {
+                    candidate_id: p.candidate_id,
+                    note: note.clone(),
+                    body_raw: body_raw.clone(),
+                    transcript_text: transcript_text.clone(),
+                    tags: note.tags.clone(),
+                    updated_at_ms: *updated_at_ms,
+                    keyword_score: p.keyword_score,
+                    dense_sim: p.dense_sim,
+                    recall_score: p.recall_score,
+                    match_kind: p.match_kind,
+                    chunk: p.chunk,
+                });
+            }
+        }
+        Ok(out)
     }
 
     fn run_fts_search_sql(
@@ -4244,17 +5573,18 @@ impl IndexDb {
         Ok(ranked)
     }
 
-    fn run_semantic_search_filtered(
+    fn run_semantic_search_with_vec(
         &self,
-        raw_query: &str,
+        q_vec: &[f32],
+        model_id: &str,
+        threshold: f64,
         search_filter: Option<&SearchQuery>,
-        embedder: &dyn Embedder,
+        top_k: usize,
     ) -> Result<Vec<(String, f64)>> {
-        let Some(q_vec) = embedder.try_embed_query(raw_query) else {
+        if q_vec.is_empty() || top_k == 0 {
             return Ok(Vec::new());
-        };
-        self.ensure_vector_cache_loaded(embedder.model_id())?;
-        let threshold = embedder.semantic_search_threshold();
+        }
+        self.ensure_vector_cache_loaded(model_id)?;
 
         let guard = self.vector_cache.read().unwrap_or_else(|e| e.into_inner());
         let dims = guard.dims;
@@ -4262,7 +5592,7 @@ impl IndexDb {
             return Ok(Vec::new());
         }
 
-        // 零 SQL 过滤 + 零 HashSet 分配：直接用常驻缓存的位标志/主题/标签/时间戳内联过滤，仅对 Top-50 克隆 ID
+        // 零 SQL 过滤 + 零 HashSet 分配：直接用常驻缓存的位标志/主题/标签/时间戳内联过滤，仅对 Top-K 克隆 ID
         let mut scored: Vec<(usize, f64)> = Vec::new();
         for row in 0..guard.ids.len() {
             if let Some(q) = search_filter {
@@ -4271,18 +5601,17 @@ impl IndexDb {
                 }
             }
             let row_vec = &guard.data[row * dims..(row + 1) * dims];
-            let sim = dot_product(&q_vec, row_vec);
+            let sim = dot_product(q_vec, row_vec);
             if sim >= threshold {
                 scored.push((row, sim));
             }
         }
 
-        const TOP_K: usize = 50;
-        if scored.len() > TOP_K {
-            scored.select_nth_unstable_by(TOP_K, |a, b| {
+        if scored.len() > top_k {
+            scored.select_nth_unstable_by(top_k, |a, b| {
                 b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
             });
-            scored.truncate(TOP_K);
+            scored.truncate(top_k);
         }
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -6447,6 +7776,36 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSummary> {
     })
 }
 
+/// 按 UTF-8 字符起止偏移安全截取子串（越界自动钳制，永不因多字节字符边界 panic）
+pub fn slice_chars_range(text: &str, start_char: usize, end_char: usize) -> &str {
+    if start_char >= end_char || text.is_empty() {
+        return "";
+    }
+    let mut start_byte = text.len();
+    let mut end_byte = text.len();
+    for (ci, (bi, _)) in text.char_indices().enumerate() {
+        if ci == start_char {
+            start_byte = bi;
+        }
+        if ci == end_char {
+            end_byte = bi;
+            break;
+        }
+    }
+    if start_byte >= end_byte || start_byte >= text.len() {
+        ""
+    } else {
+        &text[start_byte..end_byte]
+    }
+}
+
+fn count_newlines_before_char(text: &str, char_offset: usize) -> usize {
+    text.chars()
+        .take(char_offset)
+        .filter(|&c| c == '\n')
+        .count()
+}
+
 /// 定位真实正文中的首个命中行号（1-based），并生成带 `**关键词**` 高亮的上下文片段
 fn build_highlighted_snippet(
     title: &str,
@@ -6557,4 +7916,372 @@ fn highlight_case_insensitive(text: &str, term: &str) -> String {
     }
 
     text.to_string()
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+    use crate::embedder::LocalLexicalEmbedder;
+    use tempfile::tempdir;
+
+    fn make_meta(id: &str, title: &str, topics: Vec<&str>) -> NoteMeta {
+        let now = Local::now();
+        NoteMeta {
+            id: id.to_string(),
+            title: title.to_string(),
+            title_source: TitleSource::User,
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+            version: 1,
+            topics: topics.into_iter().map(String::from).collect(),
+            topics_locked: false,
+            topic_sources: BTreeMap::new(),
+            note_kind: NoteKind::Note,
+            tags: vec!["测试标签".to_string()],
+            summary: String::new(),
+            has_image: false,
+            has_code: false,
+            has_todo: false,
+            has_link: false,
+            has_audio: false,
+            recordings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn note_chunks_crud_backfill_and_metadata_only_preservation() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        let db = IndexDb::open(&db_path).unwrap();
+        let emb = LocalLexicalEmbedder::default();
+
+        // 写一篇长笔记 + 一篇短笔记
+        let long_body = format!(
+            "{}\n\n## 尾章：分布式一致性协议\n这里讨论 Raft 领导选举与日志复制细节。",
+            "普通背景内容铺垫段落。".repeat(140)
+        );
+        let short_body = "一篇很短的随手记".to_string();
+
+        let meta_long = make_meta("n-long", "长文架构笔记", vec!["系统架构"]);
+        let meta_short = make_meta("n-short", "短笔记", vec!["随手记"]);
+
+        db.upsert_note(&meta_long, &long_body, "hash-long", false, &emb)
+            .unwrap();
+        db.upsert_note(&meta_short, &short_body, "hash-short", false, &emb)
+            .unwrap();
+
+        // 1. list_notes_needing_chunk_backfill 仅选出长笔记（> 1200 字）
+        let need = db
+            .list_notes_needing_chunk_backfill(emb.model_id(), 1200, 10)
+            .unwrap();
+        assert_eq!(need.len(), 1);
+        assert_eq!(need[0].note_id, "n-long");
+
+        // 2. 写入长文子块
+        let tail_keyword = "## 尾章：分布式一致性协议\n这里讨论 Raft 领导选举与日志复制细节。";
+        let tail_start_chars = long_body
+            .find("## 尾章")
+            .map(|b| long_body[..b].chars().count())
+            .unwrap();
+        let tail_end_chars = long_body.chars().count();
+        let chunk_vec = emb.embed_document(tail_keyword);
+        let item = ChunkInsertItem {
+            chunk_id: "n-long#c0".to_string(),
+            source_kind: "body".to_string(),
+            seq: 0,
+            heading_path: "尾章：分布式一致性协议".to_string(),
+            parent_idx: 2,
+            parent_start: tail_start_chars,
+            parent_end: tail_end_chars,
+            child_start: tail_start_chars,
+            child_end: tail_end_chars,
+            vector: chunk_vec,
+        };
+        db.replace_note_chunks(
+            "n-long",
+            emb.model_id(),
+            &[item],
+            &meta_long.updated_at.to_rfc3339(),
+        )
+        .unwrap();
+
+        // 已补算的长笔记不再出现在待补算列表中
+        assert!(db
+            .list_notes_needing_chunk_backfill(emb.model_id(), 1200, 10)
+            .unwrap()
+            .is_empty());
+
+        // 3. 批量改流（update_notes_topics_batch）与纯元数据更新（skip_embedding=true）绝不删除 note_chunks！
+        db.update_notes_topics_batch(&[NoteTopicBatchUpdate {
+            id: "n-long".to_string(),
+            topics: vec!["分布式系统".to_string()],
+            topic_sources: BTreeMap::new(),
+            topics_locked: true,
+            version: 2,
+            content_hash: "hash-long-2".to_string(),
+        }])
+        .unwrap();
+
+        let mut meta_long_v3 = meta_long.clone();
+        meta_long_v3.topics = vec!["分布式系统".to_string()];
+        meta_long_v3.version = 3;
+        db.upsert_note_with_precomputed_vector(
+            &meta_long_v3,
+            &long_body,
+            "",
+            "hash-long-3",
+            false,
+            &emb,
+            None,
+            true,
+        )
+        .unwrap();
+
+        let q_vec = emb.embed_query("Raft 领导选举与日志复制");
+        let chunk_hits = db
+            .search_chunks_semantic_filtered(&q_vec, emb.model_id(), 0.1, None, 10)
+            .unwrap();
+        assert_eq!(chunk_hits.len(), 1);
+        assert_eq!(chunk_hits[0].note_id, "n-long");
+        assert_eq!(chunk_hits[0].heading_path, "尾章：分布式一致性协议");
+
+        // 4. 独立只读连接（无共享缓存）通过 vec_changelog 正确同步子块缓存
+        let ro_cache = new_shared_vector_cache();
+        let ro_db = IndexDb::open_read_only(&db_path, ro_cache).unwrap();
+        let ro_hits = ro_db
+            .search_chunks_semantic_filtered(&q_vec, emb.model_id(), 0.1, None, 10)
+            .unwrap();
+        assert_eq!(ro_hits.len(), 1);
+
+        // 5. 进回收站同步清理 note_chunks，只读连接增量同步后也立刻不可见
+        db.upsert_note(&meta_long_v3, &long_body, "hash-long-trash", true, &emb)
+            .unwrap();
+        let after_trash = ro_db
+            .search_chunks_semantic_filtered(&q_vec, emb.model_id(), 0.1, None, 10)
+            .unwrap();
+        assert!(after_trash.is_empty());
+    }
+
+    #[test]
+    fn search_strict_extracts_chunk_snippet_for_body_tail_and_transcript() {
+        let dir = tempdir().unwrap();
+        let db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+        let emb = LocalLexicalEmbedder::default();
+
+        // 笔记 1：正文很长，末尾有一段关于“量子退火优化”的内容；用 Semantic 模式确保走子块提取
+        let prefix = "日常会议安排与项目排期讨论。\n".repeat(120);
+        let tail = "深入分析量子退火求解组合优化问题的能量收敛特性。";
+        let body = format!("{}{}", prefix, tail);
+        let tail_start = prefix.chars().count();
+        let tail_end = body.chars().count();
+
+        let m1 = make_meta("n-tail", "长文报告", vec!["研发"]);
+        db.upsert_note(&m1, &body, "h1", false, &emb).unwrap();
+        db.replace_note_chunks(
+            "n-tail",
+            emb.model_id(),
+            &[ChunkInsertItem {
+                chunk_id: "n-tail#c_tail".to_string(),
+                source_kind: "body".to_string(),
+                seq: 0,
+                heading_path: "附录".to_string(),
+                parent_idx: 3,
+                parent_start: tail_start,
+                parent_end: tail_end,
+                child_start: tail_start,
+                child_end: tail_end,
+                vector: emb.embed_document(tail),
+            }],
+            &m1.updated_at.to_rfc3339(),
+        )
+        .unwrap();
+
+        let hits = db
+            .search(
+                &SearchQuery {
+                    query: "量子退火组合优化".to_string(),
+                    mode: SearchMode::Semantic,
+                    limit: Some(5),
+                    ..Default::default()
+                },
+                &emb,
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].note.id, "n-tail");
+        let plain_snippet = hits[0].snippet.replace("**", "");
+        assert!(
+            plain_snippet.contains("量子退火"),
+            "snippet should come from matched tail chunk: {}",
+            hits[0].snippet
+        );
+        assert!(hits[0].snippet.contains("**"));
+        assert!(
+            hits[0].match_line.unwrap_or(0) > 100,
+            "match_line should reflect tail offset, got {:?}",
+            hits[0].match_line
+        );
+
+        // 笔记 2：命中逐字稿子块，应带 [逐字稿] 标识
+        let transcript = format!(
+            "{}我们在第三季度决定把结算网关迁移到新加坡节点。",
+            "开场寒暄与进度同步。".repeat(100)
+        );
+        let t_start = "开场寒暄与进度同步。".repeat(100).chars().count();
+        let t_end = transcript.chars().count();
+        let m2 = make_meta("n-meeting", "Q3 复盘会", vec!["会议纪要"]);
+        db.upsert_note_with_transcript(&m2, "会议纪要框架", &transcript, "h2", false, &emb)
+            .unwrap();
+        db.replace_note_chunks(
+            "n-meeting",
+            emb.model_id(),
+            &[ChunkInsertItem {
+                chunk_id: "n-meeting#t0".to_string(),
+                source_kind: "transcript".to_string(),
+                seq: 0,
+                heading_path: String::new(),
+                parent_idx: 1,
+                parent_start: t_start,
+                parent_end: t_end,
+                child_start: t_start,
+                child_end: t_end,
+                vector: emb.embed_document("结算网关迁移到新加坡节点"),
+            }],
+            &m2.updated_at.to_rfc3339(),
+        )
+        .unwrap();
+
+        let thits = db
+            .search(
+                &SearchQuery {
+                    query: "结算网关迁移新加坡".to_string(),
+                    mode: SearchMode::Semantic,
+                    limit: Some(5),
+                    ..Default::default()
+                },
+                &emb,
+            )
+            .unwrap();
+        assert!(!thits.is_empty());
+        assert_eq!(thits[0].note.id, "n-meeting");
+        assert!(
+            thits[0].snippet.starts_with("[逐字稿] "),
+            "expected transcript prefix, got: {}",
+            thits[0].snippet
+        );
+        assert!(thits[0].snippet.contains("新加坡"));
+    }
+
+    #[test]
+    fn search_for_ask_returns_short_notes_and_at_most_two_parents_per_long_note() {
+        let dir = tempdir().unwrap();
+        let db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+        let emb = LocalLexicalEmbedder::default();
+
+        let long_body = "PostgreSQL 索引调优与查询计划分析。".repeat(80);
+        let m_long = make_meta("n-pg-long", "PG 调优手册", vec!["数据库"]);
+        db.upsert_note(&m_long, &long_body, "h-pg", false, &emb)
+            .unwrap();
+
+        // 同篇写入 3 个不同父块 + 1 个同父块重复子块
+        let v = emb.embed_document("PostgreSQL B-Tree 索引调优查询计划");
+        let chunks = vec![
+            ChunkInsertItem {
+                chunk_id: "n-pg-long#p0-c0".into(),
+                source_kind: "body".into(),
+                seq: 0,
+                heading_path: "一、B-Tree 索引".into(),
+                parent_idx: 0,
+                parent_start: 0,
+                parent_end: 200,
+                child_start: 0,
+                child_end: 100,
+                vector: v.clone(),
+            },
+            ChunkInsertItem {
+                chunk_id: "n-pg-long#p0-c1".into(),
+                source_kind: "body".into(),
+                seq: 1,
+                heading_path: "一、B-Tree 索引".into(),
+                parent_idx: 0,
+                parent_start: 0,
+                parent_end: 200,
+                child_start: 80,
+                child_end: 200,
+                vector: v.clone(),
+            },
+            ChunkInsertItem {
+                chunk_id: "n-pg-long#p1-c0".into(),
+                source_kind: "body".into(),
+                seq: 2,
+                heading_path: "二、GIN 倒排索引".into(),
+                parent_idx: 1,
+                parent_start: 200,
+                parent_end: 400,
+                child_start: 200,
+                child_end: 320,
+                vector: v.clone(),
+            },
+            ChunkInsertItem {
+                chunk_id: "n-pg-long#p2-c0".into(),
+                source_kind: "body".into(),
+                seq: 3,
+                heading_path: "三、执行计划".into(),
+                parent_idx: 2,
+                parent_start: 400,
+                parent_end: 600,
+                child_start: 400,
+                child_end: 520,
+                vector: v,
+            },
+        ];
+        db.replace_note_chunks(
+            "n-pg-long",
+            emb.model_id(),
+            &chunks,
+            &m_long.updated_at.to_rfc3339(),
+        )
+        .unwrap();
+
+        let m_short = make_meta("n-pg-short", "PG 随手记", vec!["数据库"]);
+        db.upsert_note(
+            &m_short,
+            "记录 PostgreSQL 查询计划慢 SQL 排查步骤",
+            "h-pg-s",
+            false,
+            &emb,
+        )
+        .unwrap();
+
+        let cands = db
+            .search_for_ask(
+                "PostgreSQL 索引 查询计划",
+                "请问上次讨论的 PostgreSQL 索引和查询计划怎么调优？",
+                &SearchQuery::default(),
+                &emb,
+                None,
+                25,
+            )
+            .unwrap();
+
+        let long_cands: Vec<&AskRecallCandidate> =
+            cands.iter().filter(|c| c.note.id == "n-pg-long").collect();
+        let short_cands: Vec<&AskRecallCandidate> =
+            cands.iter().filter(|c| c.note.id == "n-pg-short").collect();
+
+        // 长文最多保留 2 个不同 parent_idx
+        assert_eq!(long_cands.len(), 2);
+        let p0 = long_cands[0].chunk.as_ref().unwrap().parent_idx;
+        let p1 = long_cands[1].chunk.as_ref().unwrap().parent_idx;
+        assert_ne!(p0, p1);
+        assert!(long_cands[0].dense_sim > 0.0);
+        assert!(!long_cands[0].body_raw.is_empty());
+        assert!(long_cands[0].updated_at_ms > 0);
+        assert_eq!(long_cands[0].tags, vec!["测试标签"]);
+
+        // 短笔记作为整篇候选返回（chunk = None）
+        assert_eq!(short_cands.len(), 1);
+        assert!(short_cands[0].chunk.is_none());
+    }
 }
