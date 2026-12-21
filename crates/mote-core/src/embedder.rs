@@ -348,6 +348,131 @@ pub fn rrf_fuse(keyword_ids: &[String], semantic_ids: &[String], k: f64) -> Vec<
     pairs
 }
 
+/// 置信度门控混合融合（Confidence-Gated Hybrid Fusion）：
+/// 融合关键词路（BM25 分数与排名）与语义路（余弦相似度与排名）：
+/// 1. 双路共命中给予强保底加成（Consensus Boost），稳定排在最前列；
+/// 2. 高相似度语义命中给予强保底，避免跨词同义高相关内容被弱关键词单路挤出；
+/// 3. 单路低分擦边噪声（低 BM25 弱词项或刚过阈值的边缘语义命中）施加门控衰减。
+pub fn hybrid_fuse_gated(
+    keyword_ranked: &[(String, f64)],
+    semantic_ranked: &[(String, f64)],
+    is_dense_semantic: bool,
+    k: f64,
+) -> Vec<(String, f64)> {
+    if keyword_ranked.is_empty() && semantic_ranked.is_empty() {
+        return Vec::new();
+    }
+
+    let k = k.max(1.0);
+    let unit = 1.0 / (k + 1.0);
+
+    // 区分稠密语义模型（ONNX / HTTP）与词项哈希模型的余弦分布门控区间
+    let (low_gate, high_floor, ceil, sem_base_weight) = if is_dense_semantic {
+        (0.48_f64, 0.62_f64, 0.88_f64, 0.95_f64)
+    } else {
+        (0.20_f64, 0.36_f64, 0.65_f64, 0.80_f64)
+    };
+
+    let kw_max = keyword_ranked
+        .iter()
+        .map(|(_, sc)| if sc.is_finite() { sc.max(0.0) } else { 0.0 })
+        .fold(0.0_f64, f64::max)
+        .max(1e-6);
+
+    // 每个候选收集关键词与语义双路信号：(rank, raw_score, rrf, confidence)
+    struct ChannelSignals {
+        kw: Option<(usize, f64, f64, f64)>,
+        sem: Option<(usize, f64, f64, f64)>,
+    }
+
+    let mut signals: HashMap<&str, ChannelSignals> =
+        HashMap::with_capacity(keyword_ranked.len() + semantic_ranked.len());
+
+    for (rank, (id, raw_bm25)) in keyword_ranked.iter().enumerate() {
+        let bm25 = if raw_bm25.is_finite() {
+            raw_bm25.max(0.0)
+        } else {
+            0.0
+        };
+        let kw_rrf = 1.0 / (k + (rank as f64) + 1.0);
+        let kw_rel = (bm25 / kw_max).clamp(0.0, 1.0);
+        let kw_abs = bm25 / (bm25 + 2.0);
+        let kw_conf = (0.55 * kw_rel + 0.45 * kw_abs).clamp(0.0, 1.0);
+        let entry = signals.entry(id.as_str()).or_insert(ChannelSignals {
+            kw: None,
+            sem: None,
+        });
+        if entry.kw.is_none() {
+            entry.kw = Some((rank, bm25, kw_rrf, kw_conf));
+        }
+    }
+
+    for (rank, (id, raw_sim)) in semantic_ranked.iter().enumerate() {
+        let sim = if raw_sim.is_finite() { *raw_sim } else { 0.0 };
+        let sem_rrf = sem_base_weight / (k + (rank as f64) + 1.0);
+        let sem_floor = (low_gate - 0.10).max(0.0);
+        let sem_conf = ((sim - sem_floor) / (ceil - sem_floor).max(0.05)).clamp(0.0, 1.0);
+        let entry = signals.entry(id.as_str()).or_insert(ChannelSignals {
+            kw: None,
+            sem: None,
+        });
+        if entry.sem.is_none() {
+            entry.sem = Some((rank, sim, sem_rrf, sem_conf));
+        }
+    }
+
+    let mut pairs: Vec<(String, f64)> = Vec::with_capacity(signals.len());
+    for (id, sig) in signals {
+        let score = match (sig.kw, sig.sem) {
+            // 双路共命中：RRF 累加 + 强保底共识加成 + 高语义额外加权
+            (Some((_, _, kw_rrf, kw_conf)), Some((_, sim, sem_rrf, sem_conf))) => {
+                let consensus_bonus = unit * (0.55 + 0.35 * kw_conf + 0.35 * sem_conf);
+                let high_sem_extra = if sim >= high_floor {
+                    let excess = ((sim - high_floor) / (ceil - high_floor).max(0.05)).clamp(0.0, 1.0);
+                    unit * 0.25 * excess
+                } else {
+                    0.0
+                };
+                kw_rrf + sem_rrf + consensus_bonus + high_sem_extra
+            }
+            // 仅关键词单路命中：强命中保持高权，低分擦边噪声门控衰减
+            (Some((rank, bm25, kw_rrf, kw_conf)), None) => {
+                let kw_rel = (bm25 / kw_max).clamp(0.0, 1.0);
+                if kw_conf < 0.30 || (rank >= 10 && kw_rel < 0.25) {
+                    let gate = 0.40 + 0.45 * (kw_conf / 0.30).clamp(0.0, 1.0);
+                    kw_rrf * gate
+                } else {
+                    kw_rrf * (0.95 + 0.40 * kw_conf)
+                }
+            }
+            // 仅语义单路命中：高相似度强保底，低分擦边噪声抑制
+            (None, Some((_, sim, sem_rrf, _))) => {
+                if sim >= high_floor {
+                    let excess =
+                        ((sim - high_floor) / (ceil - high_floor).max(0.05)).clamp(0.0, 1.0);
+                    sem_rrf + unit * (0.28 + 0.42 * excess)
+                } else if sim < low_gate {
+                    let floor = (low_gate - 0.12).max(0.0);
+                    let ratio = ((sim - floor) / (low_gate - floor).max(0.05)).clamp(0.15, 1.0);
+                    sem_rrf * 0.40 * ratio
+                } else {
+                    let t = ((sim - low_gate) / (high_floor - low_gate).max(0.01)).clamp(0.0, 1.0);
+                    sem_rrf * (0.68 + 0.38 * t)
+                }
+            }
+            (None, None) => 0.0,
+        };
+        pairs.push((id.to_string(), score));
+    }
+
+    pairs.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    pairs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +581,63 @@ mod tests {
                 ref_f64
             );
         }
+    }
+
+    #[test]
+    fn hybrid_fuse_gated_rewards_consensus_and_high_dense_and_suppresses_noise() {
+        // 场景：稠密语义检索下，双路共命中 > 高相似度稠密语义强保底 > 弱关键词单路擦边 > 低相似度单路噪声
+        let kw = vec![
+            ("kw_strong".to_string(), 9.5),
+            ("both_mid".to_string(), 4.2),
+            ("kw_weak_noise".to_string(), 0.25),
+        ];
+        let sem = vec![
+            ("sem_high".to_string(), 0.82),
+            ("both_mid".to_string(), 0.66),
+            ("sem_edge_noise".to_string(), 0.43),
+        ];
+
+        let fused = hybrid_fuse_gated(&kw, &sem, true, 60.0);
+        let pos = |id: &str| fused.iter().position(|(x, _)| x == id).unwrap();
+        let score = |id: &str| fused.iter().find(|(x, _)| x == id).unwrap().1;
+
+        // 1. 双路共命中稳居第一
+        assert_eq!(fused[0].0, "both_mid");
+        // 2. 高相似度稠密语义强保底显著压过弱关键词单路擦边与边缘语义噪声
+        assert!(
+            score("sem_high") > score("kw_weak_noise"),
+            "sem_high={} kw_weak_noise={}",
+            score("sem_high"),
+            score("kw_weak_noise")
+        );
+        assert!(
+            score("sem_high") > score("sem_edge_noise"),
+            "sem_high={} sem_edge_noise={}",
+            score("sem_high"),
+            score("sem_edge_noise")
+        );
+        // 3. 强关键词单路显著压过低分语义边缘噪声
+        assert!(
+            pos("kw_strong") < pos("sem_edge_noise"),
+            "kw_strong should rank above sem_edge_noise: {:?}",
+            fused
+        );
+        // 4. 边缘语义噪声排在末尾
+        assert_eq!(fused.last().unwrap().0, "sem_edge_noise");
+    }
+
+    #[test]
+    fn hybrid_fuse_gated_handles_empty_and_lexical_mode() {
+        assert!(hybrid_fuse_gated(&[], &[], true, 60.0).is_empty());
+
+        let kw = vec![("n1".to_string(), 3.0)];
+        let sem = vec![
+            ("n2".to_string(), 0.48), // lexical 强语义保底 (>= 0.36)
+            ("n3".to_string(), 0.15), // lexical 擦边噪声 (< 0.20)
+        ];
+        let fused = hybrid_fuse_gated(&kw, &sem, false, 60.0);
+        let score = |id: &str| fused.iter().find(|(x, _)| x == id).unwrap().1;
+        assert!(score("n2") > score("n3"));
+        assert!(score("n1") > score("n3"));
     }
 }

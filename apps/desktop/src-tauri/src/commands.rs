@@ -21,16 +21,18 @@ use mote_core::templates::{
     self, apply_summary_to_body, generate_meeting_summary_streaming_with_options,
     DocumentGenerationOptions, MeetingTemplate, SaveTemplateInput, SummaryApplyMode,
 };
-use mote_core::vault::build_local_ask_summary;
+use mote_core::vault::{finalize_ask_plan, retrieve_ask_plan, AskNotesExecutionOptions};
 use mote_core::{
-    parse_natural_query as parse_natural_query_core, ApplyAuditNoteChange, ApplyAuditResult,
-    AskCitation, AskNotesResponse, ClassificationAuditReport, ClassificationRules, CreateNoteInput,
-    EmbeddingPreset, GlobalConfig, ListNotesFilter, LlmClient, LlmConnectionTestResult,
-    LocalModelManager, MarkStreamSourceResult, ModelDownloadProgress, ModelPresetsSnapshot, Note,
-    NoteKind, NoteSummary, OrganizeNoteInput, ParsedNaturalQuery, RelatedNotesResult,
-    SavedAttachment, SearchHit, SearchMode, SearchQuery, StreamCard, StreamExplorerData,
-    StreamMergeProposal, StreamPage, StreamQuery, TaxonomyOverview, TimelineMonth, TopicSource,
-    UndoAuditResult,
+    detect_system_hardware, parse_natural_query as parse_natural_query_core, ApplyAuditNoteChange,
+    ApplyAuditResult, AskNotesResponse, ClassificationAuditReport, ClassificationRules,
+    CreateNoteInput, EmbeddingPreset, GlobalConfig, ListNotesFilter, LlmClient,
+    LlmConnectionTestResult, LocalModelManager, LocalRerankerManager, MarkStreamSourceResult,
+    ModelDownloadProgress, ModelPresetsSnapshot, Note, NoteKind, NoteSummary, OrganizeNoteInput,
+    ParsedNaturalQuery, RelatedNotesResult, RemoteHttpReranker, RerankOptions, Reranker,
+    RerankerConnectionTestResult, RerankerDownloadProgress, RerankerPreset,
+    RerankerPresetsSnapshot, SavedAttachment, SearchHit, SearchMode, SearchQuery, StreamCard,
+    StreamExplorerData, StreamMergeProposal, StreamPage, StreamQuery, TaxonomyOverview,
+    TimelineMonth, TopicSource, UndoAuditResult,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -41,11 +43,12 @@ use crate::audio::{
 };
 use crate::ecosystem::{self, EcosystemStatus, InstallSkillResult};
 use crate::shortcuts;
-use crate::updater::{self, AppInfoDto, UpdateStateDto};
 use crate::state::{
-    emit_vault_changed, maybe_unload_embedder_for_local_asr_with, open_vault_bundle, AppState,
+    decide_rerank_execution_policy, emit_vault_changed, maybe_unload_embedder_for_local_asr_with,
+    open_vault_bundle, resolve_degraded_reranker, AppState, RerankExecutionMode,
     SharedVaultHandles, VaultRuntime,
 };
+use crate::updater::{self, AppInfoDto, UpdateStateDto};
 
 const SUMMARY_DELTA_THROTTLE: StdDuration = StdDuration::from_millis(40);
 
@@ -1590,15 +1593,65 @@ pub async fn parse_natural_query(
     .map_err(|e| format!("自然语言解析任务异常: {}", e))?
 }
 
-/// 检索阶段直接复用 ReadPool + 无锁读盘，避免每次问答新建 SQLite 写连接（单流极简语义）
+#[derive(Debug, Clone, Serialize)]
+pub struct AskNotesStageEvent {
+    pub stage: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn emit_ask_stage(app: &AppHandle, stage: &str, detail: Option<String>) {
+    let _ = app.emit(
+        "ask-notes-stage",
+        &AskNotesStageEvent {
+            stage: stage.to_string(),
+            detail,
+        },
+    );
+}
+
+struct RerankerUnloadGuard {
+    reranker: Arc<dyn Reranker>,
+    should_unload: bool,
+    unloaded: bool,
+}
+
+impl RerankerUnloadGuard {
+    fn new(reranker: Arc<dyn Reranker>, should_unload: bool) -> Self {
+        Self {
+            reranker,
+            should_unload,
+            unloaded: false,
+        }
+    }
+
+    fn unload_now(&mut self) {
+        if self.should_unload && !self.unloaded {
+            self.reranker.force_unload();
+            self.unloaded = true;
+        }
+    }
+}
+
+impl Drop for RerankerUnloadGuard {
+    fn drop(&mut self) {
+        self.unload_now();
+    }
+}
+
+/// 统一「问笔记」命令：两段式脱离 ReadPool 连接 + 三模型端侧内存协调（ASR > Reranker/Embedding）
+/// + `"ask-notes-stage"` 实时阶段事件推送。
 #[tauri::command]
 pub async fn ask_notes(
+    app: AppHandle,
     state: State<'_, AppState>,
     question: String,
     limit: Option<usize>,
     topics: Option<Vec<String>>,
 ) -> Result<AskNotesResponse, String> {
-    let (vault_path, config, embedder, read_pool) = state.snapshot_read_context()?;
+    let (vault_path, config, embedder, reranker, read_pool) = state.snapshot_ask_context()?;
+    let is_recording = state.is_recording_active();
+    let asr_manager = state.asr_manager().ok();
     let effective_limit = match limit.unwrap_or(6) {
         0 => 6,
         n => n.min(20),
@@ -1609,6 +1662,7 @@ pub async fn ask_notes(
         .into_iter()
         .map(|raw| raw.trim().trim_start_matches('#').trim().to_string())
         .find(|s| !s.is_empty());
+
     tauri::async_runtime::spawn_blocking(move || {
         let trimmed_q = question.trim();
         if trimmed_q.is_empty() {
@@ -1620,123 +1674,120 @@ pub async fn ask_notes(
             });
         }
 
-        let known_topics = read_pool
-            .with_conn(|db| db.list_distinct_topics().map_err(map_err))
-            .unwrap_or_default();
-        let parsed = parse_natural_query_core(trimmed_q, Local::now(), &known_topics);
-        let has_structured = parsed.has_structured_filters();
-        let parsed_for_resp = has_structured.then_some(parsed.clone());
+        // 1. 三模型内存协调决策（录音 / ASR 绝对优先）
+        let hw = detect_system_hardware(&vault_path);
+        let policy = decide_rerank_execution_policy(
+            is_recording,
+            hw.available_memory_gb,
+            reranker.is_local_onnx(),
+        );
 
-        let apply_single_topic_scope = |q: &mut SearchQuery| {
-            if let Some(ref tp) = explicit_topic {
-                q.topic = Some(tp.clone());
-                q.topics = vec![tp.clone()];
-                q.soft_topics = false;
-            }
-        };
-
-        let mut hits = if has_structured {
-            let mut structured_q = parsed.to_search_query(effective_limit);
-            apply_single_topic_scope(&mut structured_q);
-            read_pool.with_conn(|db| {
-                db.search(&structured_q, embedder.as_ref())
-                    .map_err(map_err)
-            })?
-        } else {
-            let mut fallback_q = SearchQuery {
-                query: trimmed_q.to_string(),
-                limit: Some(effective_limit),
-                mode: SearchMode::Hybrid,
-                ..Default::default()
-            };
-            apply_single_topic_scope(&mut fallback_q);
-            read_pool.with_conn(|db| {
-                db.search(&fallback_q, embedder.as_ref())
-                    .map_err(map_err)
-            })?
-        };
-
-        if hits.is_empty() && has_structured {
-            let mut fallback_q = SearchQuery {
-                query: trimmed_q.to_string(),
-                limit: Some(effective_limit),
-                mode: SearchMode::Hybrid,
-                ..Default::default()
-            };
-            apply_single_topic_scope(&mut fallback_q);
-            hits = read_pool.with_conn(|db| {
-                db.search(&fallback_q, embedder.as_ref())
-                    .map_err(map_err)
-            })?;
-        }
-
-        if hits.is_empty() {
-            let empty_msg = match explicit_topic {
-                Some(ref tp) => format!("在瀑布流「{}」中未检索到与「{}」直接相关的笔记。", tp, trimmed_q),
-                None => format!("在当前笔记库中未检索到与「{}」直接相关的笔记。", trimmed_q),
-            };
-            return Ok(AskNotesResponse {
-                answer: empty_msg,
-                used_llm: false,
-                citations: Vec::new(),
-                parsed_query: parsed_for_resp,
-            });
-        }
-
-        let citations: Vec<AskCitation> = hits
-            .iter()
-            .enumerate()
-            .map(|(i, hit)| AskCitation {
-                index: i + 1,
-                note_id: hit.note.id.clone(),
-                title: hit.note.title.clone(),
-                snippet: hit.snippet.clone(),
-            })
-            .collect();
-
-        if let Some(client) = LlmClient::from_config(&config) {
-            let bodies: Vec<String> = hits
-                .iter()
-                .map(|h| {
-                    read_note_lockfree(&vault_path, &h.note.id, false)
-                        .map(|n| n.body)
-                        .unwrap_or_else(|_| h.snippet.clone())
-                })
-                .collect();
-            let sources: Vec<(&SearchHit, &str)> = hits
-                .iter()
-                .zip(bodies.iter())
-                .map(|(h, b)| (h, b.as_str()))
-                .collect();
-
-            match client.ask_notes_with_bodies(trimmed_q, &sources) {
-                Ok(answer) if !answer.trim().is_empty() => {
-                    return Ok(AskNotesResponse {
-                        answer,
-                        used_llm: true,
-                        citations,
-                        parsed_query: parsed_for_resp,
-                    });
-                }
-                Ok(_) | Err(_) => {
-                    let fallback = build_local_ask_summary(trimmed_q, &hits, true);
-                    return Ok(AskNotesResponse {
-                        answer: fallback,
-                        used_llm: false,
-                        citations,
-                        parsed_query: parsed_for_resp,
-                    });
-                }
+        if policy.unload_idle_asr_before {
+            if let Some(ref asr) = asr_manager {
+                asr.force_unload();
+                eprintln!(
+                    "[mote-desktop] 问笔记前可用内存 {:.2} GB 偏低且未录音，已释放闲置本地 ASR 模型内存",
+                    hw.available_memory_gb
+                );
             }
         }
 
-        let answer = build_local_ask_summary(trimmed_q, &hits, false);
-        Ok(AskNotesResponse {
-            answer,
-            used_llm: false,
-            citations,
-            parsed_query: parsed_for_resp,
-        })
+        let exec_options = AskNotesExecutionOptions {
+            limit: effective_limit,
+            recall_limit: policy.coarse_top_k,
+            topic_scope: explicit_topic,
+            rerank_options: RerankOptions {
+                top_k: None,
+                max_threads: policy.max_threads,
+                batch_size: None,
+            },
+            precomputed_query_vec: None,
+            max_parents_per_note: 2,
+        };
+
+        // 2. 第一阶段：在 ReadPool 连接内执行问句净化与宽召回，完成后立刻归还只读连接
+        emit_ask_stage(&app, "retrieving", None);
+        let plan = read_pool.with_conn(|db| {
+            retrieve_ask_plan(db, trimmed_q, &exec_options, embedder.as_ref()).map_err(map_err)
+        })?;
+
+        if plan.candidates.is_empty() {
+            return finalize_ask_plan(
+                plan,
+                &exec_options,
+                reranker.as_ref(),
+                None,
+                |_| None,
+                |_| {},
+            )
+            .map_err(map_err);
+        }
+
+        // 3. 阶段接力：录音期内存偏紧时，先释放 Embedder 再加载本地 ONNX Reranker
+        if policy.unload_embedder_before_rerank {
+            embedder.force_unload();
+            eprintln!(
+                "[mote-desktop] 录音期阶段接力（可用内存 {:.2} GB）：检索完成后已释放 Embedder，准备限流重排",
+                hw.available_memory_gb
+            );
+        }
+
+        let effective_reranker: Arc<dyn Reranker> = match policy.mode {
+            RerankExecutionMode::DegradeToFallback => {
+                let fallback = resolve_degraded_reranker(&config);
+                eprintln!(
+                    "[mote-desktop] 录音期可用内存 {:.2} GB 不足，禁止加载本地 ONNX Reranker，无缝降级为 {}",
+                    hw.available_memory_gb,
+                    fallback.model_id()
+                );
+                fallback
+            }
+            _ => Arc::clone(&reranker),
+        };
+
+        // 录音期跑本地 ONNX Reranker 后立刻释放（不保活 60s），RAII Guard 兜底所有返回路径
+        let mut unload_guard =
+            RerankerUnloadGuard::new(Arc::clone(&effective_reranker), policy.unload_reranker_after);
+
+        let llm_client = LlmClient::from_config(&config);
+        let vault_for_read = vault_path.clone();
+        let read_note_content = move |note_id: &str| -> Option<(String, String)> {
+            let note = read_note_lockfree(&vault_for_read, note_id, false).ok()?;
+            let mut transcripts = Vec::new();
+            for rec in &note.meta.recordings {
+                if let Ok(t_path) =
+                    resolve_recording_abs_path(&vault_for_read, &rec.transcript_rel_path)
+                {
+                    if let Ok(raw) = fs::read_to_string(&t_path) {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            transcripts.push(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            Some((note.body, transcripts.join("\n\n")))
+        };
+
+        let app_for_stage = app.clone();
+        let response = finalize_ask_plan(
+            plan,
+            &exec_options,
+            effective_reranker.as_ref(),
+            llm_client.as_ref(),
+            read_note_content,
+            |stage| {
+                if stage == "generating" {
+                    // 重排已结束，进入 LLM 生成前立刻卸载录音期本地 Reranker
+                    unload_guard.unload_now();
+                }
+                emit_ask_stage(&app_for_stage, stage, None);
+            },
+        )
+        .map_err(map_err)?;
+
+        unload_guard.unload_now();
+        Ok(response)
     })
     .await
     .map_err(|e| format!("后台问答任务失败: {}", e))?
@@ -2291,6 +2342,11 @@ pub async fn save_config(
         || config.embedding_api_model != old_config.embedding_api_model;
     let asr_cfg_changed =
         config.asr_preset != old_config.asr_preset || config.hf_endpoint != old_config.hf_endpoint;
+    let reranker_cfg_changed = config.reranker_preset != old_config.reranker_preset
+        || config.reranker_api_base_url != old_config.reranker_api_base_url
+        || config.reranker_api_key != old_config.reranker_api_key
+        || config.reranker_api_model != old_config.reranker_api_model
+        || config.hf_endpoint != old_config.hf_endpoint;
     let shortcuts_changed = config.quick_capture_shortcut != old_config.quick_capture_shortcut
         || config.quick_search_shortcut != old_config.quick_search_shortcut;
 
@@ -2319,9 +2375,10 @@ pub async fn save_config(
 
     // 2. 分场景处理：
     if path_changed || embedding_cfg_changed {
-        // 先取消任何进行中的旧代后台 reindex，防止与新 Vault/新模型互相清表冲突
+        // 先取消任何进行中的旧代后台 reindex 与启动长文子块补算，防止与新 Vault/新模型互相清表冲突
         if path_changed || embedding_cfg_changed {
             state.cancel_active_reindex();
+            state.cancel_chunk_backfill();
         }
         if embedding_cfg_changed {
             state.maybe_unload_asr_for_local_reindex(
@@ -2457,6 +2514,10 @@ pub async fn save_config(
 
     if asr_cfg_changed {
         state.refresh_asr_manager(&config);
+    }
+
+    if reranker_cfg_changed {
+        state.refresh_reranker(&config);
     }
 
     if path_changed || active_topic_days_changed {
@@ -2748,6 +2809,150 @@ pub async fn delete_model(
     .map_err(|e| format!("读取模型状态异常: {}", e))?;
     emit_vault_changed(&app, Vec::new(), None);
     Ok(snapshot)
+}
+
+// ============================================================================
+// 问答重排（Reranker）模型管理与云端连通性测试
+// ============================================================================
+
+#[tauri::command]
+pub async fn list_reranker_presets(
+    state: State<'_, AppState>,
+) -> Result<RerankerPresetsSnapshot, String> {
+    let (_vault_path, config) = state.snapshot_vault_and_config()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = LocalRerankerManager::from_config(&config);
+        Ok(manager.snapshot(&config))
+    })
+    .await
+    .map_err(|e| format!("读取重排模型列表任务异常: {}", e))?
+}
+
+#[tauri::command]
+pub async fn download_reranker_preset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    preset: RerankerPreset,
+    hf_endpoint: Option<String>,
+) -> Result<RerankerPresetsSnapshot, String> {
+    if !matches!(
+        preset,
+        RerankerPreset::JinaRerankerV2BaseInt8 | RerankerPreset::BgeRerankerV2M3Int8
+    ) {
+        return Err("仅本地离线重排模型档位需要下载".to_string());
+    }
+
+    let (_vault_path, mut config) = state.snapshot_vault_and_config()?;
+    if let Some(ep) = hf_endpoint {
+        let trimmed = ep.trim();
+        config.hf_endpoint = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+
+    let app_for_progress = app.clone();
+    let cfg_for_dl = config.clone();
+    let dl_result = tauri::async_runtime::spawn_blocking(move || {
+        let manager = LocalRerankerManager::from_config(&cfg_for_dl);
+        let res = manager.download_preset_with_progress(preset, |progress| {
+            let _ = app_for_progress.emit("reranker-download-progress", &progress);
+        });
+        if let Err(ref err) = res {
+            let info = manager.preset_info(preset);
+            let _ = app_for_progress.emit(
+                "reranker-download-progress",
+                &RerankerDownloadProgress {
+                    preset,
+                    model_id: info.id,
+                    stage: "error".into(),
+                    file_name: String::new(),
+                    file_index: 0,
+                    total_files: info.files.len().max(1),
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                    percent: 0.0,
+                    message: Some(err.to_string()),
+                },
+            );
+        }
+        res.map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("重排模型下载任务异常: {}", e))?;
+
+    let _info = dl_result?;
+
+    // 下载完成后若当前已选用该档位（或为了保证状态一致），刷新运行态 Reranker 实例
+    let (_vp, latest_cfg) = state.snapshot_vault_and_config()?;
+    if latest_cfg.reranker_preset == preset {
+        state.refresh_reranker(&latest_cfg);
+    }
+
+    let cfg_for_snap = latest_cfg;
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(LocalRerankerManager::from_config(&cfg_for_snap).snapshot(&cfg_for_snap))
+    })
+    .await
+    .map_err(|e| format!("读取重排模型快照任务异常: {}", e))?
+}
+
+#[tauri::command]
+pub async fn delete_reranker_preset(
+    state: State<'_, AppState>,
+    preset: RerankerPreset,
+) -> Result<RerankerPresetsSnapshot, String> {
+    let (_vault_path, config) = state.snapshot_vault_and_config()?;
+
+    // 若即将删除当前活跃本地模型，先释放已加载会话句柄
+    if config.reranker_preset == preset {
+        if let Ok(active) = state.reranker() {
+            active.force_unload();
+        }
+    }
+
+    let cfg_for_del = config.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let manager = LocalRerankerManager::from_config(&cfg_for_del);
+        manager.delete_preset_cache(preset).map_err(map_err)?;
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(|e| format!("清理重排模型缓存任务异常: {}", e))??;
+
+    if config.reranker_preset == preset {
+        state.refresh_reranker(&config);
+    }
+
+    let cfg_for_snap = config;
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(LocalRerankerManager::from_config(&cfg_for_snap).snapshot(&cfg_for_snap))
+    })
+    .await
+    .map_err(|e| format!("读取重排模型状态任务异常: {}", e))?
+}
+
+#[tauri::command]
+pub async fn test_reranker_connection(
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+) -> Result<RerankerConnectionTestResult, String> {
+    let url = base_url.trim().to_string();
+    let model_id = model.trim().to_string();
+    if url.is_empty() {
+        return Err("请先填写云端 Rerank Base URL".to_string());
+    }
+    if model_id.is_empty() {
+        return Err("请先填写云端 Rerank 模型名称".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = RemoteHttpReranker::new(url, api_key, model_id);
+        Ok(client.test_connection())
+    })
+    .await
+    .map_err(|e| format!("测试云端 Rerank 连接任务异常: {}", e))?
 }
 
 /// 异步无锁读取生态状态：不再在主线程抢占 runtime 全局写锁，遍历 `$PATH` 下沉到后台线程
@@ -3042,7 +3247,7 @@ pub async fn start_card_recording(
     capture_mic: bool,
     capture_system: bool,
 ) -> Result<ActiveRecordingState, String> {
-    let (vault_root, config, embedder, _read_pool) = state.snapshot_read_context()?;
+    let (vault_root, config, embedder, reranker, _read_pool) = state.snapshot_ask_context()?;
     let asr_manager = state.asr_manager()?;
     let recording = Arc::clone(&state.recording);
     let app_handle = app.clone();
@@ -3070,7 +3275,12 @@ pub async fn start_card_recording(
         };
 
         if model_ready {
-            maybe_unload_embedder_for_local_asr_with(&vault_root, &embedder, active_preset);
+            maybe_unload_embedder_for_local_asr_with(
+                &vault_root,
+                &embedder,
+                &reranker,
+                active_preset,
+            );
         }
 
         recording.start(
@@ -3347,7 +3557,8 @@ pub async fn retranscribe_note_recording(
     }
 
     // 1. 无锁直读配置与录音文件路径，完全不抢占全局 runtime 写锁
-    let (vault_path, config, embedder_for_mem, _read_pool) = state.snapshot_read_context()?;
+    let (vault_path, config, embedder_for_mem, reranker_for_mem, _read_pool) =
+        state.snapshot_ask_context()?;
     let note_id_read = note_id.clone();
     let rec_id_read = recording_id.clone();
     let vault_for_read = vault_path.clone();
@@ -3434,7 +3645,12 @@ pub async fn retranscribe_note_recording(
     let segments = tauri::async_runtime::spawn_blocking(move || {
         static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-        maybe_unload_embedder_for_local_asr_with(&vault_path, &embedder_for_mem, target_preset);
+        maybe_unload_embedder_for_local_asr_with(
+            &vault_path,
+            &embedder_for_mem,
+            &reranker_for_mem,
+            target_preset,
+        );
 
         let is_wav = audio_for_infer
             .extension()

@@ -255,6 +255,56 @@ pub struct LlmConnectionTestResult {
     pub message: String,
 }
 
+/// 问答阶段的结构化上下文块（已按父块/动态窗口切分，支持正文与录音逐字稿来源标注）
+#[derive(Debug, Clone)]
+pub struct AskContextBlock {
+    pub title: String,
+    pub topics: Vec<String>,
+    pub updated_at: String,
+    /// 来源类型：`"body"`（正文）或 `"transcript"`（录音逐字稿）
+    pub source_kind: String,
+    /// Markdown 章节路径（如 `"架构设计 > 索引引擎"`），无章节结构时为 `None`
+    pub heading_path: Option<String>,
+    /// 已切好的高相关上下文文本（仅做 2400 字安全上限兜底，绝不做 1200 字截头）
+    pub context_text: String,
+}
+
+const ASK_CONTEXT_SAFE_MAX_CHARS: usize = 2400;
+
+/// 构建供 LLM 问答使用的格式化参考块（纯函数，便于单元测试）
+pub fn format_ask_context_blocks(contexts: &[AskContextBlock]) -> String {
+    let mut blocks = Vec::with_capacity(contexts.len());
+    for (idx, ctx) in contexts.iter().enumerate() {
+        let num = idx + 1;
+        let topics = if ctx.topics.is_empty() {
+            "未归类".to_string()
+        } else {
+            ctx.topics.join("、")
+        };
+        let is_transcript = ctx.source_kind.eq_ignore_ascii_case("transcript");
+        let source_badge = if is_transcript { " [逐字稿]" } else { "" };
+        let heading_line = ctx
+            .heading_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|h| format!("\n章节：{}", h))
+            .unwrap_or_default();
+        let excerpt = truncate_chars(ctx.context_text.trim(), ASK_CONTEXT_SAFE_MAX_CHARS);
+        blocks.push(format!(
+            "[{}] 标题：{}{}{}\n主题：{}\n更新时间：{}\n内容：\n{}",
+            num,
+            ctx.title,
+            source_badge,
+            heading_line,
+            topics,
+            ctx.updated_at,
+            excerpt
+        ));
+    }
+    blocks.join("\n\n---\n\n")
+}
+
 /// 通用对话消息结构（用于多轮对话、会议纪要模板与流式补全）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -1021,43 +1071,48 @@ impl LlmClient {
         parse_cluster_names_response(&content, clusters.len())
     }
 
-    /// 基于检索出的 Top N 笔记及其正文节选生成带 `[1][2]` 引用角标的精炼中文综述
+    /// 基于检索出的 Top N 笔记及其正文节选生成带 `[1][2]` 引用角标的精炼中文综述（向后兼容接口）
     pub fn ask_notes_with_bodies(
         &self,
         question: &str,
         sources: &[(&SearchHit, &str)],
     ) -> Result<String> {
-        let mut context_blocks = Vec::with_capacity(sources.len());
-        for (idx, (hit, body)) in sources.iter().enumerate() {
-            let num = idx + 1;
-            let topics = if hit.note.topics.is_empty() {
-                "未归类".to_string()
-            } else {
-                hit.note.topics.join("、")
-            };
-            let excerpt = truncate_chars(body.trim(), 1200);
-            context_blocks.push(format!(
-                "[{}] 标题：{}\n主题：{}\n更新时间：{}\n内容：\n{}",
-                num,
-                hit.note.title,
-                topics,
-                hit.note.updated_at.format("%Y-%m-%d %H:%M"),
-                excerpt
-            ));
-        }
+        let contexts: Vec<AskContextBlock> = sources
+            .iter()
+            .map(|(hit, body)| AskContextBlock {
+                title: hit.note.title.clone(),
+                topics: hit.note.topics.clone(),
+                updated_at: hit.note.updated_at.format("%Y-%m-%d %H:%M").to_string(),
+                source_kind: "body".to_string(),
+                heading_path: None,
+                context_text: (*body).to_string(),
+            })
+            .collect();
+        self.ask_notes_with_contexts(question, &contexts)
+    }
+
+    /// 基于已切好的结构化上下文块（正文父块/动态窗口/逐字稿片段）生成带 `[1][2]` 引用角标的精炼中文综述：
+    /// - 不再做 1200 字截头（仅保留 2400 字安全上限兜底）；
+    /// - 在 Prompt 中清晰标注章节路径与 `[逐字稿]` 来源。
+    pub fn ask_notes_with_contexts(
+        &self,
+        question: &str,
+        contexts: &[AskContextBlock],
+    ) -> Result<String> {
+        let rendered_contexts = format_ask_context_blocks(contexts);
 
         let system_prompt = concat!(
-            "你是个人知识库助手 Mote。请严格依据提供的参考笔记用精炼、自然的中文回答用户问题。\n",
+            "你是个人知识库助手 Mote。请严格依据提供的参考笔记（可能包含特定章节节选或 [逐字稿] 录音转录片段）用精炼、自然的中文回答用户问题。\n",
             "规则：\n",
-            "1. 每个关键事实或观点后用 [1]、[2] 标注对应的笔记引用编号；\n",
-            "2. 只依据提供的笔记作答，禁止编造笔记中不存在的事实；若笔记信息不足，请坦诚指出缺口；\n",
-            "3. 结构清晰、直击要点，避免冗长客套话。"
+            "1. 每个关键事实或观点后用 [1]、[2] 标注对应的引用编号；\n",
+            "2. 只依据提供的上下文作答，禁止编造不存在的事实；若上下文信息不足，请坦诚指出缺口；\n",
+            "3. 如引用来自 [逐字稿] 的口语内容，可提炼核心结论并忠实原意；结构清晰、直击要点，避免冗长客套话。"
         );
 
         let user_prompt = format!(
-            "用户问题：{}\n\n参考笔记：\n{}\n\n请基于以上笔记给出带 [1][2] 引用的中文回答：",
+            "用户问题：{}\n\n参考上下文：\n{}\n\n请基于以上内容给出带 [1][2] 引用的中文回答：",
             question.trim(),
-            context_blocks.join("\n\n---\n\n")
+            rendered_contexts
         );
 
         self.chat_completion(system_prompt, &user_prompt, 0.3)
@@ -3149,5 +3204,38 @@ mod tests {
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].note_id, "n1");
         assert_eq!(decisions[0].topics, vec!["深圳远邦"]);
+    }
+
+    #[test]
+    fn format_ask_context_blocks_preserves_long_context_and_marks_heading_and_transcript() {
+        let long_body = format!("{}TAIL_MARKER_1800", "测".repeat(1800));
+        let huge_transcript = format!("{}END_OVER_LIMIT", "语".repeat(2600));
+        let blocks = vec![
+            AskContextBlock {
+                title: "系统架构设计".to_string(),
+                topics: vec!["架构".to_string()],
+                updated_at: "2026-05-01 10:00".to_string(),
+                source_kind: "body".to_string(),
+                heading_path: Some("索引引擎 > 分层向量缓存".to_string()),
+                context_text: long_body,
+            },
+            AskContextBlock {
+                title: "周会复盘".to_string(),
+                topics: vec![],
+                updated_at: "2026-05-02 15:30".to_string(),
+                source_kind: "transcript".to_string(),
+                heading_path: None,
+                context_text: huge_transcript,
+            },
+        ];
+
+        let rendered = format_ask_context_blocks(&blocks);
+        // 1800 字上下文不得被旧 1200 字截头切断
+        assert!(rendered.contains("TAIL_MARKER_1800"));
+        assert!(rendered.contains("章节：索引引擎 > 分层向量缓存"));
+        // 逐字稿清晰标注 [逐字稿] 且超过 2400 字安全上限时被优雅兜底
+        assert!(rendered.contains("[2] 标题：周会复盘 [逐字稿]"));
+        assert!(rendered.contains("主题：未归类"));
+        assert!(!rendered.contains("END_OVER_LIMIT"));
     }
 }

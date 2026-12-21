@@ -80,6 +80,18 @@ pub struct GlobalConfig {
     /// 可选 Embedding 模型名
     #[serde(default)]
     pub embedding_api_model: Option<String>,
+    /// 问答重排（Reranker）引擎预设：disabled | jina-reranker-v2-base-int8 | bge-reranker-v2-m3-int8 | remote-api
+    #[serde(default)]
+    pub reranker_preset: RerankerPreset,
+    /// 可选第三方 / 本地 HTTP Rerank 接口地址（如 https://api.jina.ai/v1 或 https://api.siliconflow.cn/v1）
+    #[serde(default)]
+    pub reranker_api_base_url: Option<String>,
+    /// 可选 Rerank API Key（本地 vLLM / TEI 网关可留空）
+    #[serde(default)]
+    pub reranker_api_key: Option<String>,
+    /// 可选 Rerank 模型名（如 jina-reranker-v2-base-multilingual / BAAI/bge-reranker-v2-m3）
+    #[serde(default)]
+    pub reranker_api_model: Option<String>,
     /// 用户固定/创建的顶部命名无限流列表（流 = 主题切片，底层仍为扁平 Markdown）
     #[serde(default)]
     pub pinned_streams: Vec<String>,
@@ -261,6 +273,20 @@ pub enum EmbeddingPreset {
     LexicalOnly,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RerankerPreset {
+    /// 关闭深度模型重排（默认：使用零模型多特征启发式精排，零额外内存开销）
+    #[default]
+    Disabled,
+    /// 本地均衡档：Jina Reranker v2 Base Multilingual (INT8, ~280MB)
+    JinaRerankerV2BaseInt8,
+    /// 本地高精档：BGE Reranker v2 M3 (INT8, ~570MB)
+    BgeRerankerV2M3Int8,
+    /// 第三方 / 本地兼容 /rerank 协议的 HTTP API
+    RemoteApi,
+}
+
 fn default_trash_retention_days() -> u32 {
     30
 }
@@ -337,6 +363,10 @@ impl Default for GlobalConfig {
             embedding_base_url: None,
             embedding_api_key: None,
             embedding_api_model: None,
+            reranker_preset: RerankerPreset::default(),
+            reranker_api_base_url: None,
+            reranker_api_key: None,
+            reranker_api_model: None,
             pinned_streams: Vec::new(),
             sidebar_stream_limit: default_sidebar_stream_limit(),
             asr_preset: AsrPreset::default(),
@@ -412,6 +442,12 @@ impl GlobalConfig {
             && non_empty_opt(&self.embedding_api_model).is_some()
     }
 
+    /// 是否已配置可用的远端/本地 HTTP Rerank API（本地网关允许留空 API Key）
+    pub fn has_remote_reranker_config(&self) -> bool {
+        non_empty_opt(&self.reranker_api_base_url).is_some()
+            && non_empty_opt(&self.reranker_api_model).is_some()
+    }
+
     /// 是否已配置可用的第三方 OpenAI 兼容云端 ASR API（本地网关允许留空 API Key）
     pub fn has_remote_asr_config(&self) -> bool {
         non_empty_opt(&self.asr_api_base_url).is_some()
@@ -423,6 +459,7 @@ impl GlobalConfig {
         let mut copy = self.clone();
         copy.llm_api_key = copy.llm_api_key.as_deref().map(mask_secret);
         copy.embedding_api_key = copy.embedding_api_key.as_deref().map(mask_secret);
+        copy.reranker_api_key = copy.reranker_api_key.as_deref().map(mask_secret);
         copy.asr_api_key = copy.asr_api_key.as_deref().map(mask_secret);
         copy
     }
@@ -501,6 +538,47 @@ trash_retention_days = 14
         assert_eq!(cfg.ignored_update_version, None);
         assert!(!cfg.has_llm_config());
         assert!(!cfg.has_remote_embedding_config());
+        assert_eq!(cfg.reranker_preset, RerankerPreset::Disabled);
+        assert!(!cfg.has_remote_reranker_config());
+    }
+
+    #[test]
+    fn reranker_preset_kebab_case_and_remote_config_masking() {
+        assert_eq!(
+            serde_json::to_string(&RerankerPreset::Disabled).unwrap(),
+            "\"disabled\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RerankerPreset::JinaRerankerV2BaseInt8).unwrap(),
+            "\"jina-reranker-v2-base-int8\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RerankerPreset::BgeRerankerV2M3Int8).unwrap(),
+            "\"bge-reranker-v2-m3-int8\""
+        );
+        assert_eq!(
+            serde_json::to_string(&RerankerPreset::RemoteApi).unwrap(),
+            "\"remote-api\""
+        );
+
+        let mut cfg = GlobalConfig::default();
+        assert_eq!(cfg.reranker_preset, RerankerPreset::Disabled);
+        assert!(!cfg.has_remote_reranker_config());
+
+        cfg.reranker_preset = RerankerPreset::RemoteApi;
+        cfg.reranker_api_base_url = Some("https://api.jina.ai/v1".into());
+        cfg.reranker_api_key = Some("jina_secret_token_9876".into());
+        cfg.reranker_api_model = Some("jina-reranker-v2-base-multilingual".into());
+        assert!(cfg.has_remote_reranker_config());
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: GlobalConfig = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.reranker_preset, RerankerPreset::RemoteApi);
+        assert!(decoded.has_remote_reranker_config());
+        assert_eq!(
+            decoded.masked().reranker_api_key.as_deref(),
+            Some("jina***9876")
+        );
     }
 
     #[test]

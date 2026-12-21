@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use mote_core::local_asr::LocalAsrManager;
 use mote_core::{default_vault_path, resolve_vault_path, GlobalConfig};
@@ -17,7 +18,7 @@ use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 use crate::shortcuts::ShortcutRegistration;
 use crate::state::{
-    build_shared_embedder, emit_vault_changed, open_vault_bundle, AppState,
+    build_shared_embedder, build_shared_reranker, emit_vault_changed, open_vault_bundle, AppState,
     EmbeddingBackfillWorker, SharedResources, SharedVaultHandles, VaultRuntime,
 };
 
@@ -36,6 +37,7 @@ pub fn graceful_shutdown(app: &AppHandle) {
     };
 
     state.cancel_active_reindex();
+    state.cancel_chunk_backfill();
 
     if let Some(stop_res) = state.recording.stop_if_active() {
         match stop_res {
@@ -68,6 +70,67 @@ pub fn graceful_shutdown(app: &AppHandle) {
 
     state.backfill_worker.shutdown();
     state.history.shutdown();
+}
+
+/// 启动后在后台空闲窗口幂等补算既有长笔记的子块向量（不阻塞冷启动、受取消令牌与录音优先策略保护）。
+fn spawn_startup_chunk_backfill(
+    handles: SharedVaultHandles,
+    recording: Arc<audio::RecordingManager>,
+    cancel: Arc<AtomicBool>,
+) {
+    const INITIAL_DELAY_STEPS: usize = 15; // 15 * 200ms = 3s，避开首屏渲染与索引热启动
+    const CHUNK_BACKFILL_BATCH_SIZE: usize = 16;
+
+    std::thread::Builder::new()
+        .name("mote-chunk-backfill".to_string())
+        .spawn(move || {
+            for _ in 0..INITIAL_DELAY_STEPS {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+
+            let vault = match handles.open_vault() {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("[mote-desktop] 后台长文子块补算打开共享 Vault 失败: {}", err);
+                    return;
+                }
+            };
+
+            let mut total_processed = 0usize;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                // 录音优先：会议录制期间礼让暂停后台长文子块补算
+                if recording.is_busy() {
+                    std::thread::sleep(Duration::from_secs(2));
+                    continue;
+                }
+                match vault.backfill_long_note_chunks_cancellable(&cancel, CHUNK_BACKFILL_BATCH_SIZE)
+                {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total_processed += n;
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(err) => {
+                        eprintln!("[mote-desktop] 后台长文子块补算异常: {}", err);
+                        break;
+                    }
+                }
+            }
+
+            if total_processed > 0 {
+                eprintln!(
+                    "[mote-desktop] 后台长文子块补算完成：共处理 {} 篇长笔记",
+                    total_processed
+                );
+            }
+        })
+        .ok();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -128,6 +191,9 @@ pub fn run() {
             };
 
             let asr_manager = Arc::new(LocalAsrManager::from_config(&config));
+            let shared_reranker = build_shared_reranker(&config);
+            let recording = Arc::new(audio::RecordingManager::new());
+            let chunk_backfill_cancel = Arc::new(AtomicBool::new(false));
             config.vault_path = bundle.vault_path.clone();
             let watcher_active = bundle.watcher.is_some();
 
@@ -140,6 +206,13 @@ pub fn run() {
             };
             let backfill_worker =
                 EmbeddingBackfillWorker::spawn(app.handle().clone(), initial_handles.clone());
+
+            // 启动后在后台空闲窗口执行一次幂等长文子块补算（不阻塞冷启动、受取消令牌与录音优先保护）
+            spawn_startup_chunk_backfill(
+                initial_handles.clone(),
+                Arc::clone(&recording),
+                Arc::clone(&chunk_backfill_cancel),
+            );
 
             // 将非关键路径的过期回收站清理下沉到后台线程，加速冷启动首屏渲染
             let trash_retention_days = config.trash_retention_days;
@@ -171,16 +244,18 @@ pub fn run() {
                     vault_path: bundle.vault_path,
                     config,
                     embedder: bundle.embedder,
+                    reranker: shared_reranker,
                     vector_cache: bundle.vector_cache,
                     read_pool: bundle.read_pool,
                 }),
                 suppressed_hashes,
                 watcher_active: AtomicBool::new(watcher_active),
-                recording: Arc::new(audio::RecordingManager::new()),
+                recording,
                 asr_manager: Mutex::new(asr_manager),
                 retranscribe_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 reindex_generation: Arc::new(AtomicU64::new(0)),
                 reindex_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+                chunk_backfill_cancel,
                 backfill_worker,
                 history: mote_core::HistoryRecorder::new(),
                 updater: Arc::new(updater::UpdateManager::new(current_version)),
@@ -249,6 +324,10 @@ pub fn run() {
             commands::get_model_status,
             commands::download_model,
             commands::delete_model,
+            commands::list_reranker_presets,
+            commands::download_reranker_preset,
+            commands::delete_reranker_preset,
+            commands::test_reranker_connection,
             commands::test_llm_connection,
             commands::fetch_llm_models,
             commands::hide_quick_capture,
