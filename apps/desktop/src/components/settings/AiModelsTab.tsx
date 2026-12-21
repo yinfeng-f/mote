@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronDown,
   Cpu,
@@ -7,6 +7,7 @@ import {
   EyeOff,
   FolderOpen,
   Globe,
+  Info,
   PlugZap,
   RefreshCw,
   Trash2,
@@ -26,6 +27,9 @@ import type {
   GlobalConfig,
   ModelDownloadProgress,
   ModelPresetsSnapshot,
+  RerankerDownloadProgress,
+  RerankerPreset,
+  RerankerPresetsSnapshot,
 } from "@/types/mote";
 import {
   FieldGroup,
@@ -72,6 +76,46 @@ const MODEL_PRESETS: Array<{
   },
 ];
 
+const RERANKER_PRESETS: Array<{
+  id: RerankerPreset;
+  nameKey: TranslationKey;
+  badgeKey: TranslationKey;
+  size: string;
+  descKey: TranslationKey;
+  isLocalModel?: boolean;
+}> = [
+  {
+    id: "disabled",
+    nameKey: "settings.ai.rerankDisabledName",
+    badgeKey: "settings.ai.rerankDisabledBadge",
+    size: "0MB · <2ms",
+    descKey: "settings.ai.rerankDisabledDesc",
+  },
+  {
+    id: "jina-reranker-v2-base-int8",
+    nameKey: "settings.ai.rerankJinaName",
+    badgeKey: "settings.ai.rerankJinaBadge",
+    size: "~280MB · 1024 ctx",
+    descKey: "settings.ai.rerankJinaDesc",
+    isLocalModel: true,
+  },
+  {
+    id: "bge-reranker-v2-m3-int8",
+    nameKey: "settings.ai.rerankBgeName",
+    badgeKey: "settings.ai.rerankBgeBadge",
+    size: "~570MB · 8192 ctx",
+    descKey: "settings.ai.rerankBgeDesc",
+    isLocalModel: true,
+  },
+  {
+    id: "remote-api",
+    nameKey: "settings.ai.rerankRemoteName",
+    badgeKey: "settings.ai.rerankRemoteBadge",
+    size: "0MB · HTTP /rerank",
+    descKey: "settings.ai.rerankRemoteDesc",
+  },
+];
+
 interface AiModelsTabProps {
   config: GlobalConfig;
   eco: EcosystemStatus | null;
@@ -89,6 +133,7 @@ export function AiModelsTab({
 }: AiModelsTabProps) {
   const { t } = useI18n();
   const showNotice = useMoteStore((s) => s.showNotice);
+  const hardware = useMoteStore((s) => s.asrPresetsSnapshot?.hardware ?? null);
 
   // LLM 本地表单态
   const [llmProviderId, setLlmProviderId] = useState<string>(() =>
@@ -124,6 +169,89 @@ export function AiModelsTab({
 
   // Hugging Face 镜像源本地输入态
   const [hfEndpoint, setHfEndpoint] = useState(config.hf_endpoint ?? "");
+
+  // 问答重排（Rerank）快照、下载/清理与云端 API 输入态
+  const [rerankerSnapshot, setRerankerSnapshot] =
+    useState<RerankerPresetsSnapshot | null>(null);
+  const [downloadingReranker, setDownloadingReranker] =
+    useState<RerankerPreset | null>(null);
+  const [rerankerDownloadProgress, setRerankerDownloadProgress] =
+    useState<RerankerDownloadProgress | null>(null);
+  const [deletingReranker, setDeletingReranker] =
+    useState<RerankerPreset | null>(null);
+  const [rerankerBaseUrl, setRerankerBaseUrl] = useState(
+    config.reranker_api_base_url ?? "",
+  );
+  const [rerankerApiKey, setRerankerApiKey] = useState(
+    config.reranker_api_key ?? "",
+  );
+  const [rerankerModel, setRerankerModel] = useState(
+    config.reranker_api_model ?? "",
+  );
+  const [showRerankerApiKey, setShowRerankerApiKey] = useState(false);
+  const [testingReranker, setTestingReranker] = useState(false);
+  const [rerankerTestFeedback, setRerankerTestFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
+
+  const rerankerDebounceRef = useRef<
+    Partial<
+      Record<
+        "reranker_api_base_url" | "reranker_api_key" | "reranker_api_model",
+        ReturnType<typeof setTimeout>
+      >
+    >
+  >({});
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const timers = rerankerDebounceRef.current;
+    return () => {
+      mountedRef.current = false;
+      Object.values(timers).forEach((timer) => {
+        if (timer) clearTimeout(timer);
+      });
+    };
+  }, []);
+
+  const refreshRerankerPresets = useCallback(async () => {
+    try {
+      const snap = await moteApi.listRerankerPresets();
+      if (mountedRef.current) setRerankerSnapshot(snap);
+    } catch {
+      if (mountedRef.current) setRerankerSnapshot(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshRerankerPresets();
+  }, [
+    refreshRerankerPresets,
+    config.reranker_preset,
+    config.reranker_api_base_url,
+    config.reranker_api_model,
+    config.hf_endpoint,
+  ]);
+
+  useEffect(() => {
+    setRerankerBaseUrl(config.reranker_api_base_url ?? "");
+  }, [config.reranker_api_base_url]);
+
+  useEffect(() => {
+    setRerankerApiKey(config.reranker_api_key ?? "");
+  }, [config.reranker_api_key]);
+
+  useEffect(() => {
+    setRerankerModel(config.reranker_api_model ?? "");
+  }, [config.reranker_api_model]);
+
+  useEffect(() => {
+    return moteApi.onRerankerDownloadProgress((payload) => {
+      setRerankerDownloadProgress(payload);
+    });
+  }, []);
 
   // 精确同步外部配置字段变更（避免冲掉无关编辑态）
   useEffect(() => {
@@ -371,6 +499,173 @@ export function AiModelsTab({
     if (target === (config.hf_endpoint ?? null)) return;
     await commitPatch({ hf_endpoint: target });
   };
+
+  const activeRerankerPreset: RerankerPreset =
+    config.reranker_preset ?? "disabled";
+
+  const handleSelectRerankerPreset = async (preset: RerankerPreset) => {
+    if (preset === activeRerankerPreset) return;
+    setRerankerTestFeedback(null);
+    await commitPatch({ reranker_preset: preset });
+    await refreshRerankerPresets();
+  };
+
+  const commitRerankerField = async (
+    field:
+      | "reranker_api_base_url"
+      | "reranker_api_key"
+      | "reranker_api_model",
+    raw: string,
+  ) => {
+    const pending = rerankerDebounceRef.current[field];
+    if (pending) {
+      clearTimeout(pending);
+      delete rerankerDebounceRef.current[field];
+    }
+    const next = raw.trim() || null;
+    const current = (config[field] ?? "").trim() || null;
+    if (next === current) return;
+    await commitPatch({ [field]: next });
+  };
+
+  const scheduleRerankerFieldCommit = (
+    field:
+      | "reranker_api_base_url"
+      | "reranker_api_key"
+      | "reranker_api_model",
+    raw: string,
+  ) => {
+    const prev = rerankerDebounceRef.current[field];
+    if (prev) clearTimeout(prev);
+    rerankerDebounceRef.current[field] = setTimeout(() => {
+      delete rerankerDebounceRef.current[field];
+      void commitRerankerField(field, raw);
+    }, 600);
+  };
+
+  const flushRerankerInputs = async () => {
+    (
+      [
+        "reranker_api_base_url",
+        "reranker_api_key",
+        "reranker_api_model",
+      ] as const
+    ).forEach((field) => {
+      const timer = rerankerDebounceRef.current[field];
+      if (timer) {
+        clearTimeout(timer);
+        delete rerankerDebounceRef.current[field];
+      }
+    });
+    const baseUrl = rerankerBaseUrl.trim();
+    const model = rerankerModel.trim();
+    const apiKey = rerankerApiKey.trim() || null;
+    const patch: Partial<GlobalConfig> = {};
+    if ((baseUrl || null) !== ((config.reranker_api_base_url ?? "").trim() || null)) {
+      patch.reranker_api_base_url = baseUrl || null;
+    }
+    if ((model || null) !== ((config.reranker_api_model ?? "").trim() || null)) {
+      patch.reranker_api_model = model || null;
+    }
+    if (apiKey !== ((config.reranker_api_key ?? "").trim() || null)) {
+      patch.reranker_api_key = apiKey;
+    }
+    if (Object.keys(patch).length > 0) {
+      await commitPatch(patch);
+    }
+    return { baseUrl, model, apiKey };
+  };
+
+  const handleTestReranker = async () => {
+    if (testingReranker) return;
+    const { baseUrl, model, apiKey } = await flushRerankerInputs();
+    if (!baseUrl || !model) {
+      setRerankerTestFeedback({
+        ok: false,
+        text: t("settings.ai.rerankFillUrlModel"),
+      });
+      return;
+    }
+    setTestingReranker(true);
+    setRerankerTestFeedback(null);
+    try {
+      const res = await moteApi.testRerankerConnection(baseUrl, apiKey, model);
+      setRerankerTestFeedback({
+        ok: res.ok,
+        text:
+          res.message || t("settings.ai.connSuccess", { ms: res.latency_ms }),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setRerankerTestFeedback({ ok: false, text: msg });
+    } finally {
+      setTestingReranker(false);
+    }
+  };
+
+  const handleDownloadReranker = async (preset: RerankerPreset) => {
+    if (downloadingReranker) return;
+    setDownloadingReranker(preset);
+    setRerankerDownloadProgress({
+      preset,
+      model_id: preset,
+      stage: "downloading",
+      file_name: t("settings.ai.connectingRepo"),
+      file_index: 0,
+      total_files: 1,
+      downloaded_bytes: 0,
+      total_bytes: 1,
+      percent: 2,
+      message: t("settings.ai.connectingSource"),
+    });
+    try {
+      const updated = await moteApi.downloadRerankerPreset(preset);
+      if (mountedRef.current) setRerankerSnapshot(updated);
+      const latestCfg = await moteApi.getConfig();
+      useMoteStore.setState({ config: latestCfg });
+      showNotice(t("settings.ai.rerankDownloadedNotice"));
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : typeof err === "string"
+            ? err
+            : t("settings.ai.rerankDownloadFailed");
+      showNotice(msg);
+    } finally {
+      if (mountedRef.current) {
+        setDownloadingReranker(null);
+        setRerankerDownloadProgress(null);
+      }
+    }
+  };
+
+  const handleDeleteReranker = async (preset: RerankerPreset) => {
+    if (deletingReranker || downloadingReranker) return;
+    setDeletingReranker(preset);
+    try {
+      const updated = await moteApi.deleteRerankerPreset(preset);
+      if (mountedRef.current) setRerankerSnapshot(updated);
+      showNotice(t("settings.ai.rerankCacheCleared"));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showNotice(t("settings.ai.clearCacheFailed", { msg }));
+    } finally {
+      if (mountedRef.current) setDeletingReranker(null);
+    }
+  };
+
+  const rerankerStatus = rerankerSnapshot?.status;
+  const isDeepRerankerActive =
+    rerankerStatus?.active_engine === "local-onnx" ||
+    rerankerStatus?.active_engine === "remote-http";
+  const isRerankerFallback = Boolean(rerankerStatus?.fallback_reason);
+  const isLowMemoryDevice = Boolean(
+    hardware && hardware.total_memory_gb > 0 && hardware.total_memory_gb <= 8,
+  );
+  const isRemoteRerankerConfigured = Boolean(
+    rerankerBaseUrl.trim() && rerankerModel.trim(),
+  );
 
   const isCnMirror = (config.hf_endpoint ?? "").trim() === "https://hf-mirror.com";
   const isOfficialMirror = !(config.hf_endpoint ?? "").trim();
@@ -839,7 +1134,361 @@ export function AiModelsTab({
 
       <div className="h-px bg-[var(--mote-border)]" />
 
-      {/* 3. 本地模型下载源与缓存目录（向量 + 语音共享基础设施） */}
+      {/* 3. 问答重排模型（Rerank：仅影响 ⌘K 问笔记精排精度，不拖慢即时搜索） */}
+      <SettingsSection
+        title={t("settings.ai.rerankSection")}
+        description={t("settings.ai.rerankHint")}
+      >
+        {/* 当前真实生效的重排引擎状态条 */}
+        <div
+          className={`rounded-xl border px-4 py-3 ${
+            isDeepRerankerActive
+              ? "border-emerald-500/30 bg-emerald-500/[0.06]"
+              : isRerankerFallback
+                ? "border-amber-500/35 bg-amber-500/[0.06]"
+                : "border-[var(--mote-border)] bg-[var(--mote-list)]/55"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  isDeepRerankerActive
+                    ? "bg-emerald-500"
+                    : isRerankerFallback
+                      ? "bg-amber-500"
+                      : "bg-[var(--mote-accent)]"
+                }`}
+              />
+              <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
+              <span className="truncate text-[12.5px] font-medium text-[var(--mote-text)]">
+                {rerankerStatus?.active_engine === "local-onnx"
+                  ? t("settings.ai.rerankOnnxRunning", {
+                      model: rerankerStatus.active_model_id,
+                    })
+                  : rerankerStatus?.active_engine === "remote-http"
+                    ? t("settings.ai.rerankRemoteRunning", {
+                        model: rerankerStatus.active_model_id,
+                      })
+                    : t("settings.ai.rerankHeuristicRunning")}
+              </span>
+            </div>
+            <span className="shrink-0 rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-text-secondary)] ring-1 ring-[var(--mote-border)]">
+              {isDeepRerankerActive
+                ? t("settings.ai.rerankDeepEnabled")
+                : isRerankerFallback
+                  ? t("settings.ai.needDownloadWeights")
+                  : t("settings.ai.rerankHeuristicBadge")}
+            </span>
+          </div>
+          <p className="mt-1 text-[11.5px] text-[var(--mote-text-muted)]">
+            {rerankerStatus?.fallback_reason
+              ? rerankerStatus.fallback_reason
+              : isDeepRerankerActive
+                ? t("settings.ai.rerankDeepDesc")
+                : t("settings.ai.rerankHeuristicDesc")}
+          </p>
+        </div>
+
+        {/* ≤8GB 内存机型温和轻提示 */}
+        {isLowMemoryDevice && hardware && (
+          <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.05] px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--mote-text-secondary)]">
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
+            <span>
+              {t("settings.ai.rerankLowMemHint", {
+                gb: Math.round(hardware.total_memory_gb),
+              })}
+            </span>
+          </div>
+        )}
+
+        <div className="space-y-2.5">
+          {RERANKER_PRESETS.map((preset) => {
+            const active = activeRerankerPreset === preset.id;
+            const info = rerankerSnapshot?.presets.find(
+              (p) => p.preset === preset.id,
+            );
+            const isLocalModel = Boolean(preset.isLocalModel);
+            const isRemote = preset.id === "remote-api";
+            const isDisabled = preset.id === "disabled";
+            const downloaded = isLocalModel ? Boolean(info?.downloaded) : true;
+            const isDownloadingThis = downloadingReranker === preset.id;
+            const progress = isDownloadingThis
+              ? rerankerDownloadProgress
+              : null;
+            const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
+
+            return (
+              <div
+                key={preset.id}
+                onClick={() => void handleSelectRerankerPreset(preset.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void handleSelectRerankerPreset(preset.id);
+                  }
+                }}
+                className={`w-full cursor-pointer rounded-xl border p-3.5 text-left transition-colors ${
+                  active
+                    ? "border-[var(--mote-accent)] bg-[var(--mote-accent-soft)]/50"
+                    : "border-[var(--mote-border)] hover:bg-[var(--mote-hover)]"
+                }`}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-[var(--mote-text)]">
+                        {t(preset.nameKey)}
+                      </span>
+                      <span className="rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-accent)] ring-1 ring-[var(--mote-border)]">
+                        {t(preset.badgeKey)}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[var(--mote-text-muted)]">
+                      <span>{preset.size}</span>
+                      <span>·</span>
+                      {isDownloadingThis ? (
+                        <span className="font-medium text-[var(--mote-accent)]">
+                          {t("voice.downloadingPct", {
+                            pct: pct.toFixed(0),
+                          })}
+                        </span>
+                      ) : isDisabled ? (
+                        <span className="text-emerald-600 dark:text-emerald-400">
+                          {t("settings.ai.builtinReady")}
+                        </span>
+                      ) : isRemote ? (
+                        isRemoteRerankerConfigured ? (
+                          <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                            {t("settings.ai.rerankRemoteConfigured", {
+                              model: rerankerModel.trim(),
+                            })}
+                          </span>
+                        ) : (
+                          <span>{t("settings.ai.rerankRemotePending")}</span>
+                        )
+                      ) : downloaded ? (
+                        <span className="font-medium text-emerald-600 dark:text-emerald-400">
+                          {t("settings.ai.readySize", {
+                            size: formatBytesMb(info?.local_size_bytes),
+                          })}
+                        </span>
+                      ) : (
+                        <span>{t("settings.ai.notDownloaded")}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {isLocalModel && (
+                    <div
+                      className="flex shrink-0 items-center gap-1.5"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {!downloaded ? (
+                        <button
+                          type="button"
+                          disabled={Boolean(downloadingReranker)}
+                          onClick={() => void handleDownloadReranker(preset.id)}
+                          className="flex items-center gap-1 rounded-lg bg-[var(--mote-accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                        >
+                          <Download className="h-3 w-3" />
+                          <span>
+                            {isDownloadingThis
+                              ? t("settings.ai.downloading")
+                              : t("settings.ai.downloadAndEnable")}
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={
+                            deletingReranker === preset.id ||
+                            Boolean(downloadingReranker)
+                          }
+                          onClick={() => void handleDeleteReranker(preset.id)}
+                          title={t("settings.ai.clearCacheTooltip")}
+                          className="flex items-center gap-1 rounded-lg border border-[var(--mote-border)] bg-[var(--mote-paper)] px-2 py-1 text-[11px] text-[var(--mote-text-muted)] transition-colors hover:border-red-400/50 hover:text-red-500 disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          <span>{t("settings.ai.clearCache")}</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--mote-text-secondary)]">
+                  {t(preset.descKey)}
+                </p>
+
+                {isDownloadingThis && progress && (
+                  <div className="mt-2.5 space-y-1">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--mote-border)]">
+                      <div
+                        className="h-full origin-left rounded-full bg-[var(--mote-accent)] transition-transform duration-150"
+                        style={{
+                          transform: `scaleX(${Math.max(0.03, pct / 100)})`,
+                        }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between font-mono text-[10.5px] text-[var(--mote-text-muted)]">
+                      <span className="truncate">
+                        {progress.message ||
+                          `${progress.file_name} (${progress.file_index}/${progress.total_files})`}
+                      </span>
+                      <span className="shrink-0 tabular-nums">
+                        {formatBytesMb(progress.downloaded_bytes)} /{" "}
+                        {formatBytesMb(progress.total_bytes)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {isRemote && active && (
+                  <div
+                    className="mt-3 space-y-2 border-t border-[var(--mote-border)]/70 pt-3"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="text"
+                      value={rerankerBaseUrl}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setRerankerTestFeedback(null);
+                        setRerankerBaseUrl(val);
+                        scheduleRerankerFieldCommit(
+                          "reranker_api_base_url",
+                          val,
+                        );
+                      }}
+                      onBlur={() =>
+                        void commitRerankerField(
+                          "reranker_api_base_url",
+                          rerankerBaseUrl,
+                        )
+                      }
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
+                        if (e.key === "Enter") e.currentTarget.blur();
+                      }}
+                      placeholder={t("settings.ai.rerankBaseUrlPlaceholder")}
+                      className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-surface)] px-3 py-1.5 font-mono text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                    />
+
+                    <input
+                      type="text"
+                      value={rerankerModel}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setRerankerTestFeedback(null);
+                        setRerankerModel(val);
+                        scheduleRerankerFieldCommit("reranker_api_model", val);
+                      }}
+                      onBlur={() =>
+                        void commitRerankerField(
+                          "reranker_api_model",
+                          rerankerModel,
+                        )
+                      }
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
+                        if (e.key === "Enter") e.currentTarget.blur();
+                      }}
+                      placeholder={t("settings.ai.rerankModelPlaceholder")}
+                      className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-surface)] px-3 py-1.5 font-mono text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                    />
+
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1">
+                        <input
+                          type={showRerankerApiKey ? "text" : "password"}
+                          value={rerankerApiKey}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setRerankerTestFeedback(null);
+                            setRerankerApiKey(val);
+                            scheduleRerankerFieldCommit(
+                              "reranker_api_key",
+                              val,
+                            );
+                          }}
+                          onBlur={() =>
+                            void commitRerankerField(
+                              "reranker_api_key",
+                              rerankerApiKey,
+                            )
+                          }
+                          onKeyDown={(e) => {
+                            if (isImeComposing(e)) return;
+                            if (e.key === "Enter") e.currentTarget.blur();
+                          }}
+                          placeholder={t("settings.ai.rerankApiKeyPlaceholder")}
+                          className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-surface)] py-1.5 pl-3 pr-9 font-mono text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowRerankerApiKey((v) => !v)}
+                          title={
+                            showRerankerApiKey
+                              ? t("settings.ai.hideApiKey")
+                              : t("settings.ai.showApiKey")
+                          }
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-[var(--mote-text-muted)] hover:text-[var(--mote-text)]"
+                        >
+                          {showRerankerApiKey ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={testingReranker}
+                        onClick={() => void handleTestReranker()}
+                        title={t("settings.ai.testConnTooltip")}
+                        className="flex shrink-0 items-center gap-1 rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-surface)] px-2.5 py-1.5 text-[12px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:opacity-50"
+                      >
+                        <PlugZap
+                          className={`h-3.5 w-3.5 ${testingReranker ? "animate-pulse text-[var(--mote-accent)]" : ""}`}
+                        />
+                        <span>
+                          {testingReranker
+                            ? t("settings.ai.testing")
+                            : t("settings.voice.testConnection")}
+                        </span>
+                      </button>
+                    </div>
+
+                    {rerankerTestFeedback && (
+                      <div
+                        className={`truncate text-[11px] font-medium ${
+                          rerankerTestFeedback.ok
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-red-500"
+                        }`}
+                        title={rerankerTestFeedback.text}
+                      >
+                        {rerankerTestFeedback.ok ? "✓ " : "✕ "}
+                        {rerankerTestFeedback.text}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </SettingsSection>
+
+      <div className="h-px bg-[var(--mote-border)]" />
+
+      {/* 4. 本地模型下载源与缓存目录（向量 + 重排 + 语音共享基础设施） */}
       <SettingsSection title={t("settings.ai.infraSection")}>
         <FieldGroup
           label={t("settings.ai.hfMirrorLabel")}

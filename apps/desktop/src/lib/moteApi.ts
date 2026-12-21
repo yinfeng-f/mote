@@ -7,6 +7,7 @@ import type {
   ApplyAuditResult,
   AppStateDto,
   AskNotesResponse,
+  AskNotesStageEvent,
   AsrConnectionTestResult,
   AsrDownloadAndCheckResult,
   AsrModelStatus,
@@ -37,6 +38,10 @@ import type {
   NoteSummary,
   ParsedNaturalQuery,
   RelatedNotesResult,
+  RerankerConnectionTestResult,
+  RerankerDownloadProgress,
+  RerankerPreset,
+  RerankerPresetsSnapshot,
   SaveAttachmentResult,
   SaveTemplateInput,
   SaveWritingStyleInput,
@@ -718,6 +723,67 @@ export const moteApi = {
       return invoke<ModelPresetsSnapshot>("delete_model", { preset });
     }
     return (await getMockApi()).deleteModel(preset);
+  },
+
+  async listRerankerPresets(): Promise<RerankerPresetsSnapshot> {
+    if (isTauriEnv()) {
+      return invoke<RerankerPresetsSnapshot>("list_reranker_presets");
+    }
+    return (await getMockApi()).listRerankerPresets();
+  },
+
+  async downloadRerankerPreset(
+    preset: RerankerPreset,
+  ): Promise<RerankerPresetsSnapshot> {
+    if (isTauriEnv()) {
+      return invoke<RerankerPresetsSnapshot>("download_reranker_preset", {
+        preset,
+      });
+    }
+    return (await getMockApi()).downloadRerankerPreset(preset);
+  },
+
+  async deleteRerankerPreset(
+    preset: RerankerPreset,
+  ): Promise<RerankerPresetsSnapshot> {
+    if (isTauriEnv()) {
+      return invoke<RerankerPresetsSnapshot>("delete_reranker_preset", {
+        preset,
+      });
+    }
+    return (await getMockApi()).deleteRerankerPreset(preset);
+  },
+
+  async testRerankerConnection(
+    baseUrl: string,
+    apiKey: string | null | undefined,
+    model: string,
+  ): Promise<RerankerConnectionTestResult> {
+    if (isTauriEnv()) {
+      return invoke<RerankerConnectionTestResult>("test_reranker_connection", {
+        baseUrl,
+        apiKey: apiKey ?? null,
+        model,
+      });
+    }
+    return (await getMockApi()).testRerankerConnection(
+      baseUrl,
+      apiKey ?? null,
+      model,
+    );
+  },
+
+  onRerankerDownloadProgress(
+    cb: (payload: RerankerDownloadProgress) => void,
+  ): () => void {
+    return subscribeEvent<RerankerDownloadProgress>(
+      "reranker-download-progress",
+      cb,
+    );
+  },
+
+  onAskNotesStage(cb: (payload: AskNotesStageEvent) => void): () => void {
+    return subscribeEvent<AskNotesStageEvent>("ask-notes-stage", cb);
   },
 
   async listStream(params: StreamQueryParams = {}): Promise<StreamPage> {
