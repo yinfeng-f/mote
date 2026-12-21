@@ -13,6 +13,7 @@ import type {
   ApplyAuditResult,
   AppStateDto,
   AskNotesResponse,
+  AskNotesStageEvent,
   AsrConnectionTestResult,
   AsrDownloadAndCheckResult,
   AsrDownloadProgress,
@@ -47,6 +48,10 @@ import type {
   RecordingMeta,
   RelatedNote,
   RelatedNotesResult,
+  RerankerConnectionTestResult,
+  RerankerDownloadProgress,
+  RerankerPreset,
+  RerankerPresetsSnapshot,
   SaveAttachmentResult,
   SaveTemplateInput,
   SaveWritingStyleInput,
@@ -118,6 +123,10 @@ function ensureMockRevisionId(noteId: string): number {
 const mockAsrDownloadedPresets: Record<string, boolean> = {
   "sense-voice-small-int8": false,
   "fun-asr-nano-2512-int8": false,
+};
+const mockRerankerDownloadedPresets: Record<string, boolean> = {
+  "jina-reranker-v2-base-int8": false,
+  "bge-reranker-v2-m3-int8": false,
 };
 let mockActiveRecording: ActiveRecordingState | null = null;
 let mockRecordingTimer: ReturnType<typeof setInterval> | null = null;
@@ -1087,7 +1096,11 @@ export const mockApi = {
     limit = 5,
     topics?: string[] | null,
   ): Promise<AskNotesResponse> {
-    await new Promise((r) => setTimeout(r, 260));
+    const emitStage = (stage: AskNotesStageEvent["stage"]) => {
+      emitMockEvent("ask-notes-stage", { stage } satisfies AskNotesStageEvent);
+    };
+    emitStage("retrieving");
+    await new Promise((r) => setTimeout(r, 120));
     const parsed = await mockApi.parseNaturalQuery(question);
     const explicitTopics = topics ? normalizeTopicList(topics).slice(0, 1) : [];
     const parsedTopics = normalizeTopicList([...(parsed.topics ?? []), parsed.topic]).slice(0, 1);
@@ -1121,7 +1134,12 @@ export const mockApi = {
         mode: "hybrid",
       });
     }
+    emitStage("reranking");
+    await new Promise((r) => setTimeout(r, 100));
     const chosen = hits.length > 0 ? hits.slice(0, Math.min(3, limit)) : [];
+
+    emitStage("generating");
+    await new Promise((r) => setTimeout(r, 100));
 
     if (chosen.length === 0) {
       const scopeHint =
@@ -1141,6 +1159,8 @@ export const mockApi = {
       note_id: hit.note.id,
       title: hit.note.title,
       snippet: hit.snippet,
+      source_kind: hit.note.has_audio ? ("transcript" as const) : ("body" as const),
+      heading_path: null,
     }));
 
     const bulletLines = citations
@@ -1828,6 +1848,146 @@ export const mockApi = {
 
   async deleteModel(_preset: EmbeddingPreset): Promise<ModelPresetsSnapshot> {
     return mockApi.getModelStatus();
+  },
+
+  async listRerankerPresets(): Promise<RerankerPresetsSnapshot> {
+    const preset: RerankerPreset = mockConfig.reranker_preset ?? "disabled";
+    const jinaDownloaded = Boolean(
+      mockRerankerDownloadedPresets["jina-reranker-v2-base-int8"],
+    );
+    const bgeDownloaded = Boolean(
+      mockRerankerDownloadedPresets["bge-reranker-v2-m3-int8"],
+    );
+    const remoteConfigured = Boolean(
+      mockConfig.reranker_api_base_url?.trim() &&
+        mockConfig.reranker_api_model?.trim(),
+    );
+
+    const presets: RerankerPresetsSnapshot["presets"] = [
+      {
+        preset: "jina-reranker-v2-base-int8",
+        id: "jina-reranker-v2-base-multilingual-int8",
+        display_name: "Jina Reranker v2 Base (INT8)",
+        repo_id: "jinaai/jina-reranker-v2-base-multilingual",
+        filename: "onnx/model_int8.onnx",
+        max_context_tokens: 1024,
+        approx_size_mb: 280,
+        description: "本地均衡档：多语言交叉编码精排，约 280MB，空闲 60s 自动卸载。",
+        download_url:
+          "https://huggingface.co/jinaai/jina-reranker-v2-base-multilingual/resolve/main/onnx/model_int8.onnx",
+        cache_path:
+          "~/.config/mote/models/jina-reranker-v2-base-int8/model_int8.onnx",
+        cache_dir: "~/.config/mote/models/jina-reranker-v2-base-int8",
+        downloaded: jinaDownloaded,
+        local_size_bytes: jinaDownloaded ? 293_601_280 : null,
+      },
+      {
+        preset: "bge-reranker-v2-m3-int8",
+        id: "bge-reranker-v2-m3-int8",
+        display_name: "BGE Reranker v2 M3 (INT8)",
+        repo_id: "onnx-community/bge-reranker-v2-m3-ONNX",
+        filename: "onnx/model_int8.onnx",
+        max_context_tokens: 8192,
+        approx_size_mb: 570,
+        description: "本地高精档：旗舰级中英与长段落精排精度，约 570MB。",
+        download_url:
+          "https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX/resolve/main/onnx/model_int8.onnx",
+        cache_path:
+          "~/.config/mote/models/bge-reranker-v2-m3-int8/model_int8.onnx",
+        cache_dir: "~/.config/mote/models/bge-reranker-v2-m3-int8",
+        downloaded: bgeDownloaded,
+        local_size_bytes: bgeDownloaded ? 597_688_320 : null,
+      },
+    ];
+
+    let active_engine: RerankerPresetsSnapshot["status"]["active_engine"] =
+      "heuristic";
+    let active_model_id = "heuristic-v1";
+    let fallback_reason: string | null = null;
+
+    if (preset === "remote-api") {
+      if (remoteConfigured) {
+        active_engine = "remote-http";
+        active_model_id = mockConfig.reranker_api_model!.trim();
+      } else {
+        fallback_reason = "云端重排 API 尚未完整配置，当前回退至本地轻量精排";
+      }
+    } else if (preset === "jina-reranker-v2-base-int8") {
+      if (jinaDownloaded) {
+        active_engine = "local-onnx";
+        active_model_id = "jina-reranker-v2-base-multilingual-int8";
+      } else {
+        fallback_reason = "重排模型尚未下载到本地，当前回退至本地轻量精排";
+      }
+    } else if (preset === "bge-reranker-v2-m3-int8") {
+      if (bgeDownloaded) {
+        active_engine = "local-onnx";
+        active_model_id = "bge-reranker-v2-m3-int8";
+      } else {
+        fallback_reason = "重排模型尚未下载到本地，当前回退至本地轻量精排";
+      }
+    }
+
+    return {
+      status: {
+        active_engine,
+        active_model_id,
+        configured_preset: preset,
+        onnx_compiled: true,
+        fallback_reason,
+      },
+      presets,
+      hf_endpoint: mockConfig.hf_endpoint ?? "https://huggingface.co",
+      cache_dir: "~/.config/mote/models",
+    };
+  },
+
+  async downloadRerankerPreset(
+    preset: RerankerPreset,
+  ): Promise<RerankerPresetsSnapshot> {
+    const totalBytes =
+      preset === "bge-reranker-v2-m3-int8" ? 597_688_320 : 293_601_280;
+    const steps = [20, 58, 100];
+    for (const pct of steps) {
+      await new Promise((r) => setTimeout(r, 120));
+      const progress: RerankerDownloadProgress = {
+        preset,
+        model_id: preset,
+        stage: pct >= 100 ? "completed" : "downloading",
+        file_name: "model_int8.onnx",
+        file_index: 1,
+        total_files: 2,
+        downloaded_bytes: Math.round((totalBytes * pct) / 100),
+        total_bytes: totalBytes,
+        percent: pct,
+        message: pct >= 100 ? "预览模式完成模拟下载" : `正在下载 ${pct}%`,
+      };
+      emitMockEvent("reranker-download-progress", progress);
+    }
+    mockRerankerDownloadedPresets[preset] = true;
+    mockConfig = { ...mockConfig, reranker_preset: preset };
+    return mockApi.listRerankerPresets();
+  },
+
+  async deleteRerankerPreset(
+    preset: RerankerPreset,
+  ): Promise<RerankerPresetsSnapshot> {
+    mockRerankerDownloadedPresets[preset] = false;
+    return mockApi.listRerankerPresets();
+  },
+
+  async testRerankerConnection(
+    baseUrl: string,
+    _apiKey: string | null,
+    model: string,
+  ): Promise<RerankerConnectionTestResult> {
+    return {
+      ok: true,
+      latency_ms: 38,
+      model,
+      endpoint: baseUrl,
+      message: "预览模式模拟通过 · 38ms",
+    };
   },
 
   async listStream(params: StreamQueryParams = {}): Promise<StreamPage> {

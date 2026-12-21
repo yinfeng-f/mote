@@ -15,6 +15,12 @@ export type AsrPreset =
   | "fun-asr-nano-2512-int8"
   | "remote-api"
   | "disabled";
+
+export type RerankerPreset =
+  | "disabled"
+  | "jina-reranker-v2-base-int8"
+  | "bge-reranker-v2-m3-int8"
+  | "remote-api";
 export type AudioTrack = "me" | "other" | "mixed";
 export type SummaryApplyMode = "replace-summary-block" | "append" | "replace-body";
 
@@ -137,6 +143,13 @@ export interface AskCitation {
   note_id: string;
   title: string;
   snippet: string;
+  source_kind?: "body" | "transcript" | null;
+  heading_path?: string | null;
+}
+
+export interface AskNotesStageEvent {
+  stage: "retrieving" | "reranking" | "generating" | string;
+  detail?: string | null;
 }
 
 export interface ParsedNaturalQuery {
@@ -287,6 +300,10 @@ export interface GlobalConfig {
   embedding_base_url?: string | null;
   embedding_api_key?: string | null;
   embedding_api_model?: string | null;
+  reranker_preset?: RerankerPreset;
+  reranker_api_base_url?: string | null;
+  reranker_api_key?: string | null;
+  reranker_api_model?: string | null;
   pinned_streams?: string[];
   sidebar_stream_limit?: number;
   asr_preset?: AsrPreset;
@@ -400,6 +417,59 @@ export interface ModelDownloadProgress {
   total_bytes: number;
   percent: number;
   message?: string | null;
+}
+
+export interface RerankerPresetInfo {
+  preset: RerankerPreset;
+  id: string;
+  display_name: string;
+  repo_id: string;
+  filename: string;
+  max_context_tokens: number;
+  approx_size_mb: number;
+  description: string;
+  download_url: string;
+  cache_path: string;
+  cache_dir: string;
+  downloaded: boolean;
+  local_size_bytes?: number | null;
+  files?: ModelFileSpec[];
+}
+
+export interface ActiveRerankerStatus {
+  active_engine: "local-onnx" | "remote-http" | "heuristic" | string;
+  active_model_id: string;
+  configured_preset: RerankerPreset;
+  onnx_compiled: boolean;
+  fallback_reason?: string | null;
+}
+
+export interface RerankerPresetsSnapshot {
+  status: ActiveRerankerStatus;
+  presets: RerankerPresetInfo[];
+  hf_endpoint: string;
+  cache_dir: string;
+}
+
+export interface RerankerDownloadProgress {
+  preset: RerankerPreset;
+  model_id: string;
+  stage: "downloading" | "completed" | "error" | string;
+  file_name: string;
+  file_index: number;
+  total_files: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message?: string | null;
+}
+
+export interface RerankerConnectionTestResult {
+  ok: boolean;
+  latency_ms: number;
+  model: string;
+  endpoint: string;
+  message: string;
 }
 
 export type SidebarView =

@@ -26,6 +26,7 @@ import {
   getViewTopics,
   normalizeTopicList,
   type AskNotesResponse,
+  type AskNotesStageEvent,
   type NoteKind,
   type ParsedNaturalQuery,
   type SearchHit,
@@ -119,8 +120,9 @@ export function QuickSearchModal() {
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
 
-  // 问笔记模式状态（含取消序号与错误反馈）
+  // 问笔记模式状态（含取消序号、实时阶段事件与错误反馈）
   const [askLoading, setAskLoading] = useState(false);
+  const [askStage, setAskStage] = useState<AskNotesStageEvent | null>(null);
   const [askResult, setAskResult] = useState<AskNotesResponse | null>(null);
   const [askError, setAskError] = useState<string | null>(null);
 
@@ -135,6 +137,32 @@ export function QuickSearchModal() {
   const parseSeqRef = useRef(0);
   const composingRef = useRef(false);
   const askSeqRef = useRef(0);
+  const askStageUnsubRef = useRef<(() => void) | null>(null);
+
+  const cleanupAskStageListener = () => {
+    if (askStageUnsubRef.current) {
+      askStageUnsubRef.current();
+      askStageUnsubRef.current = null;
+    }
+    setAskStage(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (askStageUnsubRef.current) {
+        askStageUnsubRef.current();
+        askStageUnsubRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "ask") {
+      askSeqRef.current += 1;
+      cleanupAskStageListener();
+      setAskLoading(false);
+    }
+  }, [mode]);
 
   // 打开时聚焦、继承当前瀑布流上下文并重置初始状态；关闭时取消在途问答并重置 IME 组合态
   useEffect(() => {
@@ -142,6 +170,7 @@ export function QuickSearchModal() {
       composingRef.current = false;
       askSeqRef.current += 1;
       parseSeqRef.current += 1;
+      cleanupAskStageListener();
       setAskLoading(false);
       setScopeOpen(false);
       setScopeFilter("");
@@ -321,6 +350,7 @@ export function QuickSearchModal() {
     setSelectedIndex(0);
     // 切换范围后清空旧问答结果并取消在途问答，避免跨流串答
     askSeqRef.current += 1;
+    cleanupAskStageListener();
     setAskLoading(false);
     setAskResult(null);
     setAskError(null);
@@ -561,8 +591,14 @@ export function QuickSearchModal() {
     const q = query.trim();
     if (!q || askLoading) return;
     const seq = ++askSeqRef.current;
+    cleanupAskStageListener();
     setAskLoading(true);
+    setAskStage({ stage: "retrieving" });
     setAskError(null);
+    askStageUnsubRef.current = moteApi.onAskNotesStage((evt) => {
+      if (seq !== askSeqRef.current) return;
+      setAskStage(evt);
+    });
     try {
       const res = await moteApi.askNotes(
         q,
@@ -577,6 +613,7 @@ export function QuickSearchModal() {
       setAskError(msg || t("search.askFailedFallback"));
     } finally {
       if (seq === askSeqRef.current) {
+        cleanupAskStageListener();
         setAskLoading(false);
       }
     }
@@ -973,6 +1010,7 @@ export function QuickSearchModal() {
               setQuery(val);
               if (mode === "ask") {
                 askSeqRef.current += 1;
+                cleanupAskStageListener();
                 setAskLoading(false);
                 setAskError(null);
               }
@@ -1002,6 +1040,7 @@ export function QuickSearchModal() {
                 setIgnoreParsedIntent(false);
                 parseSeqRef.current += 1;
                 askSeqRef.current += 1;
+                cleanupAskStageListener();
                 setAskLoading(false);
                 setAskError(null);
                 inputRef.current?.focus();
@@ -1200,7 +1239,15 @@ export function QuickSearchModal() {
             ) : askLoading ? (
               <div className="flex items-center justify-center gap-2 py-10 text-[12.5px] text-[var(--mote-text-muted)]">
                 <span className="anim-breathe h-2 w-2 rounded-full bg-[var(--mote-accent)]" />
-                <span>{t("search.askLoading")}</span>
+                <span>
+                  {askStage?.stage === "retrieving"
+                    ? t("search.askStageRetrieving")
+                    : askStage?.stage === "reranking"
+                      ? t("search.askStageReranking")
+                      : askStage?.stage === "generating"
+                        ? t("search.askStageGenerating")
+                        : t("search.askLoading")}
+                </span>
               </div>
             ) : (
               askResult && (
@@ -1247,19 +1294,38 @@ export function QuickSearchModal() {
 
                   {askResult.citations.length > 0 && (
                     <div className="space-y-1">
-                      {askResult.citations.map((cite) => (
-                        <button
-                          key={cite.index}
-                          type="button"
-                          onClick={() => void handleOpenNote(cite.note_id)}
-                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-                        >
-                          <span className="shrink-0 font-mono text-[11px] text-[var(--mote-accent)]">
-                            [{cite.index}]
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">{cite.title}</span>
-                        </button>
-                      ))}
+                      {askResult.citations.map((cite) => {
+                        const headingLabel = cite.heading_path?.trim() || "";
+                        const isTranscript = cite.source_kind === "transcript";
+                        return (
+                          <button
+                            key={cite.index}
+                            type="button"
+                            onClick={() => void handleOpenNote(cite.note_id)}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                          >
+                            <span className="shrink-0 font-mono text-[11px] text-[var(--mote-accent)]">
+                              [{cite.index}]
+                            </span>
+                            <span className="min-w-0 flex-1 truncate">
+                              {cite.title}
+                            </span>
+                            {isTranscript && (
+                              <span className="shrink-0 rounded border border-[var(--mote-border)] bg-[var(--mote-paper)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--mote-text-muted)]">
+                                {t("search.citationTranscript")}
+                              </span>
+                            )}
+                            {headingLabel && (
+                              <span
+                                title={headingLabel}
+                                className="max-w-[140px] shrink-0 truncate rounded border border-[var(--mote-border)] bg-[var(--mote-paper)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--mote-text-muted)]"
+                              >
+                                {headingLabel}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
