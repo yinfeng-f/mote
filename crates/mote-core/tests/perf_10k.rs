@@ -847,3 +847,238 @@ fn benchmark_10k_notes_end_to_end() {
     );
     println!("=====================================================================\n");
 }
+
+#[test]
+fn benchmark_10k_mixed_long_notes_and_chunks() {
+    const TOTAL_NOTES: usize = 10_000;
+    // 18% 长文/会议逐字稿（> 1200 字），82% 短笔记（≤ 1200 字）
+    const LONG_NOTE_COUNT: usize = 1_800;
+
+    let dir = tempdir().expect("create tempdir for mixed 10k benchmark");
+    let embedder: Arc<dyn Embedder> = Arc::new(LocalLexicalEmbedder::default());
+    let vault = Vault::open_with_shared_embedder(dir.path(), embedder.clone(), 14, Vec::new())
+        .expect("init mixed vault");
+
+    // 预生成不同长度段落模板，保证长笔记稳定超过 1200 字门槛（~1800~2800 字，约 5~7 子块/篇）
+    let long_section_padding = "在真实大规模个人与团队知识库场景中，长篇调研文档与会议纪要往往包含背景同步、方案对比、指标验证与回滚策略等多个章节，通过父子块分层检索可确保末尾关键结论不被截头丢失。".repeat(7);
+
+    let t_seed = Instant::now();
+    let mut short_note_ids: Vec<String> = Vec::with_capacity(TOTAL_NOTES - LONG_NOTE_COUNT);
+    let mut long_note_ids: Vec<String> = Vec::with_capacity(LONG_NOTE_COUNT);
+
+    for i in 0..TOTAL_NOTES {
+        let domain_idx = i % DOMAINS.len();
+        let (domain_zh, domain_en, domain_tags, domain_desc) = DOMAINS[domain_idx];
+        let months_ago = (i % 24) as i32;
+        let day = ((i / 24) % 28 + 1) as u32;
+        let hour = ((i / 7) % 24) as u32;
+        let minute = (i % 60) as u32;
+        let sec = ((i * 17) % 60) as u32;
+        let created_at = make_month_timestamp(months_ago, day, hour, minute, sec);
+        let id = format!(
+            "{:04}{:02}{:02}-{:02}{:02}{:02}-m{:05}",
+            created_at.year(),
+            created_at.month(),
+            created_at.day(),
+            created_at.hour(),
+            created_at.minute(),
+            created_at.second(),
+            i
+        );
+
+        let is_long = i < LONG_NOTE_COUNT;
+        let body = if is_long {
+            long_note_ids.push(id.clone());
+            format!(
+                "# {} 深度长文档 #{}\n\n## 一、背景与现状\n{}\n{}\n\n## 二、核心技术细节\n核心术语：{}。\n{}\n\n## 三、落地结论与参数\n最终结论编号 MOTE-LONG-{:05}：{}，标签 #{} #{}。\n",
+                domain_zh,
+                i,
+                domain_desc,
+                long_section_padding,
+                domain_en,
+                long_section_padding,
+                i,
+                domain_desc,
+                domain_tags[0],
+                domain_tags[1]
+            )
+        } else {
+            short_note_ids.push(id.clone());
+            format!(
+                "{} 速记 #{}\n{}\n术语：{} #{} #{}",
+                domain_zh, i, domain_desc, domain_en, domain_tags[0], domain_tags[1]
+            )
+        };
+
+        let analysis = analyze_body(&body);
+        let meta = NoteMeta {
+            id: id.clone(),
+            title: analysis.auto_title,
+            title_source: TitleSource::Auto,
+            created_at,
+            updated_at: created_at,
+            deleted_at: None,
+            version: 1,
+            topics: vec![domain_zh.to_string()],
+            topics_locked: false,
+            topic_sources: std::collections::BTreeMap::new(),
+            note_kind: if is_long && i % 3 == 0 {
+                mote_core::NoteKind::Meeting
+            } else {
+                mote_core::NoteKind::Note
+            },
+            tags: analysis.inline_tags,
+            summary: analysis.auto_summary,
+            has_image: analysis.has_image,
+            has_code: analysis.has_code,
+            has_todo: analysis.has_todo,
+            has_link: analysis.has_link,
+            has_audio: false,
+            recordings: Vec::new(),
+        };
+
+        let md = serialize_note_file(&meta, &body).expect("serialize mixed note");
+        write_atomic_fast(&vault.note_path(&id), md.as_bytes()).expect("write mixed note");
+    }
+    sync_dir(&vault.notes_dir());
+    let seed_ms = t_seed.elapsed().as_secs_f64() * 1000.0;
+
+    let t_reindex = Instant::now();
+    let indexed = vault.reindex().expect("reindex 10k mixed vault");
+    let reindex_ms = t_reindex.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(indexed, TOTAL_NOTES);
+
+    // 1. 校验短笔记零子块写入 & 长文子块矩阵内存红线（目标 ≤ 40 MB）
+    let db = mote_core::IndexDb::open(&vault.index_db_path()).expect("open mixed index db");
+    db.ensure_chunk_vector_cache_loaded(embedder.model_id())
+        .expect("load chunk vector cache");
+
+    let (chunk_count, chunk_dims, distinct_chunk_notes, actual_mem_mb, est_768d_mem_mb) = {
+        let cache = db.chunk_vector_cache();
+        let guard = cache.read().unwrap();
+        let n_chunks = guard.metas.len();
+        let dims = guard.dims;
+        let note_cnt = guard.note_to_rows.len();
+
+        // 验证 8,200 篇短笔记全部零子块
+        for sid in &short_note_ids {
+            assert!(
+                !guard.note_to_rows.contains_key(sid),
+                "short note {} (<=1200 chars) must have 0 chunks!",
+                sid
+            );
+        }
+        // 验证全部 1,800 篇长文均有子块
+        assert_eq!(
+            note_cnt, LONG_NOTE_COUNT,
+            "all {} long notes should have chunks, got {}",
+            LONG_NOTE_COUNT, note_cnt
+        );
+
+        let vec_bytes = guard.data.len() * std::mem::size_of::<f32>();
+        let meta_bytes: usize = guard
+            .metas
+            .iter()
+            .map(|m| {
+                std::mem::size_of::<mote_core::index::ChunkMetaRow>()
+                    + m.chunk_id.capacity()
+                    + m.note_id.capacity()
+                    + m.source_kind.capacity()
+                    + m.heading_path.capacity()
+            })
+            .sum();
+        let actual_mb = (vec_bytes + meta_bytes) as f64 / (1024.0 * 1024.0);
+        // 同时按主流 768 维稠密模型（如 EmbeddingGemma-300M / BGE）估算内存矩阵占用
+        let est_768_bytes = n_chunks * 768 * std::mem::size_of::<f32>() + meta_bytes;
+        let est_768_mb = est_768_bytes as f64 / (1024.0 * 1024.0);
+        (n_chunks, dims, note_cnt, actual_mb, est_768_mb)
+    };
+
+    assert!(chunk_count >= LONG_NOTE_COUNT * 2);
+    assert!(
+        actual_mem_mb <= 40.0,
+        "chunk matrix memory exceeded 40 MB budget: {:.2} MB",
+        actual_mem_mb
+    );
+    assert!(
+        est_768d_mem_mb <= 40.0,
+        "estimated 768-dim chunk matrix memory exceeded 40 MB budget: {:.2} MB (chunks={})",
+        est_768d_mem_mb,
+        chunk_count
+    );
+
+    // 2. Cmd+K Hybrid 搜索 P95 延迟（30 轮多样化中英文查询，目标 ≤ 50ms）
+    let queries = [
+        "布隆过滤器 缓存穿透",
+        "Rust Tokio 读写锁 异步",
+        "SQLite WAL 覆盖索引",
+        "Kubernetes 滚动发布 探针",
+        "React 虚拟列表 滚动",
+        "FunASR SenseVoice 双轨逐字稿",
+        "手冲咖啡 耶加雪菲 萃取率",
+        "ONNX Runtime INT8 量化内存",
+        "PostgreSQL MVCC 膨胀清理",
+        "Tauri WKWebView IPC 桥接",
+        "MOTE-LONG-00420 落地结论",
+        "零信任 密钥轮换 审计日志",
+        "京都 红叶 新干线 温泉旅馆",
+        "宽基指数 再平衡 现金流",
+        "三幕剧 激励事件 非线性剪辑",
+    ];
+
+    // 预热一次，确保向量缓存与 SQLite 页缓存就绪
+    let _ = vault
+        .search_notes(&SearchQuery {
+            query: queries[0].into(),
+            mode: SearchMode::Hybrid,
+            limit: Some(20),
+            ..Default::default()
+        })
+        .expect("warmup hybrid search");
+
+    let mut hybrid_latencies_ms: Vec<f64> = Vec::with_capacity(queries.len() * 2);
+    for round in 0..2 {
+        for q in &queries {
+            let t = Instant::now();
+            let hits = vault
+                .search_notes(&SearchQuery {
+                    query: (*q).into(),
+                    mode: SearchMode::Hybrid,
+                    limit: Some(20),
+                    ..Default::default()
+                })
+                .expect("hybrid search in 10k mixed vault");
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            assert!(!hits.is_empty(), "query {:?} round {} returned 0 hits", q, round);
+            hybrid_latencies_ms.push(ms);
+        }
+    }
+    hybrid_latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let p50 = hybrid_latencies_ms[hybrid_latencies_ms.len() / 2];
+    let p95_idx = ((hybrid_latencies_ms.len() as f64) * 0.95).ceil() as usize - 1;
+    let p95 = hybrid_latencies_ms[p95_idx.min(hybrid_latencies_ms.len() - 1)];
+    let max_ms = *hybrid_latencies_ms.last().unwrap();
+
+    println!("\n============ MOTE 10,000 MIXED NOTES (18% LONG) BENCHMARK ============");
+    println!(
+        "[Setup] Seed 10k mixed (8200 short + 1800 long): {:.1} ms | Reindex: {:.1} ms",
+        seed_ms, reindex_ms
+    );
+    println!(
+        "[Chunks] long_notes_with_chunks={} | short_notes_chunks=0 | total_chunks={} | dims={} | actual_mem={:.2} MB | est_768d_mem={:.2} MB (budget <= 40 MB)",
+        distinct_chunk_notes, chunk_count, chunk_dims, actual_mem_mb, est_768d_mem_mb
+    );
+    println!(
+        "[Cmd+K Hybrid (30 queries)] P50={:.2} ms | P95={:.2} ms | Max={:.2} ms (target P95 <= 50 ms)",
+        p50, p95, max_ms
+    );
+    println!("======================================================================\n");
+
+    if !cfg!(debug_assertions) {
+        assert!(
+            p95 <= 50.0,
+            "Cmd+K Hybrid search P95 exceeded 50 ms target: {:.2} ms",
+            p95
+        );
+    }
+}
