@@ -6,7 +6,9 @@ use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OpenFlags, OptionalExtension};
 
 use crate::embedder::{
-    decode_vector_le, dot_product, encode_vector_le, hybrid_fuse_gated, l2_normalize, Embedder,
+    decode_vector_i8_into, decode_vector_i8_mrl_into, decode_vector_le, dequantize_vector_i8,
+    dot_product_i8_scaled, encode_vector_i8, hybrid_fuse_gated, l2_normalize, quantize_vector_i8,
+    quantize_vector_i8_into, truncate_mrl_and_normalize, Embedder,
 };
 use crate::error::{MoteError, Result};
 use crate::model::{
@@ -103,7 +105,10 @@ pub fn pack_note_flags(
 pub struct VectorMatrixCache {
     pub model_id: String,
     pub dims: usize,
-    pub data: Vec<f32>,
+    /// 对称标量量化 `i8` 扁平矩阵（第 i 行位于 `q_data[i*dims .. (i+1)*dims]`，体积仅为 `f32` 的 1/4）
+    pub q_data: Vec<i8>,
+    /// 每行反量化系数 `scale = max_abs / 127.0`
+    pub scales: Vec<f32>,
     pub ids: Vec<String>,
     pub id_to_row: HashMap<String, usize>,
     pub topics_by_row: Vec<Vec<String>>,
@@ -136,7 +141,8 @@ impl Default for VectorMatrixCache {
         Self {
             model_id: String::new(),
             dims: 0,
-            data: Vec::new(),
+            q_data: Vec::new(),
+            scales: Vec::new(),
             ids: Vec::new(),
             id_to_row: HashMap::new(),
             topics_by_row: Vec::new(),
@@ -159,9 +165,29 @@ impl Default for VectorMatrixCache {
 }
 
 impl VectorMatrixCache {
+    /// 返回向量矩阵及行级缩放系数所占字节数
+    #[inline]
+    pub fn vector_memory_bytes(&self) -> usize {
+        self.q_data.len() * std::mem::size_of::<i8>()
+            + self.scales.len() * std::mem::size_of::<f32>()
+    }
+
+    #[inline]
+    pub fn row_q_slice(&self, row: usize) -> (&[i8], f32) {
+        let start = row * self.dims;
+        (&self.q_data[start..start + self.dims], self.scales[row])
+    }
+
+    #[inline]
+    pub fn dequantize_row(&self, row: usize) -> Vec<f32> {
+        let (q, scale) = self.row_q_slice(row);
+        dequantize_vector_i8(q, scale)
+    }
+
     pub fn clear_matrix(&mut self) {
         self.dims = 0;
-        self.data.clear();
+        self.q_data.clear();
+        self.scales.clear();
         self.ids.clear();
         self.id_to_row.clear();
         self.topics_by_row.clear();
@@ -276,10 +302,12 @@ impl VectorMatrixCache {
             if incremental {
                 let old_topics = self.topics_by_row[row].clone();
                 let old_locked = self.locked_by_row[row];
-                let old_vec = self.data[start..start + self.dims].to_vec();
+                let old_vec = self.dequantize_row(row);
                 self.apply_centroid_delta(&old_topics, &old_vec, old_locked, false, &mut affected);
             }
-            self.data[start..start + self.dims].copy_from_slice(vec);
+            let (q_row, scale) = quantize_vector_i8(vec);
+            self.q_data[start..start + self.dims].copy_from_slice(&q_row);
+            self.scales[row] = scale;
             self.topics_by_row[row] = topics.clone();
             self.locked_by_row[row] = locked;
             if row < self.flags_by_row.len() {
@@ -305,7 +333,8 @@ impl VectorMatrixCache {
             let row = self.ids.len();
             self.ids.push(id.to_string());
             self.id_to_row.insert(id.to_string(), row);
-            self.data.extend_from_slice(vec);
+            let scale = quantize_vector_i8_into(vec, &mut self.q_data);
+            self.scales.push(scale);
             self.topics_by_row.push(topics.clone());
             self.locked_by_row.push(locked);
             self.flags_by_row.push(flags);
@@ -332,7 +361,7 @@ impl VectorMatrixCache {
         if incremental {
             let old_topics = self.topics_by_row[row].clone();
             let old_locked = self.locked_by_row[row];
-            let old_vec = self.data[row * self.dims..(row + 1) * self.dims].to_vec();
+            let old_vec = self.dequantize_row(row);
             self.apply_centroid_delta(&old_topics, &old_vec, old_locked, false, &mut affected);
         }
 
@@ -341,8 +370,9 @@ impl VectorMatrixCache {
             let last_id = self.ids[last_row].clone();
             let dst_start = row * self.dims;
             let src_start = last_row * self.dims;
-            self.data
+            self.q_data
                 .copy_within(src_start..src_start + self.dims, dst_start);
+            self.scales.swap(row, last_row);
             self.ids[row] = last_id.clone();
             self.topics_by_row.swap(row, last_row);
             self.locked_by_row.swap(row, last_row);
@@ -364,6 +394,7 @@ impl VectorMatrixCache {
             self.id_to_row.insert(last_id, row);
         }
         self.ids.pop();
+        self.scales.pop();
         self.topics_by_row.pop();
         self.locked_by_row.pop();
         self.flags_by_row.pop();
@@ -371,7 +402,7 @@ impl VectorMatrixCache {
         self.created_at_ms_by_row.pop();
         self.updated_at_ms_by_row.pop();
         self.tags_lc_by_row.pop();
-        self.data.truncate(self.ids.len() * self.dims);
+        self.q_data.truncate(self.ids.len() * self.dims);
 
         if incremental {
             self.refresh_affected_centroids(&affected);
@@ -517,7 +548,7 @@ impl VectorMatrixCache {
                 let mut affected = HashSet::new();
                 let old_topics = self.topics_by_row[row].clone();
                 let old_locked = self.locked_by_row[row];
-                let row_vec = self.data[row * self.dims..(row + 1) * self.dims].to_vec();
+                let row_vec = self.dequantize_row(row);
                 self.apply_centroid_delta(&old_topics, &row_vec, old_locked, false, &mut affected);
                 self.topics_by_row[row] = topics.clone();
                 self.locked_by_row[row] = locked;
@@ -601,8 +632,8 @@ impl VectorMatrixCache {
             } else {
                 1
             };
-            let wf = weight as f32;
-            let row_vec = &self.data[row * dims..(row + 1) * dims];
+            let wf_scaled = (weight as f32) * self.scales[row];
+            let row_q = &self.q_data[row * dims..(row + 1) * dims];
             for topic in topics {
                 if topic.is_empty() {
                     continue;
@@ -610,8 +641,8 @@ impl VectorMatrixCache {
                 let entry = sums
                     .entry(topic.clone())
                     .or_insert_with(|| (vec![0.0f32; dims], 0));
-                for (acc, &v) in entry.0.iter_mut().zip(row_vec.iter()) {
-                    *acc += v * wf;
+                for (acc, &qv) in entry.0.iter_mut().zip(row_q.iter()) {
+                    *acc += (qv as f32) * wf_scaled;
                 }
                 entry.1 += weight;
             }
@@ -674,7 +705,10 @@ impl ChunkMetaRow {
 pub struct ChunkVectorCache {
     pub model_id: String,
     pub dims: usize,
-    pub data: Vec<f32>,
+    /// 对称标量量化 `i8` 子块扁平矩阵（第 i 行位于 `q_data[i*dims .. (i+1)*dims]`）
+    pub q_data: Vec<i8>,
+    /// 每行反量化系数 `scale = max_abs / 127.0`
+    pub scales: Vec<f32>,
     pub metas: Vec<ChunkMetaRow>,
     pub note_to_rows: HashMap<String, Vec<usize>>,
     pub loaded: bool,
@@ -682,9 +716,23 @@ pub struct ChunkVectorCache {
 }
 
 impl ChunkVectorCache {
+    /// 返回子块向量矩阵及行级缩放系数所占字节数
+    #[inline]
+    pub fn vector_memory_bytes(&self) -> usize {
+        self.q_data.len() * std::mem::size_of::<i8>()
+            + self.scales.len() * std::mem::size_of::<f32>()
+    }
+
+    #[inline]
+    pub fn row_q_slice(&self, row: usize) -> (&[i8], f32) {
+        let start = row * self.dims;
+        (&self.q_data[start..start + self.dims], self.scales[row])
+    }
+
     pub fn clear(&mut self) {
         self.dims = 0;
-        self.data.clear();
+        self.q_data.clear();
+        self.scales.clear();
         self.metas.clear();
         self.note_to_rows.clear();
         self.loaded = false;
@@ -710,8 +758,9 @@ impl ChunkVectorCache {
             if row != last_row {
                 let dst_start = row * self.dims;
                 let src_start = last_row * self.dims;
-                self.data
+                self.q_data
                     .copy_within(src_start..src_start + self.dims, dst_start);
+                self.scales.swap(row, last_row);
                 self.metas.swap(row, last_row);
                 let moved_note_id = self.metas[row].note_id.clone();
                 if let Some(moved_rows) = self.note_to_rows.get_mut(&moved_note_id) {
@@ -724,7 +773,8 @@ impl ChunkVectorCache {
                 }
             }
             self.metas.pop();
-            self.data.truncate(self.metas.len() * self.dims);
+            self.scales.pop();
+            self.q_data.truncate(self.metas.len() * self.dims);
         }
     }
 
@@ -740,14 +790,20 @@ impl ChunkVectorCache {
             if vec.is_empty() {
                 continue;
             }
-            if self.dims == 0 {
+            let scale = if self.dims == 0 {
                 self.dims = vec.len();
-            } else if self.dims != vec.len() {
+                quantize_vector_i8_into(&vec, &mut self.q_data)
+            } else if vec.len() == self.dims {
+                quantize_vector_i8_into(&vec, &mut self.q_data)
+            } else if vec.len() > self.dims {
+                let truncated = truncate_mrl_and_normalize(&vec, self.dims);
+                quantize_vector_i8_into(&truncated, &mut self.q_data)
+            } else {
                 self.loaded = false;
                 return;
-            }
+            };
             let row = self.metas.len();
-            self.data.extend_from_slice(&vec);
+            self.scales.push(scale);
             self.note_to_rows
                 .entry(meta.note_id.clone())
                 .or_default()
@@ -812,8 +868,9 @@ impl ChunkVectorCache {
             if row != last_row {
                 let dst_start = row * self.dims;
                 let src_start = last_row * self.dims;
-                self.data
+                self.q_data
                     .copy_within(src_start..src_start + self.dims, dst_start);
+                self.scales.swap(row, last_row);
                 self.metas.swap(row, last_row);
                 let moved_note_id = self.metas[row].note_id.clone();
                 if let Some(moved_rows) = self.note_to_rows.get_mut(&moved_note_id) {
@@ -826,7 +883,8 @@ impl ChunkVectorCache {
                 }
             }
             self.metas.pop();
-            self.data.truncate(self.metas.len() * self.dims);
+            self.scales.pop();
+            self.q_data.truncate(self.metas.len() * self.dims);
         }
     }
 
@@ -850,14 +908,20 @@ impl ChunkVectorCache {
             if vec.is_empty() {
                 continue;
             }
-            if self.dims == 0 {
+            let scale = if self.dims == 0 {
                 self.dims = vec.len();
-            } else if self.dims != vec.len() {
+                quantize_vector_i8_into(&vec, &mut self.q_data)
+            } else if vec.len() == self.dims {
+                quantize_vector_i8_into(&vec, &mut self.q_data)
+            } else if vec.len() > self.dims {
+                let truncated = truncate_mrl_and_normalize(&vec, self.dims);
+                quantize_vector_i8_into(&truncated, &mut self.q_data)
+            } else {
                 self.loaded = false;
                 return;
-            }
+            };
             let row = self.metas.len();
-            self.data.extend_from_slice(&vec);
+            self.scales.push(scale);
             self.note_to_rows
                 .entry(meta.note_id.clone())
                 .or_default()
@@ -2228,7 +2292,8 @@ impl IndexDb {
 
             let mut ids = Vec::with_capacity(est_rows);
             let mut id_to_row = HashMap::with_capacity(est_rows);
-            let mut data = Vec::with_capacity(est_rows.saturating_mul(est_dims));
+            let mut q_data = Vec::with_capacity(est_rows.saturating_mul(est_dims));
+            let mut scales = Vec::with_capacity(est_rows);
             let mut topics_by_row = Vec::with_capacity(est_rows);
             let mut locked_by_row = Vec::with_capacity(est_rows);
             let mut flags_by_row = Vec::with_capacity(est_rows);
@@ -2244,19 +2309,17 @@ impl IndexDb {
                     .get_ref(4)?
                     .as_blob()
                     .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Blob, Box::new(e)))?;
-                let vec_len = blob.len() / 4;
-                if vec_len == 0 || blob.len() % 4 != 0 {
+                let expected = (matrix_dims > 0).then_some(matrix_dims);
+                let Some((vec_len, scale)) = decode_vector_i8_into(blob, expected, &mut q_data) else {
                     continue;
-                }
-                let dims_hint = row.get::<_, i64>(3)?.max(0) as usize;
+                };
                 if matrix_dims == 0 {
+                    let dims_hint = row.get::<_, i64>(3)?.max(0) as usize;
                     matrix_dims = if dims_hint > 0 && dims_hint == vec_len {
                         dims_hint
                     } else {
                         vec_len
                     };
-                } else if vec_len != matrix_dims {
-                    continue;
                 }
 
                 let id: String = row.get(0)?;
@@ -2278,9 +2341,7 @@ impl IndexDb {
                 let row_idx = ids.len();
                 ids.push(id.clone());
                 id_to_row.insert(id, row_idx);
-                for chunk in blob.chunks_exact(4) {
-                    data.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                }
+                scales.push(scale);
                 let topics: Vec<String> = serde_json::from_str(&topics_json).unwrap_or_default();
                 let tags_lc: Vec<String> = serde_json::from_str::<Vec<String>>(&tags_json)
                     .unwrap_or_default()
@@ -2301,7 +2362,8 @@ impl IndexDb {
             if !guard.loaded || guard.model_id != model_id || db_rev >= guard.db_rev {
                 guard.model_id = model_id.to_string();
                 guard.dims = matrix_dims;
-                guard.data = data;
+                guard.q_data = q_data;
+                guard.scales = scales;
                 guard.ids = ids;
                 guard.id_to_row = id_to_row;
                 guard.topics_by_row = topics_by_row;
@@ -2428,10 +2490,13 @@ impl IndexDb {
                                     Box::new(e),
                                 )
                             })?;
-                            if blob.is_empty() || blob.len() % 4 != 0 {
+                            if blob.is_empty() {
                                 continue;
                             }
                             let vec = decode_vector_le(blob);
+                            if vec.is_empty() {
+                                continue;
+                            }
                             let meta = ChunkMetaRow {
                                 chunk_id: r.get(0)?,
                                 note_id: r.get(1)?,
@@ -2467,18 +2532,19 @@ impl IndexDb {
                 }
             }
 
-            // 全量加载
-            let (est_rows, est_dims): (i64, i64) = self
+            // 全量加载：若同模型下混存老库高维子块（如 512d f32）与新库 MRL 低维子块（如 256d i8），
+            // 统一以 MIN(dims) 作为矩阵维度，老库高维行加载时自动按 MRL 前缀截断并重新归一化，零丢行零重算。
+            let (est_rows, min_dims): (i64, i64) = self
                 .conn
                 .prepare_cached(
-                    "SELECT COUNT(*), COALESCE(MAX(c.dims), 0)
+                    "SELECT COUNT(*), COALESCE(MIN(CASE WHEN c.dims > 0 THEN c.dims END), 0)
                      FROM note_chunks c
                      JOIN notes_meta m ON m.id = c.note_id
                      WHERE m.in_trash = 0 AND c.model_id = ?1",
                 )?
                 .query_row(params![model_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let est_rows = est_rows.max(0) as usize;
-            let est_dims = est_dims.max(0) as usize;
+            let min_dims = min_dims.max(0) as usize;
 
             let mut stmt = self.conn.prepare_cached(
                 "SELECT c.chunk_id, c.note_id, c.region, c.source_kind, c.seq, c.heading_path,
@@ -2491,8 +2557,9 @@ impl IndexDb {
 
             let mut metas = Vec::with_capacity(est_rows);
             let mut note_to_rows: HashMap<String, Vec<usize>> = HashMap::new();
-            let mut data = Vec::with_capacity(est_rows.saturating_mul(est_dims));
-            let mut matrix_dims = 0usize;
+            let mut q_data = Vec::with_capacity(est_rows.saturating_mul(min_dims));
+            let mut scales = Vec::with_capacity(est_rows);
+            let mut matrix_dims = min_dims;
 
             let mut rows = stmt.query(params![model_id])?;
             while let Some(row) = rows.next()? {
@@ -2503,19 +2570,17 @@ impl IndexDb {
                         Box::new(e),
                     )
                 })?;
-                let vec_len = blob.len() / 4;
-                if vec_len == 0 || blob.len() % 4 != 0 {
+                let expected = (matrix_dims > 0).then_some(matrix_dims);
+                let Some((vec_len, scale)) = decode_vector_i8_mrl_into(blob, expected, &mut q_data) else {
                     continue;
-                }
-                let dims_hint = row.get::<_, i64>(11)?.max(0) as usize;
+                };
                 if matrix_dims == 0 {
+                    let dims_hint = row.get::<_, i64>(11)?.max(0) as usize;
                     matrix_dims = if dims_hint > 0 && dims_hint == vec_len {
                         dims_hint
                     } else {
                         vec_len
                     };
-                } else if vec_len != matrix_dims {
-                    continue;
                 }
 
                 let note_id: String = row.get(1)?;
@@ -2534,10 +2599,8 @@ impl IndexDb {
                 };
                 let row_idx = metas.len();
                 metas.push(meta);
+                scales.push(scale);
                 note_to_rows.entry(note_id).or_default().push(row_idx);
-                for chunk in blob.chunks_exact(4) {
-                    data.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-                }
             }
 
             let mut guard = self
@@ -2547,7 +2610,8 @@ impl IndexDb {
             if !guard.loaded || guard.model_id != model_id || db_rev >= guard.db_rev {
                 guard.model_id = model_id.to_string();
                 guard.dims = matrix_dims;
-                guard.data = data;
+                guard.q_data = q_data;
+                guard.scales = scales;
                 guard.metas = metas;
                 guard.note_to_rows = note_to_rows;
                 guard.loaded = true;
@@ -3083,7 +3147,7 @@ impl IndexDb {
                     )?;
                     for &item_idx in &upserts {
                         let item = &active_items[item_idx];
-                        let blob = encode_vector_le(&item.vector);
+                        let blob = encode_vector_i8(&item.vector);
                         ins.execute(params![
                             item.chunk_id,
                             note_id,
@@ -3352,7 +3416,7 @@ impl IndexDb {
         if vector.is_empty() {
             return Ok(());
         }
-        let blob = encode_vector_le(vector);
+        let blob = encode_vector_i8(vector);
         let updated_str = Local::now().to_rfc3339();
 
         let (rev, meta_info) = self.run_in_immediate_tx(|| {
@@ -3688,7 +3752,7 @@ impl IndexDb {
                     if item.vector.is_empty() {
                         continue;
                     }
-                    let blob = encode_vector_le(&item.vector);
+                    let blob = encode_vector_i8(&item.vector);
                     ins.execute(params![
                         item.chunk_id,
                         note_id,
@@ -3870,9 +3934,16 @@ impl IndexDb {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let dims = chunk_guard.dims;
-        if dims == 0 || q_vec.len() != dims || chunk_guard.metas.is_empty() {
+        if dims == 0 || q_vec.len() < dims || chunk_guard.metas.is_empty() {
             return Ok(Vec::new());
         }
+        // MRL 前缀自适应：若整篇查询为 512d 而子块缓存为 256d，自动切片前缀并重新 L2 归一化后量化扫描
+        let (q_i8, q_scale) = if q_vec.len() > dims {
+            let q_mrl = truncate_mrl_and_normalize(q_vec, dims);
+            quantize_vector_i8(&q_mrl)
+        } else {
+            quantize_vector_i8(q_vec)
+        };
 
         let mut scored: Vec<(usize, f64)> = Vec::new();
         for row in 0..chunk_guard.metas.len() {
@@ -3887,8 +3958,8 @@ impl IndexDb {
                     None => continue,
                 }
             }
-            let row_vec = &chunk_guard.data[row * dims..(row + 1) * dims];
-            let sim = dot_product(q_vec, row_vec);
+            let (row_q, row_scale) = chunk_guard.row_q_slice(row);
+            let sim = dot_product_i8_scaled(&q_i8, q_scale, row_q, row_scale);
             if sim >= threshold {
                 scored.push((row, sim));
             }
@@ -4261,7 +4332,7 @@ impl IndexDb {
                     .execute(params![meta_rowid, meta.title, body_for_fts])?;
 
                 if let Some(ref vec) = computed_vec {
-                    let blob = encode_vector_le(vec);
+                    let blob = encode_vector_i8(vec);
                     self.conn
                         .prepare_cached(
                             "
@@ -4387,7 +4458,7 @@ impl IndexDb {
         if vec.is_empty() {
             return Ok(());
         }
-        let blob = encode_vector_le(vec);
+        let blob = encode_vector_i8(vec);
         let updated_str = updated_at.to_rfc3339();
 
         let (rev, meta_info) = self.run_in_immediate_tx(|| {
@@ -4795,7 +4866,7 @@ impl IndexDb {
 
                 if let Some(vec) = item.embedding {
                     if !vec.is_empty() {
-                        let blob = encode_vector_le(vec);
+                        let blob = encode_vector_i8(vec);
                         stmt_ins_emb.execute(params![
                             meta.id,
                             model_id,
@@ -4965,7 +5036,8 @@ impl IndexDb {
 
         let mut ids = Vec::with_capacity(active_count);
         let mut id_to_row = HashMap::with_capacity(active_count);
-        let mut data = Vec::with_capacity(active_count.saturating_mul(matrix_dims));
+        let mut q_data = Vec::with_capacity(active_count.saturating_mul(matrix_dims));
+        let mut scales = Vec::with_capacity(active_count);
         let mut topics_by_row = Vec::with_capacity(active_count);
         let mut locked_by_row = Vec::with_capacity(active_count);
         let mut flags_by_row = Vec::with_capacity(active_count);
@@ -4998,7 +5070,9 @@ impl IndexDb {
                     item.meta.tags.iter().map(|t| t.to_lowercase()).collect();
                 if let Some(&existing_row) = id_to_row.get(&item.meta.id) {
                     let start = existing_row * matrix_dims;
-                    data[start..start + matrix_dims].copy_from_slice(vec);
+                    let (q_row, scale) = quantize_vector_i8(vec);
+                    q_data[start..start + matrix_dims].copy_from_slice(&q_row);
+                    scales[existing_row] = scale;
                     topics_by_row[existing_row] = item.meta.topics.clone();
                     locked_by_row[existing_row] = item.meta.topics_locked;
                     flags_by_row[existing_row] = flags;
@@ -5010,7 +5084,8 @@ impl IndexDb {
                     let row = ids.len();
                     ids.push(item.meta.id.clone());
                     id_to_row.insert(item.meta.id.clone(), row);
-                    data.extend_from_slice(vec);
+                    let scale = quantize_vector_i8_into(vec, &mut q_data);
+                    scales.push(scale);
                     topics_by_row.push(item.meta.topics.clone());
                     locked_by_row.push(item.meta.topics_locked);
                     flags_by_row.push(flags);
@@ -5025,7 +5100,8 @@ impl IndexDb {
         let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
         guard.model_id = model_id.to_string();
         guard.dims = matrix_dims;
-        guard.data = data;
+        guard.q_data = q_data;
+        guard.scales = scales;
         guard.ids = ids;
         guard.id_to_row = id_to_row;
         guard.topics_by_row = topics_by_row;
@@ -5452,7 +5528,7 @@ impl IndexDb {
         let stride_j = (n / 13).max(1);
         let mut i = 0usize;
         while i < n && bg_sims.len() < 160 {
-            let vi = &guard.data[i * dims..(i + 1) * dims];
+            let (vi_q, vi_scale) = guard.row_q_slice(i);
             let ti = &guard.topics_by_row[i];
             let mut j = (i + stride_j) % n;
             let mut probes = 0usize;
@@ -5463,8 +5539,8 @@ impl IndexDb {
                         && !tj.is_empty()
                         && ti.iter().any(|t| tj.iter().any(|u| u == t));
                     if !shares_topic {
-                        let vj = &guard.data[j * dims..(j + 1) * dims];
-                        let sim = dot_product(vi, vj);
+                        let (vj_q, vj_scale) = guard.row_q_slice(j);
+                        let sim = dot_product_i8_scaled(vi_q, vi_scale, vj_q, vj_scale);
                         if sim.is_finite() {
                             bg_sims.push(sim);
                         }
@@ -5527,12 +5603,22 @@ impl IndexDb {
     ) -> Result<ActiveVectorSnapshot> {
         self.ensure_vector_cache_loaded(embedder.model_id())?;
         let guard = self.vector_cache.read().unwrap_or_else(|e| e.into_inner());
+        let dims = guard.dims;
+        let mut data = Vec::with_capacity(guard.q_data.len());
+        if dims > 0 {
+            for row in 0..guard.ids.len() {
+                let (q, scale) = guard.row_q_slice(row);
+                for &qv in q {
+                    data.push((qv as f32) * scale);
+                }
+            }
+        }
         Ok(ActiveVectorSnapshot {
             ids: guard.ids.clone(),
             topics_by_row: guard.topics_by_row.clone(),
             locked_by_row: guard.locked_by_row.clone(),
-            data: guard.data.clone(),
-            dims: guard.dims,
+            data,
+            dims,
         })
     }
 
@@ -5614,7 +5700,7 @@ impl IndexDb {
         if guard.dims == 0 {
             return None;
         }
-        Some(guard.data[row * guard.dims..(row + 1) * guard.dims].to_vec())
+        Some(guard.dequantize_row(row))
     }
 
     /// 一次性查询全部活跃笔记的基础元数据（含 `has_audio`），供分类体检零磁盘扫描
@@ -5775,13 +5861,16 @@ impl IndexDb {
         }
 
         let mut ids = Vec::with_capacity(guard.ids.len());
-        let mut flat = Vec::with_capacity(guard.data.len());
+        let mut flat = Vec::with_capacity(guard.q_data.len());
         for row in 0..guard.ids.len() {
             if guard.locked_by_row[row] {
                 continue;
             }
             ids.push(guard.ids[row].clone());
-            flat.extend_from_slice(&guard.data[row * dims..(row + 1) * dims]);
+            let (q, scale) = guard.row_q_slice(row);
+            for &qv in q {
+                flat.push((qv as f32) * scale);
+            }
         }
         Ok((ids, flat, dims))
     }
@@ -5901,7 +5990,7 @@ impl IndexDb {
                             vector = excluded.vector",
                     )?;
                     for (key, text_hash, vec) in &newly_computed {
-                        let blob = encode_vector_le(vec);
+                        let blob = encode_vector_i8(vec);
                         stmt.execute(params![key, model_id, text_hash, blob])?;
                     }
                     Ok(())
@@ -6937,6 +7026,7 @@ impl IndexDb {
             return Ok(Vec::new());
         }
 
+        let (q_i8, q_scale) = quantize_vector_i8(q_vec);
         // 零 SQL 过滤 + 零 HashSet 分配：直接用常驻缓存的位标志/主题/标签/时间戳内联过滤，仅对 Top-K 克隆 ID
         let mut scored: Vec<(usize, f64)> = Vec::new();
         for row in 0..guard.ids.len() {
@@ -6945,8 +7035,8 @@ impl IndexDb {
                     continue;
                 }
             }
-            let row_vec = &guard.data[row * dims..(row + 1) * dims];
-            let sim = dot_product(q_vec, row_vec);
+            let (row_q, row_scale) = guard.row_q_slice(row);
+            let sim = dot_product_i8_scaled(&q_i8, q_scale, row_q, row_scale);
             if sim >= threshold {
                 scored.push((row, sim));
             }
@@ -6985,6 +7075,7 @@ impl IndexDb {
             return Ok(Vec::new());
         }
 
+        let (q_i8, q_scale) = quantize_vector_i8(&q_vec);
         let mut scored: Vec<(usize, f64)> = Vec::new();
         for row in 0..guard.ids.len() {
             if let Some(q) = stream_filter {
@@ -6992,8 +7083,8 @@ impl IndexDb {
                     continue;
                 }
             }
-            let row_vec = &guard.data[row * dims..(row + 1) * dims];
-            let sim = dot_product(&q_vec, row_vec);
+            let (row_q, row_scale) = guard.row_q_slice(row);
+            let sim = dot_product_i8_scaled(&q_i8, q_scale, row_q, row_scale);
             if sim >= threshold {
                 scored.push((row, sim));
             }
@@ -7065,7 +7156,7 @@ impl IndexDb {
                     has_more: false,
                 });
             };
-            let target_vec = &guard.data[target_row * dims..(target_row + 1) * dims];
+            let (target_q, target_scale) = guard.row_q_slice(target_row);
             let target_created_ms = guard
                 .created_at_ms_by_row
                 .get(target_row)
@@ -7078,8 +7169,8 @@ impl IndexDb {
                 if row == target_row {
                     continue;
                 }
-                let row_vec = &guard.data[row * dims..(row + 1) * dims];
-                let sim = dot_product(target_vec, row_vec);
+                let (row_q, row_scale) = guard.row_q_slice(row);
+                let sim = dot_product_i8_scaled(target_q, target_scale, row_q, row_scale);
                 if sim < threshold {
                     continue;
                 }
@@ -7907,9 +7998,9 @@ impl IndexDb {
                     let mut cnt = 0usize;
                     for p in preview_notes.iter().take(12) {
                         if let Some(&row) = guard.id_to_row.get(&p.id) {
-                            let row_vec = &guard.data[row * dims..(row + 1) * dims];
-                            for (acc, &val) in sum.iter_mut().zip(row_vec.iter()) {
-                                *acc += val;
+                            let (row_q, row_scale) = guard.row_q_slice(row);
+                            for (acc, &qv) in sum.iter_mut().zip(row_q.iter()) {
+                                *acc += (qv as f32) * row_scale;
                             }
                             cnt += 1;
                         }
@@ -7924,10 +8015,16 @@ impl IndexDb {
                     None
                 };
 
-                let q_vec_valid = q_vec.as_deref().filter(|v| v.len() == dims);
-                let c_vec_valid = centroid_vec.as_deref().filter(|v| v.len() == dims);
+                let q_quant = q_vec
+                    .as_deref()
+                    .filter(|v| v.len() == dims)
+                    .map(quantize_vector_i8);
+                let c_quant = centroid_vec
+                    .as_deref()
+                    .filter(|v| v.len() == dims)
+                    .map(quantize_vector_i8);
 
-                if q_vec_valid.is_some() || c_vec_valid.is_some() {
+                if q_quant.is_some() || c_quant.is_some() {
                     let mut q_scored: Vec<(usize, f64)> = Vec::new();
                     let mut c_scored: Vec<(usize, f64)> = Vec::new();
 
@@ -7959,15 +8056,15 @@ impl IndexDb {
                             continue;
                         }
 
-                        let row_vec = &guard.data[row * dims..(row + 1) * dims];
-                        if let Some(qv) = q_vec_valid {
-                            let sim = dot_product(qv, row_vec);
+                        let (row_q, row_scale) = guard.row_q_slice(row);
+                        if let Some((ref qi, qs)) = q_quant {
+                            let sim = dot_product_i8_scaled(qi, qs, row_q, row_scale);
                             if sim >= threshold {
                                 q_scored.push((row, sim));
                             }
                         }
-                        if let Some(cv) = c_vec_valid {
-                            let sim = dot_product(cv, row_vec);
+                        if let Some((ref ci, cs)) = c_quant {
+                            let sim = dot_product_i8_scaled(ci, cs, row_q, row_scale);
                             if sim >= threshold {
                                 c_scored.push((row, sim));
                             }
@@ -10435,5 +10532,202 @@ mod chunk_tests {
             assert_eq!(reg_map.get("n-legacy#c0"), Some(&"notes"));
             assert_eq!(reg_map.get("n-legacy#t0"), Some(&"transcript"));
         }
+    }
+
+    #[test]
+    fn quantized_i8_legacy_f32_coexistence_and_mrl_chunk_query_slicing() {
+        use crate::embedder::{encode_vector_le, VECTOR_BLOB_MAGIC_I8};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db = IndexDb::open(&tmp.path().join("index.db")).unwrap();
+        let model_id = "onnx-local:embeddinggemma-300m-q4:v1";
+
+        let make_unit_vec = |dims: usize, seed: usize| -> Vec<f32> {
+            let mut v: Vec<f32> = (0..dims)
+                .map(|i| (((i * 17 + seed * 31) % 97) as f32 - 48.0) / 48.0)
+                .collect();
+            l2_normalize(&mut v);
+            v
+        };
+
+        let doc_vec_legacy = make_unit_vec(512, 1);
+        let doc_vec_new = make_unit_vec(512, 2);
+
+        let now = Local::now();
+        let make_meta = |id: &str, title: &str| NoteMeta {
+            id: id.to_string(),
+            title: title.to_string(),
+            title_source: TitleSource::User,
+            summary: title.to_string(),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+            version: 1,
+            topics: vec!["测试".to_string()],
+            topics_locked: false,
+            topic_sources: BTreeMap::new(),
+            tags: vec![],
+            has_image: false,
+            has_code: false,
+            has_todo: false,
+            has_link: false,
+            has_audio: false,
+            recordings: vec![],
+            note_kind: NoteKind::Note,
+        };
+
+        let embedder = crate::embedder::LocalLexicalEmbedder::default();
+        db.upsert_note_with_precomputed_vector(
+            &make_meta("n-legacy-f32", "旧库 f32 笔记"),
+            "legacy body",
+            "",
+            "h1",
+            false,
+            &embedder,
+            None,
+            true,
+        )
+        .unwrap();
+        db.upsert_note_with_precomputed_vector(
+            &make_meta("n-new-mq8", "新库 mq8 笔记"),
+            "new body",
+            "",
+            "h2",
+            false,
+            &embedder,
+            None,
+            true,
+        )
+        .unwrap();
+
+        // 1. 直接写入老库原始 f32 LE BLOB（2048 字节），再用新路径写入 MQ8\x01（520 字节）
+        let legacy_blob = encode_vector_le(&doc_vec_legacy);
+        assert_eq!(legacy_blob.len(), 512 * 4);
+        db.conn
+            .execute(
+                "INSERT INTO note_embeddings (note_id, model_id, dims, vector, embed_hash, updated_at)
+                 VALUES (?1, ?2, 512, ?3, 'eh1', ?4)",
+                params!["n-legacy-f32", model_id, legacy_blob, now.to_rfc3339()],
+            )
+            .unwrap();
+        db.upsert_note_embedding_with_hash("n-new-mq8", model_id, &doc_vec_new, "eh2")
+            .unwrap();
+
+        let stored_new_blob: Vec<u8> = db
+            .conn
+            .query_row(
+                "SELECT vector FROM note_embeddings WHERE note_id = 'n-new-mq8'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(&stored_new_blob[..4], VECTOR_BLOB_MAGIC_I8);
+        assert_eq!(stored_new_blob.len(), 8 + 512);
+
+        // 强制冷加载验证 legacy f32 与新 MQ8 混合加载到 i8 矩阵
+        db.invalidate_vector_cache();
+        db.ensure_vector_cache_loaded(model_id).unwrap();
+        {
+            let guard = db.vector_cache.read().unwrap();
+            assert_eq!(guard.dims, 512);
+            assert_eq!(guard.ids.len(), 2);
+            assert_eq!(guard.vector_memory_bytes(), 2 * (512 + 4));
+        }
+
+        // 用 doc_vec_legacy 查询应精准命中 n-legacy-f32，用 doc_vec_new 应精准命中 n-new-mq8
+        let hits_legacy = db
+            .run_semantic_search_with_vec(&doc_vec_legacy, model_id, 0.5, None, 5)
+            .unwrap();
+        assert_eq!(hits_legacy[0].0, "n-legacy-f32");
+        assert!(hits_legacy[0].1 > 0.98, "sim={}", hits_legacy[0].1);
+
+        let hits_new = db
+            .run_semantic_search_with_vec(&doc_vec_new, model_id, 0.5, None, 5)
+            .unwrap();
+        assert_eq!(hits_new[0].0, "n-new-mq8");
+        assert!(hits_new[0].1 > 0.98, "sim={}", hits_new[0].1);
+
+        // 2. 验证 MRL 256d 子块（含老库 256d f32 与新库 256d MQ8 共存）+ 512d 查询自动切片
+        let q_512 = make_unit_vec(512, 7);
+        let chunk_mrl_256 = truncate_mrl_and_normalize(&q_512, 256);
+        let other_mrl_256 = truncate_mrl_and_normalize(&doc_vec_new, 256);
+
+        // 新路径写入 256d MQ8 子块（264 字节）
+        db.sync_region_chunks_diff(
+            "n-new-mq8",
+            "notes",
+            model_id,
+            &[ChunkInsertItem {
+                chunk_id: "n-new-mq8#c0".to_string(),
+                region: "notes".to_string(),
+                source_kind: "body".to_string(),
+                seq: 0,
+                heading_path: "目标章节".to_string(),
+                parent_idx: 0,
+                parent_start: 0,
+                parent_end: 100,
+                child_start: 0,
+                child_end: 100,
+                text_hash: "th_mrl_0".to_string(),
+                vector: chunk_mrl_256.clone(),
+            }],
+        )
+        .unwrap();
+
+        // 老库直接插入 512d raw f32 LE 子块（模拟真实老库升级后与新 256d MRL 子块同模型共存）
+        let _ = other_mrl_256;
+        let legacy_chunk_blob = encode_vector_le(&doc_vec_new);
+        assert_eq!(legacy_chunk_blob.len(), 512 * 4);
+        db.conn
+            .execute(
+                "INSERT INTO note_chunks (
+                    chunk_id, note_id, region, source_kind, seq, heading_path,
+                    parent_idx, parent_start, parent_end, child_start, child_end,
+                    text_hash, model_id, dims, vector, updated_at
+                 ) VALUES (
+                    'n-legacy-f32#c0', 'n-legacy-f32', 'notes', 'body', 0, '旧章节',
+                    0, 0, 100, 0, 100, 'th_old_0', ?1, 512, ?2, ?3
+                 )",
+                params![model_id, legacy_chunk_blob, now.to_rfc3339()],
+            )
+            .unwrap();
+
+        let stored_chunk_blob: Vec<u8> = db
+            .conn
+            .query_row(
+                "SELECT vector FROM note_chunks WHERE chunk_id = 'n-new-mq8#c0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(&stored_chunk_blob[..4], VECTOR_BLOB_MAGIC_I8);
+        assert_eq!(stored_chunk_blob.len(), 8 + 256);
+
+        db.invalidate_vector_cache();
+        // 传入 512d 查询向量检索混合子块库，两条子块均应加载为 256d 且零丢行
+        let chunk_hits = db
+            .search_chunks_semantic_filtered(&q_512, model_id, 0.5, None, 5)
+            .unwrap();
+        {
+            let cguard = db.chunk_vector_cache.read().unwrap();
+            assert_eq!(cguard.dims, 256);
+            assert_eq!(cguard.metas.len(), 2);
+            assert_eq!(cguard.vector_memory_bytes(), 2 * (256 + 4));
+        }
+        assert!(!chunk_hits.is_empty());
+        assert_eq!(chunk_hits[0].chunk_id, "n-new-mq8#c0");
+        assert!(chunk_hits[0].sim > 0.98, "mrl chunk sim={}", chunk_hits[0].sim);
+
+        // 查询老库 512d 子块（加载时已自动按 MRL 截断至 256d），同样应精准命中
+        let legacy_chunk_hits = db
+            .search_chunks_semantic_filtered(&doc_vec_new, model_id, 0.5, None, 5)
+            .unwrap();
+        assert!(!legacy_chunk_hits.is_empty());
+        assert_eq!(legacy_chunk_hits[0].chunk_id, "n-legacy-f32#c0");
+        assert!(
+            legacy_chunk_hits[0].sim > 0.98,
+            "legacy 512d->256d mrl chunk sim={}",
+            legacy_chunk_hits[0].sim
+        );
     }
 }

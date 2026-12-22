@@ -627,25 +627,29 @@ impl LocalModelManager {
             return None;
         }
         let preset = cfg.embedding_preset.clone();
+        let chunk_mrl = chunk_mrl_dims_for_preset(&preset);
         let model_dir = info.cache_dir.clone();
         let model_id = info.id.clone();
         let dims = info.dims;
-        Some(IdleManagedEmbedder::new_fallible(
-            model_id,
-            dims,
-            true,
-            DEFAULT_IDLE_UNLOAD_TIMEOUT,
-            move || match OnnxLocalEmbedder::load(&preset, &model_dir) {
-                Ok(onnx) => Some(Box::new(onnx) as Box<dyn Embedder>),
-                Err(err) => {
-                    eprintln!(
-                        "[mote-core] 加载本地 ONNX 模型 {:?} 失败，本次跳过向量写入以避免污染语义索引: {}",
-                        preset, err
-                    );
-                    None
-                }
-            },
-        ))
+        Some(
+            IdleManagedEmbedder::new_fallible(
+                model_id,
+                dims,
+                true,
+                DEFAULT_IDLE_UNLOAD_TIMEOUT,
+                move || match OnnxLocalEmbedder::load(&preset, &model_dir) {
+                    Ok(onnx) => Some(Box::new(onnx) as Box<dyn Embedder>),
+                    Err(err) => {
+                        eprintln!(
+                            "[mote-core] 加载本地 ONNX 模型 {:?} 失败，本次跳过向量写入以避免污染语义索引: {}",
+                            preset, err
+                        );
+                        None
+                    }
+                },
+            )
+            .with_chunk_mrl_dims(chunk_mrl),
+        )
     }
 
     /// 根据配置构建 Embedder：
@@ -691,6 +695,14 @@ fn default_onnx_embed_threads() -> usize {
         .map(|n| n.get().min(4))
         .unwrap_or(2)
         .max(1)
+}
+
+/// 返回各本地预设模型在长文子块场景下的 MRL 截断维度（仅对原生支持 Matryoshka 的模型启用）
+pub fn chunk_mrl_dims_for_preset(preset: &EmbeddingPreset) -> Option<usize> {
+    match preset {
+        EmbeddingPreset::EmbeddingGemma300mQ4 => Some(256),
+        _ => None,
+    }
 }
 
 /// 按模型规模返回端侧安全的微批上限 `(max_items, max_padded_tokens)`：
@@ -854,6 +866,10 @@ impl Embedder for OnnxLocalEmbedder {
 
     fn is_dense_semantic(&self) -> bool {
         true
+    }
+
+    fn chunk_mrl_dims(&self) -> Option<usize> {
+        chunk_mrl_dims_for_preset(&self.preset)
     }
 
     fn embed_document(&self, text: &str) -> Vec<f32> {
@@ -1078,6 +1094,7 @@ pub struct IdleManagedEmbedder {
     dims: usize,
     dense_semantic: bool,
     remote: bool,
+    chunk_mrl_dims: Option<usize>,
     state: Arc<Mutex<IdleState>>,
 }
 
@@ -1167,12 +1184,18 @@ impl IdleManagedEmbedder {
             dims,
             dense_semantic,
             remote: false,
+            chunk_mrl_dims: None,
             state,
         }
     }
 
     pub fn with_remote(mut self, remote: bool) -> Self {
         self.remote = remote;
+        self
+    }
+
+    pub fn with_chunk_mrl_dims(mut self, chunk_mrl_dims: Option<usize>) -> Self {
+        self.chunk_mrl_dims = chunk_mrl_dims;
         self
     }
 
@@ -1268,6 +1291,10 @@ impl Embedder for IdleManagedEmbedder {
 
     fn is_dense_semantic(&self) -> bool {
         self.dense_semantic
+    }
+
+    fn chunk_mrl_dims(&self) -> Option<usize> {
+        self.chunk_mrl_dims
     }
 
     fn is_remote(&self) -> bool {

@@ -975,7 +975,7 @@ fn benchmark_10k_mixed_long_notes_and_chunks() {
             LONG_NOTE_COUNT, note_cnt
         );
 
-        let vec_bytes = guard.data.len() * std::mem::size_of::<f32>();
+        let vec_bytes = guard.vector_memory_bytes();
         let meta_bytes: usize = guard
             .metas
             .iter()
@@ -988,8 +988,9 @@ fn benchmark_10k_mixed_long_notes_and_chunks() {
             })
             .sum();
         let actual_mb = (vec_bytes + meta_bytes) as f64 / (1024.0 * 1024.0);
-        // 同时按主流 768 维稠密模型（如 EmbeddingGemma-300M / BGE）估算内存矩阵占用
-        let est_768_bytes = n_chunks * 768 * std::mem::size_of::<f32>() + meta_bytes;
+        // 同时按主流 768 维稠密模型（i8 标量量化 + 每行 4B scale）估算内存矩阵占用
+        let est_768_bytes =
+            n_chunks * (768 * std::mem::size_of::<i8>() + std::mem::size_of::<f32>()) + meta_bytes;
         let est_768_mb = est_768_bytes as f64 / (1024.0 * 1024.0);
         (n_chunks, dims, note_cnt, actual_mb, est_768_mb)
     };

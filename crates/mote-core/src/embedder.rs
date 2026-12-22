@@ -55,6 +55,12 @@ pub trait Embedder: Send + Sync {
         false
     }
 
+    /// 若底层模型支持 Matryoshka (MRL) 前缀截断，返回长文子块推荐截断维度（如 EmbeddingGemma-300M -> Some(256)）；
+    /// 不支持 MRL 的模型返回 `None`，子块保留全维度以免损失召回。
+    fn chunk_mrl_dims(&self) -> Option<usize> {
+        None
+    }
+
     fn clustering_threshold(&self) -> f64 {
         if self.is_dense_semantic() {
             0.62
@@ -318,6 +324,175 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
+/// 对称标量量化 `i8` 向量 BLOB 魔数头（`MQ8\x01` + 4B `f32` LE scale + `dims`B `i8` payload）
+pub const VECTOR_BLOB_MAGIC_I8: [u8; 4] = *b"MQ8\x01";
+
+/// 将已归一化向量按 MRL 前缀维度截断并重新 L2 归一化（不满足截断条件时原样克隆返回）
+pub fn truncate_mrl_and_normalize(vec: &[f32], target_dims: usize) -> Vec<f32> {
+    if target_dims == 0 || vec.len() <= target_dims {
+        return vec.to_vec();
+    }
+    let mut out = vec[..target_dims].to_vec();
+    l2_normalize(&mut out);
+    out
+}
+
+/// 对称标量量化：将 `f32` 向量直接追加写入扁平 `i8` 缓冲区，返回行级反量化系数 `scale = max_abs / 127.0`
+#[inline]
+pub fn quantize_vector_i8_into(vec: &[f32], out: &mut Vec<i8>) -> f32 {
+    let mut max_abs = 0.0f32;
+    for &v in vec {
+        if v.is_finite() {
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    out.reserve(vec.len());
+    if max_abs <= 1e-12 {
+        out.resize(out.len() + vec.len(), 0);
+        return 0.0;
+    }
+    let scale = max_abs / 127.0;
+    let inv_scale = 127.0 / max_abs;
+    for &v in vec {
+        let q = if v.is_finite() {
+            (v * inv_scale).round().clamp(-127.0, 127.0) as i8
+        } else {
+            0
+        };
+        out.push(q);
+    }
+    scale
+}
+
+/// 对称标量量化：`f32` 向量 -> `(Vec<i8>, scale)`
+#[inline]
+pub fn quantize_vector_i8(vec: &[f32]) -> (Vec<i8>, f32) {
+    let mut out = Vec::with_capacity(vec.len());
+    let scale = quantize_vector_i8_into(vec, &mut out);
+    (out, scale)
+}
+
+/// 反量化：`(&[i8], scale)` -> `Vec<f32>`
+#[inline]
+pub fn dequantize_vector_i8(q: &[i8], scale: f32) -> Vec<f32> {
+    if scale == 0.0 || !scale.is_finite() {
+        return vec![0.0; q.len()];
+    }
+    q.iter().map(|&v| (v as f32) * scale).collect()
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn dot_product_i8_neon(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::{
+        vaddq_s32, vaddvq_s32, vdupq_n_s32, vget_low_s8, vld1q_s8, vmull_high_s8, vmull_s8,
+        vpadalq_s16,
+    };
+
+    let len = a.len();
+    let mut i = 0usize;
+    unsafe {
+        let mut acc0 = vdupq_n_s32(0);
+        let mut acc1 = vdupq_n_s32(0);
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+
+        while i + 32 <= len {
+            let va0 = vld1q_s8(a_ptr.add(i));
+            let vb0 = vld1q_s8(b_ptr.add(i));
+            let va1 = vld1q_s8(a_ptr.add(i + 16));
+            let vb1 = vld1q_s8(b_ptr.add(i + 16));
+
+            let p0_lo = vmull_s8(vget_low_s8(va0), vget_low_s8(vb0));
+            let p0_hi = vmull_high_s8(va0, vb0);
+            let p1_lo = vmull_s8(vget_low_s8(va1), vget_low_s8(vb1));
+            let p1_hi = vmull_high_s8(va1, vb1);
+
+            acc0 = vpadalq_s16(acc0, p0_lo);
+            acc0 = vpadalq_s16(acc0, p0_hi);
+            acc1 = vpadalq_s16(acc1, p1_lo);
+            acc1 = vpadalq_s16(acc1, p1_hi);
+            i += 32;
+        }
+
+        while i + 16 <= len {
+            let va = vld1q_s8(a_ptr.add(i));
+            let vb = vld1q_s8(b_ptr.add(i));
+            let p_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
+            let p_hi = vmull_high_s8(va, vb);
+            acc0 = vpadalq_s16(acc0, p_lo);
+            acc0 = vpadalq_s16(acc0, p_hi);
+            i += 16;
+        }
+
+        let mut total = vaddvq_s32(vaddq_s32(acc0, acc1));
+        while i < len {
+            total += (*a.get_unchecked(i) as i32) * (*b.get_unchecked(i) as i32);
+            i += 1;
+        }
+        total
+    }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[inline]
+fn dot_product_i8_scalar_unrolled(a: &[i8], b: &[i8]) -> i32 {
+    let mut s0 = 0i32;
+    let mut s1 = 0i32;
+    let mut s2 = 0i32;
+    let mut s3 = 0i32;
+    let mut s4 = 0i32;
+    let mut s5 = 0i32;
+    let mut s6 = 0i32;
+    let mut s7 = 0i32;
+
+    let mut a_chunks = a.chunks_exact(8);
+    let mut b_chunks = b.chunks_exact(8);
+    for (ac, bc) in a_chunks.by_ref().zip(b_chunks.by_ref()) {
+        s0 += (ac[0] as i32) * (bc[0] as i32);
+        s1 += (ac[1] as i32) * (bc[1] as i32);
+        s2 += (ac[2] as i32) * (bc[2] as i32);
+        s3 += (ac[3] as i32) * (bc[3] as i32);
+        s4 += (ac[4] as i32) * (bc[4] as i32);
+        s5 += (ac[5] as i32) * (bc[5] as i32);
+        s6 += (ac[6] as i32) * (bc[6] as i32);
+        s7 += (ac[7] as i32) * (bc[7] as i32);
+    }
+    let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+    for (&x, &y) in a_chunks.remainder().iter().zip(b_chunks.remainder().iter()) {
+        sum += (x as i32) * (y as i32);
+    }
+    sum
+}
+
+/// 量化 `i8` 向量高速点积（Apple Silicon / aarch64 走 baseline NEON 32B/iter，其他架构走 8 路展开）
+#[inline]
+pub fn dot_product_i8(a: &[i8], b: &[i8]) -> i32 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        dot_product_i8_neon(a, b)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        dot_product_i8_scalar_unrolled(a, b)
+    }
+}
+
+/// 量化 `i8` 向量带缩放系数余弦点积
+#[inline]
+pub fn dot_product_i8_scaled(a: &[i8], a_scale: f32, b: &[i8], b_scale: f32) -> f64 {
+    if a_scale == 0.0 || b_scale == 0.0 {
+        return 0.0;
+    }
+    (dot_product_i8(a, b) as f64) * (a_scale as f64) * (b_scale as f64)
+}
+
 pub fn encode_vector_le(vec: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(vec.len() * 4);
     for &v in vec {
@@ -326,7 +501,127 @@ pub fn encode_vector_le(vec: &[f32]) -> Vec<u8> {
     bytes
 }
 
+/// 编码为自描述 `i8` 标量量化 BLOB（体积约为 `f32` LE 的 1/4）
+pub fn encode_vector_i8(vec: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(8 + vec.len());
+    bytes.extend_from_slice(&VECTOR_BLOB_MAGIC_I8);
+    let mut max_abs = 0.0f32;
+    for &v in vec {
+        if v.is_finite() {
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    if max_abs <= 1e-12 {
+        bytes.extend_from_slice(&0.0f32.to_le_bytes());
+        bytes.resize(8 + vec.len(), 0);
+        return bytes;
+    }
+    let scale = max_abs / 127.0;
+    let inv_scale = 127.0 / max_abs;
+    bytes.extend_from_slice(&scale.to_le_bytes());
+    for &v in vec {
+        let q = if v.is_finite() {
+            (v * inv_scale).round().clamp(-127.0, 127.0) as i8
+        } else {
+            0
+        };
+        bytes.push(q as u8);
+    }
+    bytes
+}
+
+/// 自动识别新格式 `MQ8\x01` 与旧格式原始 `f32` LE BLOB，零中间分配直写扁平 `i8` 缓存矩阵
+pub fn decode_vector_i8_into(
+    bytes: &[u8],
+    expected_dims: Option<usize>,
+    out_q: &mut Vec<i8>,
+) -> Option<(usize, f32)> {
+    if bytes.len() >= 8 && bytes[..4] == VECTOR_BLOB_MAGIC_I8 {
+        let dims = bytes.len() - 8;
+        if dims == 0 || expected_dims.is_some_and(|e| e != dims) {
+            return None;
+        }
+        let scale = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if !scale.is_finite() || scale < 0.0 {
+            return None;
+        }
+        out_q.reserve(dims);
+        for &b in &bytes[8..] {
+            out_q.push(b as i8);
+        }
+        return Some((dims, scale));
+    }
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let dims = bytes.len() / 4;
+    if dims == 0 || expected_dims.is_some_and(|e| e != dims) {
+        return None;
+    }
+    let mut max_abs = 0.0f32;
+    for chunk in bytes.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if v.is_finite() {
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+    }
+    out_q.reserve(dims);
+    if max_abs <= 1e-12 {
+        out_q.resize(out_q.len() + dims, 0);
+        return Some((dims, 0.0));
+    }
+    let scale = max_abs / 127.0;
+    let inv_scale = 127.0 / max_abs;
+    for chunk in bytes.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let q = if v.is_finite() {
+            (v * inv_scale).round().clamp(-127.0, 127.0) as i8
+        } else {
+            0
+        };
+        out_q.push(q);
+    }
+    Some((dims, scale))
+}
+
+/// 兼容老库高维向量与新库 MRL 低维子块混存的 `i8` 解码入口：
+/// - 维度完全匹配时走 `decode_vector_i8_into` 零分配快路径；
+/// - 若行向量维度大于 `target_dims`（如老库 512d `f32` 子块与新库 256d MRL 子块同库共存），
+///   自动按 MRL 切片前缀并重新 L2 归一化后量化直写，确保零丢行、零重算。
+pub fn decode_vector_i8_mrl_into(
+    bytes: &[u8],
+    target_dims: Option<usize>,
+    out_q: &mut Vec<i8>,
+) -> Option<(usize, f32)> {
+    if let Some(res) = decode_vector_i8_into(bytes, target_dims, out_q) {
+        return Some(res);
+    }
+    let td = target_dims.filter(|&d| d > 0)?;
+    let vec = decode_vector_le(bytes);
+    if vec.len() <= td {
+        return None;
+    }
+    let truncated = truncate_mrl_and_normalize(&vec, td);
+    let scale = quantize_vector_i8_into(&truncated, out_q);
+    Some((td, scale))
+}
+
+/// 自动兼容读取新格式 `MQ8\x01` 与旧格式原始 `f32` LE 向量 BLOB
 pub fn decode_vector_le(bytes: &[u8]) -> Vec<f32> {
+    if bytes.len() >= 8 && bytes[..4] == VECTOR_BLOB_MAGIC_I8 {
+        let scale = f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let payload = &bytes[8..];
+        if !scale.is_finite() || scale <= 0.0 {
+            return vec![0.0; payload.len()];
+        }
+        return payload.iter().map(|&b| ((b as i8) as f32) * scale).collect();
+    }
     let mut out = Vec::with_capacity(bytes.len() / 4);
     for chunk in bytes.chunks_exact(4) {
         out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -639,5 +934,78 @@ mod tests {
         let score = |id: &str| fused.iter().find(|(x, _)| x == id).unwrap().1;
         assert!(score("n2") > score("n3"));
         assert!(score("n1") > score("n3"));
+    }
+
+    #[test]
+    fn scalar_quantization_i8_roundtrip_and_simd_dot_accuracy() {
+        for &dims in &[7usize, 16, 31, 64, 256, 512, 768] {
+            let mut a: Vec<f32> = (0..dims)
+                .map(|i| ((i as f32 * 0.37).sin() * 0.7) + ((i as f32 * 0.11).cos() * 0.3))
+                .collect();
+            let mut b: Vec<f32> = (0..dims)
+                .map(|i| ((i as f32 * 0.23).cos() * 0.8) - ((i as f32 * 0.17).sin() * 0.2))
+                .collect();
+            l2_normalize(&mut a);
+            l2_normalize(&mut b);
+
+            let exact_dot = dot_product(&a, &b);
+            let (qa, sa) = quantize_vector_i8(&a);
+            let (qb, sb) = quantize_vector_i8(&b);
+
+            assert_eq!(
+                dot_product_i8(&qa, &qb),
+                dot_product_i8_scalar_unrolled(&qa, &qb),
+                "SIMD and scalar i8 dot_product must match bit-for-bit at dims={}",
+                dims
+            );
+
+            let approx_dot = dot_product_i8_scaled(&qa, sa, &qb, sb);
+            assert!(
+                (exact_dot - approx_dot).abs() < 0.015,
+                "dims={}: exact={} approx={} diff={}",
+                dims,
+                exact_dot,
+                approx_dot,
+                (exact_dot - approx_dot).abs()
+            );
+
+            // 验证自描述 MQ8 BLOB 编解码与体积压缩
+            let blob_i8 = encode_vector_i8(&a);
+            assert_eq!(blob_i8.len(), 8 + dims);
+            let decoded_f32 = decode_vector_le(&blob_i8);
+            assert_eq!(decoded_f32.len(), dims);
+            assert!(
+                (dot_product(&a, &decoded_f32) - 1.0).abs() < 0.01,
+                "round-trip cosine should stay > 0.99"
+            );
+
+            // 验证直写 i8 缓存路径同时兼容新格式 MQ8 与旧格式原始 f32 LE
+            let mut q_from_new = Vec::new();
+            let (d_new, s_new) = decode_vector_i8_into(&blob_i8, Some(dims), &mut q_from_new)
+                .expect("decode MQ8");
+            assert_eq!(d_new, dims);
+            assert_eq!(q_from_new, qa);
+            assert!((s_new - sa).abs() < 1e-7);
+
+            let blob_legacy = encode_vector_le(&a);
+            let mut q_from_legacy = Vec::new();
+            let (d_leg, s_leg) = decode_vector_i8_into(&blob_legacy, Some(dims), &mut q_from_legacy)
+                .expect("decode legacy f32 LE");
+            assert_eq!(d_leg, dims);
+            assert_eq!(q_from_legacy, qa);
+            assert!((s_leg - sa).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn truncate_mrl_and_normalize_produces_unit_prefix() {
+        let mut v: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.19).sin()).collect();
+        l2_normalize(&mut v);
+        let mrl = truncate_mrl_and_normalize(&v, 256);
+        assert_eq!(mrl.len(), 256);
+        let norm: f32 = mrl.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+        // 维度不大于目标时原样保留
+        assert_eq!(truncate_mrl_and_normalize(&mrl, 512).len(), 256);
     }
 }

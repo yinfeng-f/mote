@@ -21,7 +21,8 @@ use crate::chunker::{
 };
 use crate::config::GlobalConfig;
 use crate::embedder::{
-    cosine_similarity, decode_vector_le, dot_product, l2_normalize, Embedder, LocalLexicalEmbedder,
+    cosine_similarity, decode_vector_le, dot_product, l2_normalize, truncate_mrl_and_normalize,
+    Embedder, LocalLexicalEmbedder,
 };
 use crate::error::{MoteError, Result};
 use crate::frontmatter::{
@@ -2534,6 +2535,7 @@ impl Vault {
         if specs.is_empty() {
             return Ok(Vec::new());
         }
+        let mrl_dims = self.embedder.chunk_mrl_dims();
         let existing_rows = self
             .index
             .load_note_chunks_for_region(note_id, region, model_id)?;
@@ -2541,9 +2543,14 @@ impl Vault {
             HashMap::with_capacity(existing_rows.len());
         for row in existing_rows {
             if !row.text_hash.is_empty() && !row.vector_bytes.is_empty() {
-                existing_by_hash
-                    .entry(row.text_hash)
-                    .or_insert_with(|| decode_vector_le(&row.vector_bytes));
+                existing_by_hash.entry(row.text_hash).or_insert_with(|| {
+                    let decoded = decode_vector_le(&row.vector_bytes);
+                    if let Some(target) = mrl_dims {
+                        truncate_mrl_and_normalize(&decoded, target)
+                    } else {
+                        decoded
+                    }
+                });
             }
         }
 
@@ -2564,7 +2571,13 @@ impl Vault {
         if !miss_texts.is_empty() {
             let computed = self.embedder.try_embed_documents_batch(&miss_texts);
             for (idx, vec_opt) in miss_indices.into_iter().zip(computed.into_iter()) {
-                resolved_vecs[idx] = vec_opt;
+                resolved_vecs[idx] = vec_opt.map(|v| {
+                    if let Some(target) = mrl_dims {
+                        truncate_mrl_and_normalize(&v, target)
+                    } else {
+                        v
+                    }
+                });
             }
         }
 
