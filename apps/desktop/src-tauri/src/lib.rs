@@ -42,12 +42,13 @@ pub fn graceful_shutdown(app: &AppHandle) {
     if let Some(stop_res) = state.recording.stop_if_active() {
         match stop_res {
             Ok((note_id, rec_meta, _segments)) => {
-                // 退出前即使 runtime 锁曾 poisoned 也必须恢复内部句柄完成挂载，绝不丢失会议录音
+                // 退出前即使 runtime 锁曾 poisoned 也必须恢复内部句柄完成挂载，绝不丢失会议录音；
+                // 使用 attach_recording_fast 且绝不入队向量计算，确保关应用时绝不唤醒本地 ONNX。
                 let rt = state
                     .runtime
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Err(err) = rt.vault.attach_recording(&note_id, rec_meta) {
+                if let Err(err) = rt.vault.attach_recording_fast(&note_id, rec_meta) {
                     eprintln!(
                         "[mote-desktop] 退出前挂载录音至笔记 {} 失败: {}",
                         note_id, err
@@ -98,6 +99,32 @@ fn spawn_startup_chunk_backfill(
                     return;
                 }
             };
+
+            // 先零推理为存量老库补齐子块 text_hash 与 region，避免首次编辑老笔记时退化为全量重算
+            const LEGACY_WARM_BATCH_SIZE: usize = 64;
+            let mut total_warmed = 0usize;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                match vault.warm_legacy_chunk_metadata(LEGACY_WARM_BATCH_SIZE) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        total_warmed += n;
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => {
+                        eprintln!("[mote-desktop] 存量老库子块元数据预热异常: {}", err);
+                        break;
+                    }
+                }
+            }
+            if total_warmed > 0 {
+                eprintln!(
+                    "[mote-desktop] 存量老库子块元数据零推理预热完成：共补齐 {} 条子块元数据",
+                    total_warmed
+                );
+            }
 
             let mut total_processed = 0usize;
             loop {
@@ -204,8 +231,11 @@ pub fn run() {
                 vector_cache: bundle.vector_cache.clone(),
                 suppressed_hashes: Arc::clone(&suppressed_hashes),
             };
-            let backfill_worker =
-                EmbeddingBackfillWorker::spawn(app.handle().clone(), initial_handles.clone());
+            let backfill_worker = EmbeddingBackfillWorker::spawn(
+                app.handle().clone(),
+                initial_handles.clone(),
+                Arc::clone(&recording),
+            );
 
             // 启动后在后台空闲窗口执行一次幂等长文子块补算（不阻塞冷启动、受取消令牌与录音优先保护）
             spawn_startup_chunk_backfill(

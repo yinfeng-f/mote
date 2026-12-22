@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -26,7 +26,9 @@ const RECORDING_RERANK_MIN_LOCAL_GB: f64 = 2.5;
 const RECORDING_RERANK_HARD_FORBID_GB: f64 = 2.0;
 const RECORDING_EMBEDDER_RELAY_THRESHOLD_GB: f64 = 4.0;
 const IDLE_UNLOAD_ASR_FOR_RERANK_GB: f64 = 4.0;
-const BACKFILL_COALESCE_WINDOW: Duration = Duration::from_millis(200);
+const BACKFILL_NORMAL_DEBOUNCE: Duration = Duration::from_secs(4);
+const BACKFILL_URGENT_DEBOUNCE: Duration = Duration::from_millis(500);
+const BACKFILL_RECORDING_DEFER: Duration = Duration::from_secs(2);
 const BACKFILL_MAX_BATCH: usize = 32;
 
 /// 端侧三模型内存协调器（ASR > Reranker / Embedding）为「问笔记」生成的重排执行模式
@@ -212,12 +214,84 @@ impl SharedVaultHandles {
 }
 
 /// 常驻后台 Embedding 回填 Worker：
-/// 持久复用单一 `Vault` / SQLite 连接并对 200ms 窗口内的新建笔记微批合入，
-/// 彻底消除每新建一篇笔记重开 SQLite 连接与跑 `init_schema()` 的开销。
+/// 持久复用单一 `Vault` / SQLite 连接，按笔记维护双速尾部静默防抖（普通编辑 4s / 紧急收敛 500ms），
+/// 并在会议录音活跃期自动礼让非紧急回填；仅当自动归类真实改写磁盘元数据时才通知前端刷新。
 enum BackfillMsg {
-    Enqueue { note_id: String, note_path: String },
+    Enqueue {
+        note_id: String,
+        note_path: String,
+        urgent: bool,
+    },
     Reset(SharedVaultHandles),
     Shutdown,
+}
+
+#[derive(Debug, Clone)]
+struct PendingBackfillEntry {
+    note_path: String,
+    deadline: Instant,
+    urgent: bool,
+}
+
+fn schedule_backfill_entry(
+    pending: &mut HashMap<String, PendingBackfillEntry>,
+    note_id: String,
+    note_path: String,
+    urgent: bool,
+    now: Instant,
+) {
+    if urgent {
+        let urgent_deadline = now + BACKFILL_URGENT_DEBOUNCE;
+        pending
+            .entry(note_id)
+            .and_modify(|entry| {
+                entry.note_path = note_path.clone();
+                entry.deadline = entry.deadline.min(urgent_deadline);
+                entry.urgent = true;
+            })
+            .or_insert(PendingBackfillEntry {
+                note_path,
+                deadline: urgent_deadline,
+                urgent: true,
+            });
+    } else {
+        let normal_deadline = now + BACKFILL_NORMAL_DEBOUNCE;
+        pending.insert(
+            note_id,
+            PendingBackfillEntry {
+                note_path,
+                deadline: normal_deadline,
+                urgent: false,
+            },
+        );
+    }
+}
+
+fn take_ready_backfill_batch(
+    pending: &mut HashMap<String, PendingBackfillEntry>,
+    now: Instant,
+    is_recording_busy: bool,
+    max_batch: usize,
+) -> Vec<(String, String)> {
+    let mut ready: Vec<(Instant, String)> = Vec::new();
+    for (note_id, entry) in pending.iter_mut() {
+        if entry.deadline <= now {
+            if is_recording_busy && !entry.urgent {
+                entry.deadline = now + BACKFILL_RECORDING_DEFER;
+            } else {
+                ready.push((entry.deadline, note_id.clone()));
+            }
+        }
+    }
+    if ready.is_empty() {
+        return Vec::new();
+    }
+    ready.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ready.truncate(max_batch.max(1));
+    ready
+        .into_iter()
+        .filter_map(|(_, id)| pending.remove(&id).map(|entry| (id, entry.note_path)))
+        .collect()
 }
 
 pub struct EmbeddingBackfillWorker {
@@ -226,11 +300,15 @@ pub struct EmbeddingBackfillWorker {
 }
 
 impl EmbeddingBackfillWorker {
-    pub fn spawn(app: AppHandle, initial_handles: SharedVaultHandles) -> Self {
+    pub fn spawn(
+        app: AppHandle,
+        initial_handles: SharedVaultHandles,
+        recording: Arc<RecordingManager>,
+    ) -> Self {
         let (tx, rx) = unbounded::<BackfillMsg>();
         let join = thread::Builder::new()
             .name("mote-embed-backfill".to_string())
-            .spawn(move || run_backfill_loop(app, initial_handles, rx))
+            .spawn(move || run_backfill_loop(app, initial_handles, recording, rx))
             .ok();
         Self {
             tx: Mutex::new(Some(tx)),
@@ -239,9 +317,21 @@ impl EmbeddingBackfillWorker {
     }
 
     pub fn enqueue(&self, note_id: String, note_path: String) {
+        self.enqueue_with_urgency(note_id, note_path, false);
+    }
+
+    pub fn enqueue_urgent(&self, note_id: String, note_path: String) {
+        self.enqueue_with_urgency(note_id, note_path, true);
+    }
+
+    fn enqueue_with_urgency(&self, note_id: String, note_path: String, urgent: bool) {
         if let Ok(guard) = self.tx.lock() {
             if let Some(tx) = guard.as_ref() {
-                let _ = tx.send(BackfillMsg::Enqueue { note_id, note_path });
+                let _ = tx.send(BackfillMsg::Enqueue {
+                    note_id,
+                    note_path,
+                    urgent,
+                });
             }
         }
     }
@@ -274,107 +364,167 @@ impl Drop for EmbeddingBackfillWorker {
     }
 }
 
+enum BackfillControl {
+    Continue,
+    Reset,
+    Shutdown,
+}
+
+fn apply_backfill_msg(
+    msg: BackfillMsg,
+    pending: &mut HashMap<String, PendingBackfillEntry>,
+    cached_vault: &mut Option<Vault>,
+    handles: &mut SharedVaultHandles,
+) -> BackfillControl {
+    match msg {
+        BackfillMsg::Enqueue {
+            note_id,
+            note_path,
+            urgent,
+        } => {
+            schedule_backfill_entry(pending, note_id, note_path, urgent, Instant::now());
+            BackfillControl::Continue
+        }
+        BackfillMsg::Reset(new_handles) => {
+            pending.clear();
+            *cached_vault = None;
+            *handles = new_handles;
+            BackfillControl::Reset
+        }
+        BackfillMsg::Shutdown => BackfillControl::Shutdown,
+    }
+}
+
 fn run_backfill_loop(
     app: AppHandle,
     mut handles: SharedVaultHandles,
+    recording: Arc<RecordingManager>,
     rx: Receiver<BackfillMsg>,
 ) {
     let mut cached_vault: Option<Vault> = None;
+    let mut pending: HashMap<String, PendingBackfillEntry> = HashMap::new();
 
     loop {
-        let first = match rx.recv() {
-            Ok(msg) => msg,
-            Err(_) => break,
+        let next_deadline = pending.values().map(|entry| entry.deadline).min();
+        let recv_res = match next_deadline {
+            None => match rx.recv() {
+                Ok(msg) => Ok(msg),
+                Err(_) => break,
+            },
+            Some(earliest) => {
+                let now = Instant::now();
+                if earliest <= now {
+                    Err(RecvTimeoutError::Timeout)
+                } else {
+                    rx.recv_timeout(earliest - now)
+                }
+            }
         };
 
-        let mut batch: Vec<(String, String)> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
         let mut should_exit = false;
-
-        match first {
-            BackfillMsg::Shutdown => break,
-            BackfillMsg::Reset(new_handles) => {
-                cached_vault = None;
-                handles = new_handles;
-                continue;
-            }
-            BackfillMsg::Enqueue { note_id, note_path } => {
-                if seen.insert(note_id.clone()) {
-                    batch.push((note_id, note_path));
+        match recv_res {
+            Ok(msg) => {
+                if matches!(
+                    apply_backfill_msg(msg, &mut pending, &mut cached_vault, &mut handles),
+                    BackfillControl::Shutdown
+                ) {
+                    should_exit = true;
                 }
             }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
 
-        // 200ms 微批聚合并去重，降低高频连续速记时的事件与 SQLite 抖动
-        let deadline = Instant::now() + BACKFILL_COALESCE_WINDOW;
-        while batch.len() < BACKFILL_MAX_BATCH {
-            let now = Instant::now();
-            if now >= deadline {
-                break;
-            }
-            match rx.recv_timeout(deadline - now) {
-                Ok(BackfillMsg::Enqueue { note_id, note_path }) => {
-                    if seen.insert(note_id.clone()) {
-                        batch.push((note_id, note_path));
-                    }
-                }
-                Ok(BackfillMsg::Reset(new_handles)) => {
-                    cached_vault = None;
-                    handles = new_handles;
-                    batch.clear();
-                    break;
-                }
-                Ok(BackfillMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+        if !should_exit {
+            while let Ok(msg) = rx.try_recv() {
+                if matches!(
+                    apply_backfill_msg(msg, &mut pending, &mut cached_vault, &mut handles),
+                    BackfillControl::Shutdown
+                ) {
                     should_exit = true;
                     break;
                 }
-                Err(RecvTimeoutError::Timeout) => break,
             }
         }
 
-        if !batch.is_empty() {
-            if cached_vault.is_none() {
-                match handles.open_vault() {
-                    Ok(v) => cached_vault = Some(v),
-                    Err(err) => {
-                        eprintln!("[mote-desktop] 回填 worker 打开共享 Vault 失败: {}", err);
-                        if should_exit {
-                            break;
-                        }
-                        continue;
+        if should_exit {
+            break;
+        }
+
+        let batch = take_ready_backfill_batch(
+            &mut pending,
+            Instant::now(),
+            recording.is_busy(),
+            BACKFILL_MAX_BATCH,
+        );
+        if batch.is_empty() {
+            continue;
+        }
+
+        if cached_vault.is_none() {
+            match handles.open_vault() {
+                Ok(v) => cached_vault = Some(v),
+                Err(err) => {
+                    eprintln!("[mote-desktop] 回填 worker 打开共享 Vault 失败: {}", err);
+                    continue;
+                }
+            }
+        }
+
+        let mut changed_paths = Vec::new();
+        let mut last_note_id: Option<String> = None;
+        let mut aborted_by_reset = false;
+
+        for (note_id, note_path) in batch {
+            // 每篇执行前快速检查控制消息：Shutdown 立刻退出不唤醒 ONNX，Reset 立刻丢弃旧库批次，
+            // 若该 note_id 刚被新编辑重新入队则让位给最新防抖条目
+            while let Ok(msg) = rx.try_recv() {
+                match apply_backfill_msg(msg, &mut pending, &mut cached_vault, &mut handles) {
+                    BackfillControl::Continue => {}
+                    BackfillControl::Reset => {
+                        aborted_by_reset = true;
+                        break;
+                    }
+                    BackfillControl::Shutdown => {
+                        should_exit = true;
+                        break;
                     }
                 }
             }
+            if should_exit || aborted_by_reset {
+                break;
+            }
+            if pending.contains_key(&note_id) {
+                continue;
+            }
 
-            if let Some(vault) = cached_vault.as_ref() {
-                let mut changed_paths = Vec::new();
-                let mut last_note_id: Option<String> = None;
+            let Some(vault) = cached_vault.as_ref() else {
+                break;
+            };
 
-                for (note_id, note_path) in batch {
-                    match vault.backfill_note_embedding(&note_id) {
-                        Ok(true) => {
-                            changed_paths.push(note_path);
-                            last_note_id = Some(note_id);
-                        }
-                        Ok(false) => {}
-                        Err(err) => {
-                            eprintln!(
-                                "[mote-desktop] 后台补算笔记 {} 向量失败: {}",
-                                note_id, err
-                            );
-                        }
+            match vault.backfill_note_embedding_detailed(&note_id) {
+                Ok(outcome) => {
+                    if outcome.metadata_changed {
+                        changed_paths.push(note_path);
+                        last_note_id = Some(note_id);
                     }
                 }
-
-                if !changed_paths.is_empty() {
-                    let single_id = if changed_paths.len() == 1 {
-                        last_note_id.as_deref()
-                    } else {
-                        None
-                    };
-                    emit_vault_changed(&app, changed_paths, single_id);
+                Err(err) => {
+                    eprintln!(
+                        "[mote-desktop] 后台补算笔记 {} 向量失败: {}",
+                        note_id, err
+                    );
                 }
             }
+        }
+
+        if !should_exit && !aborted_by_reset && !changed_paths.is_empty() {
+            let single_id = if changed_paths.len() == 1 {
+                last_note_id.as_deref()
+            } else {
+                None
+            };
+            emit_vault_changed(&app, changed_paths, single_id);
         }
 
         if should_exit {
@@ -631,6 +781,10 @@ impl AppState {
 
     pub fn enqueue_embedding_backfill(&self, note_id: String, note_path: String) {
         self.backfill_worker.enqueue(note_id, note_path);
+    }
+
+    pub fn enqueue_embedding_backfill_urgent(&self, note_id: String, note_path: String) {
+        self.backfill_worker.enqueue_urgent(note_id, note_path);
     }
 
     pub fn asr_manager(&self) -> Result<Arc<LocalAsrManager>, String> {
@@ -1098,5 +1252,109 @@ mod tests {
             AsrPreset::Disabled,
             1.0
         ));
+    }
+
+    #[test]
+    fn backfill_scheduler_trailing_debounce_and_urgent_tightening() {
+        let mut pending = HashMap::new();
+        let t0 = Instant::now();
+
+        // 1. 普通编辑：推后到 t0 + 4s
+        schedule_backfill_entry(
+            &mut pending,
+            "note-a".into(),
+            "/tmp/note-a.md".into(),
+            false,
+            t0,
+        );
+        assert_eq!(pending["note-a"].deadline, t0 + BACKFILL_NORMAL_DEBOUNCE);
+        assert!(!pending["note-a"].urgent);
+
+        // 2. 连续打字 2s 后再保存：deadline 推后至 t0 + 6s（持续静默防抖）
+        let t1 = t0 + Duration::from_secs(2);
+        schedule_backfill_entry(
+            &mut pending,
+            "note-a".into(),
+            "/tmp/note-a.md".into(),
+            false,
+            t1,
+        );
+        assert_eq!(pending["note-a"].deadline, t1 + BACKFILL_NORMAL_DEBOUNCE);
+        assert!(!pending["note-a"].urgent);
+
+        // 3. 关弹窗 urgent=true：收紧至 min(existing, t2 + 500ms)
+        let t2 = t0 + Duration::from_secs(3);
+        schedule_backfill_entry(
+            &mut pending,
+            "note-a".into(),
+            "/tmp/note-a.md".into(),
+            true,
+            t2,
+        );
+        assert_eq!(pending["note-a"].deadline, t2 + BACKFILL_URGENT_DEBOUNCE);
+        assert!(pending["note-a"].urgent);
+
+        // 4. 若已有 deadline 比新 urgent+500ms 更近，保留更近 deadline
+        let t3 = t2 + Duration::from_millis(200);
+        schedule_backfill_entry(
+            &mut pending,
+            "note-a".into(),
+            "/tmp/note-a.md".into(),
+            true,
+            t3,
+        );
+        assert_eq!(pending["note-a"].deadline, t2 + BACKFILL_URGENT_DEBOUNCE);
+
+        // 5. 若 urgent 等待期间用户再次普通打字，推后至 t4 + 4s 并取消 urgent，防打字期抢跑 ONNX
+        let t4 = t2 + Duration::from_millis(300);
+        schedule_backfill_entry(
+            &mut pending,
+            "note-a".into(),
+            "/tmp/note-a.md".into(),
+            false,
+            t4,
+        );
+        assert_eq!(pending["note-a"].deadline, t4 + BACKFILL_NORMAL_DEBOUNCE);
+        assert!(!pending["note-a"].urgent);
+    }
+
+    #[test]
+    fn backfill_scheduler_defers_non_urgent_while_recording() {
+        let mut pending = HashMap::new();
+        let t0 = Instant::now();
+
+        schedule_backfill_entry(
+            &mut pending,
+            "normal".into(),
+            "/tmp/normal.md".into(),
+            false,
+            t0,
+        );
+        schedule_backfill_entry(
+            &mut pending,
+            "urgent".into(),
+            "/tmp/urgent.md".into(),
+            true,
+            t0,
+        );
+
+        // 录音活跃期到 5s 时两者均已到期：非紧急延后 2s，紧急条目立刻就绪
+        let t_check = t0 + Duration::from_secs(5);
+        let ready = take_ready_backfill_batch(&mut pending, t_check, true, BACKFILL_MAX_BATCH);
+        assert_eq!(ready, vec![("urgent".to_string(), "/tmp/urgent.md".to_string())]);
+        assert!(pending.contains_key("normal"));
+        assert_eq!(
+            pending["normal"].deadline,
+            t_check + BACKFILL_RECORDING_DEFER
+        );
+
+        // 录音结束且经过 2s 后，非紧急条目正常弹出
+        let t_after = t_check + BACKFILL_RECORDING_DEFER;
+        let ready_after = take_ready_backfill_batch(&mut pending, t_after, false, BACKFILL_MAX_BATCH);
+        assert_eq!(
+            ready_after,
+            vec![("normal".to_string(), "/tmp/normal.md".to_string())]
+        );
+        assert!(pending.is_empty());
     }
 }

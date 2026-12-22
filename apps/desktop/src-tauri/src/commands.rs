@@ -480,11 +480,14 @@ pub async fn merge_notes(
     ensure_not_recording_note(&state, &source_id)?;
     ensure_not_recording_note(&state, &target_id)?;
     let history = state.history.clone();
-    let note = run_with_runtime(&state, move |rt| {
+    let (note, needs_async_embed) = run_with_runtime(&state, move |rt| {
         let prev = rt.vault.get_note(&target_id).ok();
         let before_title = prev.as_ref().map(|n| n.meta.title.clone()).unwrap_or_default();
         let before_body = prev.as_ref().map(|n| n.body.clone()).unwrap_or_default();
-        let merged = rt.vault.merge_notes(&target_id, &source_id).map_err(map_err)?;
+        let (merged, needs_embed) = rt
+            .vault
+            .merge_notes_fast(&target_id, &source_id)
+            .map_err(map_err)?;
         let vault_path = rt.vault_path.clone();
         history.close_session(vault_path.clone(), merged.meta.id.clone());
         history.record(
@@ -502,14 +505,14 @@ pub async fn merge_notes(
                 timestamp: None,
             },
         );
-        Ok(merged)
+        Ok((merged, needs_embed))
     })
     .await?;
-    emit_vault_changed(
-        &app,
-        vec![note.path.to_string_lossy().to_string()],
-        Some(&note.meta.id),
-    );
+    let note_path_str = note.path.to_string_lossy().to_string();
+    emit_vault_changed(&app, vec![note_path_str.clone()], Some(&note.meta.id));
+    if needs_async_embed {
+        state.enqueue_embedding_backfill_urgent(note.meta.id.clone(), note_path_str);
+    }
     Ok(note)
 }
 
@@ -522,13 +525,13 @@ pub async fn split_note(
     second_body: String,
 ) -> Result<(Note, Note), String> {
     let history = state.history.clone();
-    let pair = run_with_runtime(&state, move |rt| {
+    let (pair, needs_async_embed) = run_with_runtime(&state, move |rt| {
         let prev = rt.vault.get_note(&id).ok();
         let before_title = prev.as_ref().map(|n| n.meta.title.clone()).unwrap_or_default();
         let before_body = prev.as_ref().map(|n| n.body.clone()).unwrap_or_default();
-        let (first, second) = rt
+        let (first, second, needs_embed) = rt
             .vault
-            .split_note(&id, first_body, second_body)
+            .split_note_fast(&id, first_body, second_body)
             .map_err(map_err)?;
         let vault_path = rt.vault_path.clone();
         history.close_session(vault_path.clone(), first.meta.id.clone());
@@ -562,17 +565,20 @@ pub async fn split_note(
                 timestamp: None,
             },
         );
-        Ok((first, second))
+        Ok(((first, second), needs_embed))
     })
     .await?;
+    let first_path_str = pair.0.path.to_string_lossy().to_string();
+    let second_path_str = pair.1.path.to_string_lossy().to_string();
     emit_vault_changed(
         &app,
-        vec![
-            pair.0.path.to_string_lossy().to_string(),
-            pair.1.path.to_string_lossy().to_string(),
-        ],
+        vec![first_path_str.clone(), second_path_str.clone()],
         Some(&pair.1.meta.id),
     );
+    if needs_async_embed {
+        state.enqueue_embedding_backfill_urgent(pair.0.meta.id.clone(), first_path_str);
+        state.enqueue_embedding_backfill_urgent(pair.1.meta.id.clone(), second_path_str);
+    }
     Ok(pair)
 }
 
@@ -1278,13 +1284,14 @@ pub async fn create_note(
     emit_vault_changed(&app, vec![note_path_str.clone()], Some(&note.meta.id));
 
     if needs_async_embed {
-        // 投递给常驻后台 Embedding 回填 worker（长持连接 + 200ms 微批合入），不再每篇新建 SQLite 连接
-        state.enqueue_embedding_backfill(note.meta.id.clone(), note_path_str);
+        // 新建笔记按紧急收敛入队（500ms），保障新建后立刻可被语义检索与归类命中
+        state.enqueue_embedding_backfill_urgent(note.meta.id.clone(), note_path_str);
     }
 
     Ok(note)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn update_note_content(
     app: AppHandle,
@@ -1294,6 +1301,7 @@ pub async fn update_note_content(
     title: Option<String>,
     expected_version: Option<u64>,
     revision_source: Option<String>,
+    urgent: Option<bool>,
 ) -> Result<Note, String> {
     let rev_source = match revision_source
         .as_deref()
@@ -1308,13 +1316,13 @@ pub async fn update_note_content(
     };
 
     let history = state.history.clone();
-    let note = run_with_runtime(&state, move |rt| {
+    let (note, needs_async_embed) = run_with_runtime(&state, move |rt| {
         let prev = rt.vault.get_note(&id).ok();
         let before_title = prev.as_ref().map(|n| n.meta.title.clone()).unwrap_or_default();
         let before_body = prev.as_ref().map(|n| n.body.clone()).unwrap_or_default();
-        let updated = rt
+        let (updated, needs_embed) = rt
             .vault
-            .update_note_content(&id, body, title, expected_version)
+            .update_note_content_fast(&id, body, title, expected_version)
             .map_err(map_err)?;
         history.record(
             rt.vault_path.clone(),
@@ -1331,15 +1339,21 @@ pub async fn update_note_content(
                 timestamp: None,
             },
         );
-        Ok::<_, String>(updated)
+        Ok::<_, String>((updated, needs_embed))
     })
     .await?;
 
-    emit_vault_changed(
-        &app,
-        vec![note.path.to_string_lossy().to_string()],
-        Some(&note.meta.id),
-    );
+    let note_path_str = note.path.to_string_lossy().to_string();
+    emit_vault_changed(&app, vec![note_path_str.clone()], Some(&note.meta.id));
+
+    if needs_async_embed {
+        if urgent.unwrap_or(false) {
+            state.enqueue_embedding_backfill_urgent(note.meta.id.clone(), note_path_str);
+        } else {
+            state.enqueue_embedding_backfill(note.meta.id.clone(), note_path_str);
+        }
+    }
+
     Ok(note)
 }
 
@@ -1421,13 +1435,13 @@ pub async fn restore_note_revision(
     let note_id_write = note_id.clone();
     let history = state.history.clone();
     let detail_updated_at = detail.summary.updated_at.clone();
-    let updated = run_with_runtime(&state, move |rt| {
+    let (updated, needs_async_embed) = run_with_runtime(&state, move |rt| {
         let prev = rt.vault.get_note(&note_id_write).map_err(map_err)?;
         let before_title = prev.meta.title.clone();
         let before_body = prev.body.clone();
-        let next = rt
+        let (next, needs_embed) = rt
             .vault
-            .update_note_content(&note_id_write, target_body, target_title_opt, None)
+            .update_note_content_fast(&note_id_write, target_body, target_title_opt, None)
             .map_err(map_err)?;
         history.record(
             rt.vault_path.clone(),
@@ -1444,15 +1458,15 @@ pub async fn restore_note_revision(
                 timestamp: None,
             },
         );
-        Ok::<_, String>(next)
+        Ok::<_, String>((next, needs_embed))
     })
     .await?;
 
-    emit_vault_changed(
-        &app,
-        vec![updated.path.to_string_lossy().to_string()],
-        Some(&updated.meta.id),
-    );
+    let updated_path_str = updated.path.to_string_lossy().to_string();
+    emit_vault_changed(&app, vec![updated_path_str.clone()], Some(&updated.meta.id));
+    if needs_async_embed {
+        state.enqueue_embedding_backfill_urgent(updated.meta.id.clone(), updated_path_str);
+    }
     Ok(updated)
 }
 
@@ -2086,13 +2100,15 @@ pub async fn restore_note(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Note, String> {
-    let note =
-        run_with_runtime(&state, move |rt| rt.vault.restore_note(&id).map_err(map_err)).await?;
-    emit_vault_changed(
-        &app,
-        vec![note.path.to_string_lossy().to_string()],
-        Some(&note.meta.id),
-    );
+    let (note, needs_async_embed) = run_with_runtime(&state, move |rt| {
+        rt.vault.restore_note_fast(&id).map_err(map_err)
+    })
+    .await?;
+    let note_path_str = note.path.to_string_lossy().to_string();
+    emit_vault_changed(&app, vec![note_path_str.clone()], Some(&note.meta.id));
+    if needs_async_embed {
+        state.enqueue_embedding_backfill_urgent(note.meta.id.clone(), note_path_str);
+    }
     Ok(note)
 }
 
@@ -2125,9 +2141,36 @@ pub async fn restore_notes_batch(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<usize, String> {
-    let count =
-        run_with_runtime(&state, move |rt| rt.vault.restore_notes(&ids).map_err(map_err)).await?;
+    let (count, pending_backfill) = run_with_runtime(&state, move |rt| {
+        let mut restored = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        let mut to_backfill: Vec<(String, String)> = Vec::new();
+        for raw_id in ids {
+            let id = raw_id.trim();
+            if id.is_empty() || !seen.insert(id.to_string()) {
+                continue;
+            }
+            match rt.vault.restore_note_fast(id) {
+                Ok((note, needs_embed)) => {
+                    restored += 1;
+                    if needs_embed {
+                        to_backfill.push((
+                            note.meta.id.clone(),
+                            note.path.to_string_lossy().to_string(),
+                        ));
+                    }
+                }
+                Err(mote_core::MoteError::TrashNotFound(_)) => continue,
+                Err(err) => return Err(map_err(err)),
+            }
+        }
+        Ok((restored, to_backfill))
+    })
+    .await?;
     emit_vault_changed(&app, Vec::new(), None);
+    for (note_id, note_path) in pending_backfill {
+        state.enqueue_embedding_backfill_urgent(note_id, note_path);
+    }
     Ok(count)
 }
 
@@ -2552,6 +2595,7 @@ pub async fn download_model(
     state: State<'_, AppState>,
     preset: EmbeddingPreset,
     hf_endpoint: Option<String>,
+    force: Option<bool>,
 ) -> Result<ModelPresetsSnapshot, String> {
     let (_vault_path, mut config) = state.snapshot_vault_and_config()?;
     if let Some(ep) = hf_endpoint {
@@ -2566,9 +2610,12 @@ pub async fn download_model(
     let app_for_progress = app.clone();
     let preset_for_dl = preset.clone();
     let cfg_for_dl = config.clone();
+    let force_download = force.unwrap_or(false);
 
     let downloaded_info = tauri::async_runtime::spawn_blocking(move || {
         let manager = LocalModelManager::from_config(&cfg_for_dl);
+        let (_hw, check) = manager.hardware_check_for_preset(&preset_for_dl);
+        validate_preset_download_gate(&check, force_download)?;
         manager
             .download_preset_with_progress(&preset_for_dl, |progress| {
                 let _ = app_for_progress.emit("model-download-progress", &progress);
@@ -2840,6 +2887,7 @@ pub async fn download_reranker_preset(
     state: State<'_, AppState>,
     preset: RerankerPreset,
     hf_endpoint: Option<String>,
+    force: Option<bool>,
 ) -> Result<RerankerPresetsSnapshot, String> {
     if !matches!(
         preset,
@@ -2860,8 +2908,11 @@ pub async fn download_reranker_preset(
 
     let app_for_progress = app.clone();
     let cfg_for_dl = config.clone();
+    let force_download = force.unwrap_or(false);
     let dl_result = tauri::async_runtime::spawn_blocking(move || {
         let manager = LocalRerankerManager::from_config(&cfg_for_dl);
+        let (_hw, check) = manager.hardware_check_for_preset(preset);
+        validate_preset_download_gate(&check, force_download)?;
         let res = manager.download_preset_with_progress(preset, |progress| {
             let _ = app_for_progress.emit("reranker-download-progress", &progress);
         });
@@ -3045,7 +3096,7 @@ impl Drop for TempFileGuard {
 }
 
 fn validate_preset_download_gate(
-    check: &mote_core::local_asr::AsrHardwareCheck,
+    check: &mote_core::hardware::ModelHardwareCheck,
     force: bool,
 ) -> Result<(), String> {
     if check.level == "blocked" || !check.can_download {
@@ -3056,7 +3107,7 @@ fn validate_preset_download_gate(
         };
         return Err(format!("当前设备不满足该模型运行条件，已阻止下载（{}）", detail));
     }
-    if check.requires_confirmation && !force {
+    if !force && (check.level == "caution" || check.requires_confirmation) {
         let detail = if check.reasons.is_empty() {
             check.headline.clone()
         } else {
@@ -3340,18 +3391,18 @@ pub async fn stop_card_recording(
         .map_err(|e| format!("停止录音任务异常: {}", e))??;
 
     let rec_for_attach = rec_meta.clone();
-    let note = run_with_runtime(&state, move |rt| {
+    let (note, needs_async_embed) = run_with_runtime(&state, move |rt| {
         rt.vault
-            .attach_recording(&note_id, rec_for_attach)
+            .attach_recording_fast(&note_id, rec_for_attach)
             .map_err(map_err)
     })
     .await?;
 
-    emit_vault_changed(
-        &app,
-        vec![note.path.to_string_lossy().to_string()],
-        Some(&note.meta.id),
-    );
+    let note_path_str = note.path.to_string_lossy().to_string();
+    emit_vault_changed(&app, vec![note_path_str.clone()], Some(&note.meta.id));
+    if needs_async_embed {
+        state.enqueue_embedding_backfill_urgent(note.meta.id.clone(), note_path_str);
+    }
 
     Ok(StopRecordingResult {
         note,
@@ -3406,18 +3457,18 @@ pub async fn delete_note_recording(
     // 主动取消可能正在后台进行的重转任务，防止删后回写孤儿逐字稿
     state.cancel_retranscribe(&format!("{}:{}", note_id, recording_id));
 
-    let note = run_with_runtime(&state, move |rt| {
+    let (note, needs_async_embed) = run_with_runtime(&state, move |rt| {
         rt.vault
-            .delete_recording(&note_id, &recording_id)
+            .delete_recording_fast(&note_id, &recording_id)
             .map_err(map_err)
     })
     .await?;
 
-    emit_vault_changed(
-        &app,
-        vec![note.path.to_string_lossy().to_string()],
-        Some(&note.meta.id),
-    );
+    let note_path_str = note.path.to_string_lossy().to_string();
+    emit_vault_changed(&app, vec![note_path_str.clone()], Some(&note.meta.id));
+    if needs_async_embed {
+        state.enqueue_embedding_backfill_urgent(note.meta.id.clone(), note_path_str);
+    }
     Ok(note)
 }
 
@@ -3474,14 +3525,14 @@ pub async fn import_note_recording(
 
     let rec_for_attach = rec_meta.clone();
     let note_id_for_attach = note_id.clone();
-    let note = match run_with_runtime(&state, move |rt| {
+    let (note, needs_async_embed) = match run_with_runtime(&state, move |rt| {
         rt.vault
-            .attach_recording(&note_id_for_attach, rec_for_attach)
+            .attach_recording_fast(&note_id_for_attach, rec_for_attach)
             .map_err(map_err)
     })
     .await
     {
-        Ok(note) => note,
+        Ok(res) => res,
         Err(err) => {
             // 挂载失败（如笔记并发被移入回收站或删除）立即清理已落盘的音频与逐字稿，防止孤儿文件残留
             let orphan_audio = audio_abs_path.clone();
@@ -3495,11 +3546,11 @@ pub async fn import_note_recording(
         }
     };
 
-    emit_vault_changed(
-        &app,
-        vec![note.path.to_string_lossy().to_string()],
-        Some(&note.meta.id),
-    );
+    let note_path_str = note.path.to_string_lossy().to_string();
+    emit_vault_changed(&app, vec![note_path_str.clone()], Some(&note.meta.id));
+    if needs_async_embed {
+        state.enqueue_embedding_backfill_urgent(note.meta.id.clone(), note_path_str);
+    }
 
     Ok(ImportRecordingResult {
         note,
@@ -3744,17 +3795,20 @@ pub async fn retranscribe_note_recording(
     let rec_id_write = resolved_recording_id.clone();
     let segs_for_write = segments.clone();
     let cancel_for_write = Arc::clone(&cancel_flag);
-    let (recording, raw_markdown) = run_with_runtime(&state, move |rt| {
+    let (recording, raw_markdown, needs_async_embed) = run_with_runtime(&state, move |rt| {
         if cancel_for_write.load(Ordering::Acquire) {
             return Err(mote_core::local_asr::TRANSCRIBE_CANCELLED_MARKER.to_string());
         }
         rt.vault
-            .replace_recording_transcript(&note_id_write, &rec_id_write, &segs_for_write)
+            .replace_recording_transcript_fast(&note_id_write, &rec_id_write, &segs_for_write)
             .map_err(map_err)
     })
     .await?;
 
-    emit_vault_changed(&app, vec![note_path], Some(&note_id));
+    emit_vault_changed(&app, vec![note_path.clone()], Some(&note_id));
+    if needs_async_embed {
+        state.enqueue_embedding_backfill_urgent(note_id.clone(), note_path);
+    }
 
     Ok(TranscriptResponse {
         recording,
@@ -4166,13 +4220,14 @@ pub async fn generate_meeting_summary(
     let draft_for_snapshot = summary_md.clone();
     let history = state.history.clone();
 
-    let (written_vault_path, updated_note) = run_with_runtime(&state, move |rt| {
+    let (written_vault_path, updated_note, needs_async_embed) = run_with_runtime(&state, move |rt| {
         let latest = rt.vault.get_note(&note_id_write).map_err(map_err)?;
         let before_title = latest.meta.title.clone();
         let before_body = latest.body.clone();
         let merged_body = apply_summary_to_body(&latest.body, &summary_md, mode);
-        rt.vault
-            .update_note_content(&note_id_write, merged_body, None, None)
+        let (_, needs_embed) = rt
+            .vault
+            .update_note_content_fast(&note_id_write, merged_body, None, None)
             .map_err(map_err)?;
         let updated = rt
             .vault
@@ -4194,9 +4249,16 @@ pub async fn generate_meeting_summary(
                 timestamp: None,
             },
         );
-        Ok::<_, String>((written_vault, updated))
+        Ok::<_, String>((written_vault, updated, needs_embed))
     })
     .await?;
+
+    if needs_async_embed {
+        state.enqueue_embedding_backfill_urgent(
+            updated_note.meta.id.clone(),
+            updated_note.path.to_string_lossy().to_string(),
+        );
+    }
 
     // 3.5 静默留存 AI 初稿快照，供后续导出 Word 时做稳健的差异自学习（策略 B）
     let snap_vault = written_vault_path;
@@ -4587,7 +4649,8 @@ pub async fn adopt_note_question_insights(
     let history = state.history.clone();
     let note_id_write = note_id.clone();
 
-    let (updated_note, updated_insights, applied_count) = run_with_runtime(&state, move |rt| {
+    let (updated_note, updated_insights, applied_count, needs_async_embed) =
+        run_with_runtime(&state, move |rt| {
         let mut cached = insights::load_question_insights(&rt.vault_path, &note_id_write)
             .map_err(map_err)?
             .ok_or_else(|| "未找到该文档的疑问联想记录，请重新分析".to_string())?;
@@ -4616,10 +4679,10 @@ pub async fn adopt_note_question_insights(
             item.decision = InsightDecision::Accepted;
         }
 
-        let final_note = if applied_count > 0 && working_body != before_body {
-            let saved = rt
+        let (final_note, needs_embed) = if applied_count > 0 && working_body != before_body {
+            let (saved, async_embed) = rt
                 .vault
-                .update_note_content(&note_id_write, working_body, None, None)
+                .update_note_content_fast(&note_id_write, working_body, None, None)
                 .map_err(map_err)?;
             history.record(
                 rt.vault_path.clone(),
@@ -4636,9 +4699,9 @@ pub async fn adopt_note_question_insights(
                     timestamp: None,
                 },
             );
-            saved
+            (saved, async_embed)
         } else {
-            latest
+            (latest, false)
         };
 
         // 同步刷新缓存内容哈希，避免采纳自身修改导致缓存立即显示过期
@@ -4646,16 +4709,20 @@ pub async fn adopt_note_question_insights(
             compute_insights_content_hash(&final_note.meta.title, &final_note.body);
         insights::save_question_insights(&rt.vault_path, &cached).map_err(map_err)?;
 
-        Ok::<_, String>((final_note, cached, applied_count))
+        Ok::<_, String>((final_note, cached, applied_count, needs_embed))
     })
     .await?;
 
     if applied_count > 0 {
+        let updated_path_str = updated_note.path.to_string_lossy().to_string();
         emit_vault_changed(
             &app,
-            vec![updated_note.path.to_string_lossy().to_string()],
+            vec![updated_path_str.clone()],
             Some(&updated_note.meta.id),
         );
+        if needs_async_embed {
+            state.enqueue_embedding_backfill_urgent(updated_note.meta.id.clone(), updated_path_str);
+        }
     }
 
     Ok(AdoptQuestionInsightsResult {
@@ -4756,33 +4823,55 @@ mod tests {
 
     #[test]
     fn validate_preset_download_gate_enforces_blocked_and_caution() {
-        use mote_core::local_asr::AsrHardwareCheck;
+        use mote_core::hardware::ModelHardwareCheck;
 
-        let blocked = AsrHardwareCheck {
+        let blocked = ModelHardwareCheck {
             level: "blocked".into(),
+            block_reason: "disk".into(),
             can_download: false,
             requires_confirmation: false,
+            estimated_peak_mb: 2200,
+            is_default_pick: false,
             headline: "空间不足".into(),
             reasons: vec!["可用磁盘空间不足 2.5 GB".into()],
         };
         assert!(validate_preset_download_gate(&blocked, false).is_err());
         assert!(validate_preset_download_gate(&blocked, true).is_err());
 
-        let caution = AsrHardwareCheck {
+        let caution = ModelHardwareCheck {
             level: "caution".into(),
+            block_reason: "ok".into(),
             can_download: true,
             requires_confirmation: true,
-            headline: "谨慎运行".into(),
-            reasons: vec!["内存 8 GB 可能较慢".into()],
+            estimated_peak_mb: 1800,
+            is_default_pick: false,
+            headline: "内存偏紧".into(),
+            reasons: vec!["内存 16 GB 运行大模型较紧张".into()],
         };
         assert!(validate_preset_download_gate(&caution, false).is_err());
         assert!(validate_preset_download_gate(&caution, true).is_ok());
 
-        let recommended = AsrHardwareCheck {
-            level: "recommended".into(),
+        let caution_by_level_only = ModelHardwareCheck {
+            level: "caution".into(),
+            block_reason: "ok".into(),
             can_download: true,
             requires_confirmation: false,
-            headline: "推荐运行".into(),
+            estimated_peak_mb: 1000,
+            is_default_pick: false,
+            headline: "内存偏紧".into(),
+            reasons: vec![],
+        };
+        assert!(validate_preset_download_gate(&caution_by_level_only, false).is_err());
+        assert!(validate_preset_download_gate(&caution_by_level_only, true).is_ok());
+
+        let recommended = ModelHardwareCheck {
+            level: "recommended".into(),
+            block_reason: "ok".into(),
+            can_download: true,
+            requires_confirmation: false,
+            estimated_peak_mb: 550,
+            is_default_pick: true,
+            headline: "流畅运行".into(),
             reasons: vec![],
         };
         assert!(validate_preset_download_gate(&recommended, false).is_ok());

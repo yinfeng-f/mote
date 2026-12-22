@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Local};
@@ -14,11 +14,15 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use crate::chunker::{
-    build_parent_child_chunks, extract_relevant_context, slice_chars,
-    LONG_NOTE_CHUNK_THRESHOLD_CHARS,
+    build_body_region_chunks, build_transcript_region_chunks, compute_doc_embed_input_hash,
+    extract_relevant_context, format_chunk_embed_text, inspect_body_regions, slice_chars,
+    NoteChunkSpec, LONG_NOTE_CHUNK_THRESHOLD_CHARS, REGION_NOTES, REGION_SUMMARY,
+    REGION_TRANSCRIPT,
 };
 use crate::config::GlobalConfig;
-use crate::embedder::{cosine_similarity, dot_product, l2_normalize, Embedder, LocalLexicalEmbedder};
+use crate::embedder::{
+    cosine_similarity, decode_vector_le, dot_product, l2_normalize, Embedder, LocalLexicalEmbedder,
+};
 use crate::error::{MoteError, Result};
 use crate::frontmatter::{
     fallback_meta_from_raw, generate_note_id, parse_note_file, serialize_note_file,
@@ -152,6 +156,34 @@ struct AuditUndoSnapshot {
     /// 合并/规范化前的置顶流列表快照，用于撤销时同步恢复 `GlobalConfig.pinned_streams`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     old_pinned_streams: Option<Vec<String>>,
+}
+
+/// 单篇笔记后台异步补算向量与分区子块的详细结果：
+/// - `updated_vectors`: 整篇向量或任意分区子块是否真实发生了写入或清理；
+/// - `metadata_changed`: 自动归类是否真实修改并落盘了 `topics`（供桌面端精准决定是否发出 `vault-changed`，避免纯向量回填引发前端卡片无谓重刷）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbeddingBackfillOutcome {
+    pub updated_vectors: bool,
+    pub metadata_changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TranscriptStatSummary {
+    /// 基于逐字稿文件元数据（rel_path + len + mtime_nanos + inode）计算的轻量指纹（无有效文件时为空串）
+    fingerprint: String,
+    /// 所有存在的逐字稿文件总字节数
+    total_bytes: u64,
+    /// 是否存在任意非空逐字稿文件
+    has_files: bool,
+}
+
+enum PendingRegionAction {
+    Clear,
+    ClearAndRecordFp(String),
+    Upsert {
+        items: Vec<ChunkInsertItem>,
+        fingerprint: String,
+    },
 }
 
 pub struct Vault {
@@ -744,13 +776,17 @@ impl Vault {
     }
 
     /// 零阻塞快速新建（供桌面端调用）：
-    /// - 当 `embedder.is_remote()` 为真时，跳过同步远端 HTTP Embedding，先落盘 Markdown + FTS5 并返回 `(note, true)` 指示后台异步补算；
-    /// - 本地模型直接同步完成一算两用并返回 `(note, false)`。
+    /// - 当 `embedder.is_remote() || embedder.is_dense_semantic()` 为真时，跳过同步向量计算，先落盘 Markdown + FTS5 并返回 `(note, true)` 指示后台异步补算；
+    /// - 轻量词项模型直接同步完成一算两用并返回 `(note, false)`。
     pub fn create_note_fast(&self, input: CreateNoteInput) -> Result<(Note, bool)> {
         self.create_note_inner(input, true)
     }
 
-    fn create_note_inner(&self, input: CreateNoteInput, allow_async_remote: bool) -> Result<(Note, bool)> {
+    fn create_note_inner(
+        &self,
+        input: CreateNoteInput,
+        allow_async_embedding: bool,
+    ) -> Result<(Note, bool)> {
         let now = Local::now();
         let mut id = generate_note_id(now);
         while self.note_path(&id).exists() || self.trash_path(&id).exists() {
@@ -778,7 +814,8 @@ impl Vault {
 
         let note_kind = infer_note_kind(&title, &input.body, &analysis, false);
 
-        let skip_embedding = allow_async_remote && self.embedder.is_remote();
+        let skip_embedding = allow_async_embedding
+            && (self.embedder.is_remote() || self.embedder.is_dense_semantic());
 
         // 一算两用：先按与 build_embed_text 一致的文本（不含 topics、不含占位自动标题）最多计算 1 次向量
         let note_vec: Option<Vec<f32>> = if skip_embedding {
@@ -885,10 +922,19 @@ impl Vault {
             &hash,
             false,
             self.embedder.as_ref(),
-            note_vec,
-            skip_embedding,
+            None,
+            true,
         )?;
         if !skip_embedding {
+            if let Some(vec) = note_vec {
+                let doc_hash = self.compute_note_doc_embed_hash(&meta, &input.body, "");
+                self.index.upsert_note_embedding_with_hash(
+                    &meta.id,
+                    self.embedder.model_id(),
+                    &vec,
+                    &doc_hash,
+                )?;
+            }
             self.sync_note_chunks_for_active(&meta, &input.body, "")?;
         }
 
@@ -902,83 +948,320 @@ impl Vault {
         ))
     }
 
-    /// 后台异步补算单篇笔记向量（供远端 HTTP Embedding 延迟补算调用）：
-    /// 计算向量并写入 `note_embeddings` + `VectorMatrixCache`；若笔记未锁且尚无主题，再用新向量尝试本地语义归类。
+    /// 后台异步补算单篇笔记向量（兼容旧返回类型，内部委托 `backfill_note_embedding_detailed`）。
     pub fn backfill_note_embedding(&self, note_id: &str) -> Result<bool> {
+        let outcome = self.backfill_note_embedding_detailed(note_id)?;
+        Ok(outcome.updated_vectors || outcome.metadata_changed)
+    }
+
+    /// 后台异步补算单篇笔记整篇向量与三区局部 Diff 子块向量（带 `embed_hash` 短路、逐字稿 0 读盘指纹短路、版本防陈旧写回与精准 `metadata_changed` 标记）。
+    pub fn backfill_note_embedding_detailed(
+        &self,
+        note_id: &str,
+    ) -> Result<EmbeddingBackfillOutcome> {
         let note = self.get_note(note_id)?;
-        let transcript_text = self.collect_note_transcript_text(&note.meta);
-        let embed_text = build_embed_text(&note.meta, &note.body, &transcript_text);
-        if embed_text.trim().is_empty() {
-            return Ok(false);
-        }
-        let Some(vec) = self.embedder.try_embed_document(&embed_text) else {
-            return Ok(false);
+        let snap_version = note.meta.version;
+        let snap_body_hash = sha256_hex(&note.body);
+        let transcript_stat = self.compute_transcript_stat_summary(&note.meta);
+        let model_id = self.embedder.model_id();
+
+        let mut loaded_transcript: Option<String> = None;
+
+        // 1. 整篇向量 `embed_hash` 短路（决策 B1）：按当前模型有效窗口计算有效前缀哈希，一致时 0 推理跳过
+        let max_eff = self.doc_embed_effective_max_chars();
+        let body_saturates = Self::body_prefix_saturates_doc_window(&note.meta, &note.body, max_eff);
+        let doc_hash = if !transcript_stat.has_files || body_saturates {
+            self.compute_note_doc_embed_hash(&note.meta, &note.body, "")
+        } else {
+            let t = loaded_transcript
+                .get_or_insert_with(|| self.collect_note_transcript_text(&note.meta));
+            self.compute_note_doc_embed_hash(&note.meta, &note.body, t)
         };
 
-        self.index.update_note_embedding_only(
-            &note.meta.id,
-            self.embedder.model_id(),
-            &vec,
-            Local::now(),
-        )?;
-        // 若为长笔记，同步补算子块向量（短笔记 ≤1200 字直接跳过零开销）
-        self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
+        if doc_hash.is_empty() {
+            let _lock = self.lock_note(note_id);
+            let latest = match self.get_note(note_id) {
+                Ok(n) => n,
+                Err(MoteError::NoteNotFound(_)) => return Ok(EmbeddingBackfillOutcome::default()),
+                Err(e) => return Err(e),
+            };
+            if latest.meta.version != snap_version
+                || sha256_hex(&latest.body) != snap_body_hash
+                || self.compute_transcript_stat_summary(&latest.meta).fingerprint
+                    != transcript_stat.fingerprint
+            {
+                return Ok(EmbeddingBackfillOutcome::default());
+            }
+            let had_chunks = self.has_any_chunks_or_fingerprints(note_id, model_id)?;
+            if had_chunks {
+                self.index.delete_note_chunks(note_id)?;
+                self.index.delete_note_region_fingerprints(note_id)?;
+            }
+            return Ok(EmbeddingBackfillOutcome {
+                updated_vectors: had_chunks,
+                metadata_changed: false,
+            });
+        }
 
-        if self.auto_organize_enabled && !note.meta.topics_locked && note.meta.topics.is_empty() {
-            let taxonomy = self.load_taxonomy_cached()?;
-            let analysis = analyze_body(&note.body);
-            let inferred = self.infer_single_topic_local(
-                Some(&note.meta.id),
-                &note.meta.title,
-                &note.body,
-                &transcript_text,
-                &analysis,
-                &taxonomy,
-                &[],
-                Some(&vec),
-            );
-            if !inferred.is_empty() {
-                // 持单篇写锁重读最新文件，确保绝不覆盖用户并发编辑的正文
-                let _lock = self.lock_note(note_id);
-                let mut latest = self.get_note(note_id)?;
-                if !latest.meta.topics_locked && latest.meta.topics.is_empty() {
-                    let latest_tax = self.load_taxonomy_cached()?;
-                    let rejected: HashSet<&str> = latest_tax
-                        .note_rejected_topics
-                        .get(&latest.meta.id)
-                        .map(|v| v.iter().map(String::as_str).collect())
-                        .unwrap_or_default();
-                    let filtered: Vec<String> = inferred
-                        .into_iter()
-                        .filter(|t| !rejected.contains(t.as_str()))
-                        .take(1)
-                        .collect();
-                    if !filtered.is_empty() {
-                        let mut srcs = BTreeMap::new();
-                        for t in &filtered {
-                            srcs.insert(t.clone(), TopicSource::Ai);
-                        }
-                        latest.meta.topics = filtered;
-                        latest.meta.topic_sources = srcs;
-                        latest.meta.version += 1;
-                        let serialized = serialize_note_file(&latest.meta, &latest.body)?;
-                        let hash = sha256_hex(&serialized);
-                        write_atomic(&latest.path, serialized.as_bytes())?;
-                        self.register_suppressed_hash(&latest.path, &hash);
-                        self.index.update_notes_topics_batch(&[NoteTopicBatchUpdate {
-                            id: latest.meta.id.clone(),
-                            topics: latest.meta.topics.clone(),
-                            topic_sources: latest.meta.topic_sources.clone(),
-                            topics_locked: latest.meta.topics_locked,
-                            version: latest.meta.version,
-                            content_hash: hash,
-                        }])?;
+        let existing_doc_hash = self.index.get_note_embedding_hash(note_id, model_id)?;
+        let pending_doc_vec: Option<Vec<f32>> =
+            if existing_doc_hash.as_deref() == Some(doc_hash.as_str()) {
+                None
+            } else {
+                let embed_text = if !transcript_stat.has_files || body_saturates {
+                    build_embed_text(&note.meta, &note.body, "")
+                } else {
+                    let t = loaded_transcript
+                        .get_or_insert_with(|| self.collect_note_transcript_text(&note.meta));
+                    build_embed_text(&note.meta, &note.body, t)
+                };
+                if embed_text.trim().is_empty() {
+                    None
+                } else {
+                    self.embedder.try_embed_document(&embed_text)
+                }
+            };
+
+        // 2. 三区硬隔离 + 指纹短路 + 局部 Diff（全部 ONNX 推理在锁外执行）
+        let is_long_note = self.is_long_note_lazy(
+            &note.meta,
+            &note.body,
+            &transcript_stat,
+            &mut loaded_transcript,
+        );
+        let mut should_clear_all_chunks = false;
+        let mut pending_regions: Vec<(&'static str, PendingRegionAction)> = Vec::new();
+
+        if !is_long_note {
+            should_clear_all_chunks = true;
+        } else {
+            let body_regions = inspect_body_regions(&note.body);
+            // 严格按 summary -> notes -> transcript 顺序处理，兼容老库未预热 body 行迁移
+            for (region, expected_fp) in [
+                (REGION_SUMMARY, body_regions.summary_fingerprint.as_str()),
+                (REGION_NOTES, body_regions.notes_fingerprint.as_str()),
+            ] {
+                let stored_fp = self
+                    .index
+                    .get_region_fingerprint(note_id, region, model_id)?;
+                if stored_fp.as_deref().unwrap_or("") == expected_fp {
+                    continue;
+                }
+                if expected_fp.is_empty() {
+                    pending_regions.push((region, PendingRegionAction::Clear));
+                    continue;
+                }
+                let specs = build_body_region_chunks(note_id, &note.body, region);
+                if specs.is_empty() {
+                    pending_regions.push((
+                        region,
+                        PendingRegionAction::ClearAndRecordFp(expected_fp.to_string()),
+                    ));
+                } else {
+                    let items =
+                        self.prepare_region_chunk_items(note_id, region, model_id, specs)?;
+                    pending_regions.push((
+                        region,
+                        PendingRegionAction::Upsert {
+                            items,
+                            fingerprint: expected_fp.to_string(),
+                        },
+                    ));
+                }
+            }
+
+            // 仅当逐字稿文件 stat 指纹变化时才读取万字逐字稿并切块；仅改手记时 0 读盘、0 切块、0 写库
+            let stored_t_fp =
+                self.index
+                    .get_region_fingerprint(note_id, REGION_TRANSCRIPT, model_id)?;
+            if stored_t_fp.as_deref().unwrap_or("") != transcript_stat.fingerprint.as_str() {
+                if transcript_stat.fingerprint.is_empty() {
+                    pending_regions.push((REGION_TRANSCRIPT, PendingRegionAction::Clear));
+                } else {
+                    let t = loaded_transcript
+                        .get_or_insert_with(|| self.collect_note_transcript_text(&note.meta));
+                    let specs = build_transcript_region_chunks(note_id, t);
+                    if specs.is_empty() {
+                        pending_regions.push((
+                            REGION_TRANSCRIPT,
+                            PendingRegionAction::ClearAndRecordFp(
+                                transcript_stat.fingerprint.clone(),
+                            ),
+                        ));
+                    } else {
+                        let items = self.prepare_region_chunk_items(
+                            note_id,
+                            REGION_TRANSCRIPT,
+                            model_id,
+                            specs,
+                        )?;
+                        pending_regions.push((
+                            REGION_TRANSCRIPT,
+                            PendingRegionAction::Upsert {
+                                items,
+                                fingerprint: transcript_stat.fingerprint.clone(),
+                            },
+                        ));
                     }
                 }
             }
         }
 
-        Ok(true)
+        // 3. 写回前版本校验：若推理期间笔记 version / 正文哈希 / 逐字稿指纹已推进，立即丢弃陈旧写回
+        let mut updated_vectors = false;
+        let has_pending_write =
+            pending_doc_vec.is_some() || should_clear_all_chunks || !pending_regions.is_empty();
+        if has_pending_write {
+            let _lock = self.lock_note(note_id);
+            let latest = match self.get_note(note_id) {
+                Ok(n) => n,
+                Err(MoteError::NoteNotFound(_)) => return Ok(EmbeddingBackfillOutcome::default()),
+                Err(e) => return Err(e),
+            };
+            if latest.meta.version != snap_version
+                || sha256_hex(&latest.body) != snap_body_hash
+                || self.compute_transcript_stat_summary(&latest.meta).fingerprint
+                    != transcript_stat.fingerprint
+            {
+                return Ok(EmbeddingBackfillOutcome::default());
+            }
+
+            if let Some(ref vec) = pending_doc_vec {
+                self.index
+                    .upsert_note_embedding_with_hash(note_id, model_id, vec, &doc_hash)?;
+                updated_vectors = true;
+            }
+
+            if should_clear_all_chunks {
+                if self.has_any_chunks_or_fingerprints(note_id, model_id)? {
+                    self.index.delete_note_chunks(note_id)?;
+                    self.index.delete_note_region_fingerprints(note_id)?;
+                    updated_vectors = true;
+                }
+            } else {
+                for (region, action) in pending_regions {
+                    match action {
+                        PendingRegionAction::Clear => {
+                            self.index.delete_note_chunks_for_region(note_id, region)?;
+                            updated_vectors = true;
+                        }
+                        PendingRegionAction::ClearAndRecordFp(fp) => {
+                            self.index.delete_note_chunks_for_region(note_id, region)?;
+                            self.index
+                                .upsert_region_fingerprint(note_id, region, model_id, &fp)?;
+                        }
+                        PendingRegionAction::Upsert { items, fingerprint } => {
+                            if !items.is_empty() {
+                                let stats = self.index.sync_region_chunks_diff(
+                                    note_id, region, model_id, &items,
+                                )?;
+                                self.index.upsert_region_fingerprint(
+                                    note_id,
+                                    region,
+                                    model_id,
+                                    &fingerprint,
+                                )?;
+                                if stats.offset_only_updated > 0
+                                    || stats.upserted > 0
+                                    || stats.deleted > 0
+                                {
+                                    updated_vectors = true;
+                                }
+                            } else {
+                                self.index.delete_note_chunks_for_region(note_id, region)?;
+                                updated_vectors = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 自动归类（仅当真实落盘修改了 topics 时标记 metadata_changed = true）
+        let mut metadata_changed = false;
+        if self.auto_organize_enabled && !note.meta.topics_locked && note.meta.topics.is_empty() {
+            let note_vec_for_org = pending_doc_vec
+                .or_else(|| self.index.load_note_vector(note_id, model_id));
+            if let Some(ref vec) = note_vec_for_org {
+                let taxonomy = self.load_taxonomy_cached()?;
+                let analysis = analyze_body(&note.body);
+                let transcript_for_org = if transcript_stat.has_files {
+                    loaded_transcript
+                        .get_or_insert_with(|| self.collect_note_transcript_text(&note.meta))
+                        .as_str()
+                } else {
+                    ""
+                };
+                let inferred = self.infer_single_topic_local(
+                    Some(&note.meta.id),
+                    &note.meta.title,
+                    &note.body,
+                    transcript_for_org,
+                    &analysis,
+                    &taxonomy,
+                    &[],
+                    Some(vec),
+                );
+                if !inferred.is_empty() {
+                    // 持单篇写锁重读最新文件，确认内容与版本均未推进，绝不覆盖并发编辑
+                    let _lock = self.lock_note(note_id);
+                    let mut latest = match self.get_note(note_id) {
+                        Ok(n) => n,
+                        Err(MoteError::NoteNotFound(_)) => {
+                            return Ok(EmbeddingBackfillOutcome {
+                                updated_vectors,
+                                metadata_changed: false,
+                            })
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if latest.meta.version == snap_version
+                        && sha256_hex(&latest.body) == snap_body_hash
+                        && !latest.meta.topics_locked
+                        && latest.meta.topics.is_empty()
+                    {
+                        let latest_tax = self.load_taxonomy_cached()?;
+                        let rejected: HashSet<&str> = latest_tax
+                            .note_rejected_topics
+                            .get(&latest.meta.id)
+                            .map(|v| v.iter().map(String::as_str).collect())
+                            .unwrap_or_default();
+                        let filtered: Vec<String> = inferred
+                            .into_iter()
+                            .filter(|t| !rejected.contains(t.as_str()))
+                            .take(1)
+                            .collect();
+                        if !filtered.is_empty() {
+                            let mut srcs = BTreeMap::new();
+                            for t in &filtered {
+                                srcs.insert(t.clone(), TopicSource::Ai);
+                            }
+                            latest.meta.topics = filtered;
+                            latest.meta.topic_sources = srcs;
+                            latest.meta.version += 1;
+                            let serialized = serialize_note_file(&latest.meta, &latest.body)?;
+                            let hash = sha256_hex(&serialized);
+                            write_atomic(&latest.path, serialized.as_bytes())?;
+                            self.register_suppressed_hash(&latest.path, &hash);
+                            self.index.update_notes_topics_batch(&[NoteTopicBatchUpdate {
+                                id: latest.meta.id.clone(),
+                                topics: latest.meta.topics.clone(),
+                                topic_sources: latest.meta.topic_sources.clone(),
+                                topics_locked: latest.meta.topics_locked,
+                                version: latest.meta.version,
+                                content_hash: hash,
+                            }])?;
+                            metadata_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(EmbeddingBackfillOutcome {
+            updated_vectors,
+            metadata_changed,
+        })
     }
 
     pub fn get_note(&self, id: &str) -> Result<Note> {
@@ -1037,6 +1320,33 @@ impl Vault {
         new_title: Option<String>,
         expected_version: Option<u64>,
     ) -> Result<Note> {
+        let (note, _) =
+            self.update_note_content_inner(id, new_body, new_title, expected_version, false)?;
+        Ok(note)
+    }
+
+    /// 零阻塞快速更新正文（面向桌面端热路径）：
+    /// - 立即原子写盘并更新 SQLite 元数据与 FTS5 全文索引（保留旧向量不中断搜索）；
+    /// - 本地稠密 ONNX / 远端 HTTP 向量模型跳过同步重算，返回 `needs_async_embed = true`
+    ///   由后台 `EmbeddingBackfillWorker` 合并防抖后异步补算整篇与增量变更子块，彻底消除编辑/缩放卡顿与峰值内存冲击。
+    pub fn update_note_content_fast(
+        &self,
+        id: &str,
+        new_body: String,
+        new_title: Option<String>,
+        expected_version: Option<u64>,
+    ) -> Result<(Note, bool)> {
+        self.update_note_content_inner(id, new_body, new_title, expected_version, true)
+    }
+
+    fn update_note_content_inner(
+        &self,
+        id: &str,
+        new_body: String,
+        new_title: Option<String>,
+        expected_version: Option<u64>,
+        allow_async_embedding: bool,
+    ) -> Result<(Note, bool)> {
         validate_note_id(id)?;
         let _note_guard = self.lock_note(id);
         let mut note = self.get_note(id)?;
@@ -1058,18 +1368,30 @@ impl Vault {
         let analysis = analyze_body(&new_body);
         let new_inline_set: HashSet<String> = analysis.inline_tags.iter().cloned().collect();
 
-        if let Some(t) = new_title {
+        let (next_title, next_title_source) = if let Some(t) = new_title {
             let trimmed = t.trim();
             if trimmed.is_empty() {
-                note.meta.title = analysis.auto_title.clone();
-                note.meta.title_source = TitleSource::Auto;
+                (analysis.auto_title.clone(), TitleSource::Auto)
             } else {
-                note.meta.title = trimmed.to_string();
-                note.meta.title_source = TitleSource::User;
+                (trimmed.to_string(), TitleSource::User)
             }
         } else if note.meta.title_source == TitleSource::Auto {
-            note.meta.title = analysis.auto_title.clone();
+            (analysis.auto_title.clone(), TitleSource::Auto)
+        } else {
+            (note.meta.title.clone(), note.meta.title_source)
+        };
+
+        // 幂等短路：标题与正文（按 serialize_note_file 磁盘规范等价）均完全未变化时，
+        // 直接返回旧笔记且不触发磁盘写入、版本号推进或异步向量重算
+        if bodies_equal_on_disk(&new_body, &note.body)
+            && next_title == note.meta.title
+            && next_title_source == note.meta.title_source
+        {
+            return Ok((note, false));
         }
+
+        note.meta.title = next_title;
+        note.meta.title_source = next_title_source;
 
         note.meta.summary = analysis.auto_summary.clone();
         note.meta.has_image = analysis.has_image;
@@ -1094,9 +1416,12 @@ impl Vault {
         note.meta.tags = tags.into_iter().collect();
 
         let transcript_text = self.collect_note_transcript_text(&note.meta);
+        let skip_embedding = allow_async_embedding
+            && (self.embedder.is_remote() || self.embedder.is_dense_semantic());
 
-        // 若开启自动归类、未锁死且尚无主题，先算 1 次向量一算两用尝试轻量单流归类（尊重规则与负样本）
-        let precomputed_vec = if self.auto_organize_enabled
+        // 若开启自动归类、未锁死且尚无主题：同步路径先算 1 次向量一算两用；异步路径交由 backfill_note_embedding 补算并归类
+        let precomputed_vec = if !skip_embedding
+            && self.auto_organize_enabled
             && !note.meta.topics_locked
             && note.meta.topics.is_empty()
         {
@@ -1134,8 +1459,13 @@ impl Vault {
         note.meta.version += 1;
         note.body = new_body;
 
-        self.persist_active_note_with_vector(&note, precomputed_vec)?;
-        Ok(note)
+        if skip_embedding {
+            self.persist_active_note_metadata_only(&note)?;
+            Ok((note, true))
+        } else {
+            self.persist_active_note_with_vector(&note, precomputed_vec)?;
+            Ok((note, false))
+        }
     }
 
     /// 安全追加内容（适合 CLI 与 Agent 补充记录，不破坏已有正文）
@@ -1986,32 +2316,270 @@ impl Vault {
         self.ask_notes_in_topic(question, limit, None, cfg)
     }
 
-    /// 为单篇活跃笔记同步长文父子分层子块向量：
-    /// - 短笔记（正文+逐字稿 ≤ 1200 字）零切块，仅按需清理旧子块；
-    /// - 长笔记批量向量化后原子写入 `note_chunks` 并同步常驻 `ChunkVectorCache`。
-    fn sync_note_chunks_for_active(
+    /// 返回当前向量模型对应的整篇向量有效输入字符前缀上限（决策 B1）：
+    /// - `embeddinggemma-300m-q4` / `qwen3-embedding-0.6b-q4`（1024 tokens）取 1600 字符安全有效前缀；
+    /// - `bge-small-zh-v1.5-int8`（512 tokens）取 800 字符；
+    /// - `local-lexical-hash-v1` 等词项模型看全文（`0` 表示不截断）；
+    /// - 其他稠密语义模型（含远端 HTTP / 单测 mock 稠密模型）统一取 1600 字符。
+    fn doc_embed_effective_max_chars(&self) -> usize {
+        let model_id = self.embedder.model_id();
+        if model_id.contains("bge-small-zh") {
+            800
+        } else if model_id.contains("embeddinggemma") || model_id.contains("qwen3-embedding") {
+            1600
+        } else if self.embedder.is_dense_semantic() || self.embedder.is_remote() {
+            1600
+        } else {
+            0
+        }
+    }
+
+    fn effective_doc_embed_title(meta: &NoteMeta) -> &str {
+        if !meta.title.is_empty()
+            && !(meta.title_source == TitleSource::Auto && is_placeholder_topic(&meta.title))
+        {
+            meta.title.as_str()
+        } else {
+            ""
+        }
+    }
+
+    /// 判断 `title + tags + body` 是否已经严格超过整篇向量有效前缀上限，
+    /// 若已饱和则计算 `embed_hash` 与整篇向量时完全无需读取逐字稿文件。
+    fn body_prefix_saturates_doc_window(
+        meta: &NoteMeta,
+        body: &str,
+        max_effective_chars: usize,
+    ) -> bool {
+        if max_effective_chars == 0 {
+            return false;
+        }
+        let title = Self::effective_doc_embed_title(meta);
+        let title_part = if !title.is_empty() && !body.contains(title) {
+            title
+        } else {
+            ""
+        };
+        let mut started = false;
+        let mut collected = 0usize;
+        let mut has_non_ws_after = false;
+
+        let mut feed_char = |ch: char| -> bool {
+            if !started {
+                if ch.is_whitespace() {
+                    return true;
+                }
+                started = true;
+            }
+            if collected >= max_effective_chars {
+                if !ch.is_whitespace() {
+                    has_non_ws_after = true;
+                    return false;
+                }
+                return true;
+            }
+            collected += 1;
+            true
+        };
+
+        for ch in title_part.chars() {
+            if !feed_char(ch) {
+                return true;
+            }
+        }
+        if !feed_char('\n') {
+            return true;
+        }
+        for (i, t) in meta.tags.iter().enumerate() {
+            if i > 0 && !feed_char(' ') {
+                return true;
+            }
+            for ch in t.chars() {
+                if !feed_char(ch) {
+                    return true;
+                }
+            }
+        }
+        if !feed_char('\n') {
+            return true;
+        }
+        for ch in body.chars() {
+            if !feed_char(ch) {
+                return true;
+            }
+        }
+        has_non_ws_after
+    }
+
+    fn compute_note_doc_embed_hash(&self, meta: &NoteMeta, body: &str, transcript: &str) -> String {
+        let title = Self::effective_doc_embed_title(meta);
+        let max_eff = self.doc_embed_effective_max_chars();
+        compute_doc_embed_input_hash(title, &meta.tags, body, transcript, max_eff)
+    }
+
+    /// 零读盘收集逐字稿文件元数据指纹（路径 + 字节数 + 纳秒级 mtime + Unix inode），
+    /// 供 `backfill_note_embedding_detailed` 实现「仅改手记时 0 读万字逐字稿」。
+    fn compute_transcript_stat_summary(&self, meta: &NoteMeta) -> TranscriptStatSummary {
+        if meta.recordings.is_empty() {
+            return TranscriptStatSummary {
+                fingerprint: String::new(),
+                total_bytes: 0,
+                has_files: false,
+            };
+        }
+        let mut parts: Vec<String> = Vec::with_capacity(meta.recordings.len());
+        let mut total_bytes: u64 = 0;
+        let mut has_files = false;
+        for rec in &meta.recordings {
+            if let Ok(path) = Self::resolve_recording_abs_path(&self.root, &rec.transcript_rel_path)
+            {
+                if let Ok(m) = fs::metadata(&path) {
+                    if m.is_file() && m.len() > 0 {
+                        total_bytes = total_bytes.saturating_add(m.len());
+                        has_files = true;
+                        let mtime_nanos = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        #[cfg(unix)]
+                        let inode: u64 = {
+                            use std::os::unix::fs::MetadataExt;
+                            m.ino()
+                        };
+                        #[cfg(not(unix))]
+                        let inode: u64 = 0;
+                        parts.push(format!(
+                            "{}|{}|{}|{}",
+                            rec.transcript_rel_path,
+                            m.len(),
+                            mtime_nanos,
+                            inode
+                        ));
+                    }
+                }
+            }
+        }
+        if !has_files {
+            TranscriptStatSummary {
+                fingerprint: String::new(),
+                total_bytes: 0,
+                has_files: false,
+            }
+        } else {
+            TranscriptStatSummary {
+                fingerprint: format!("stat:{}", sha256_hex(&parts.join("\n"))),
+                total_bytes,
+                has_files: true,
+            }
+        }
+    }
+
+    /// 零读盘快速判断笔记是否超过 `LONG_NOTE_CHUNK_THRESHOLD_CHARS`，仅极窄灰区按需读逐字稿
+    fn is_long_note_lazy(
         &self,
         meta: &NoteMeta,
         body: &str,
-        transcript_text: &str,
-    ) -> Result<usize> {
-        let specs = build_parent_child_chunks(&meta.id, &meta.title, body, transcript_text);
-        if specs.is_empty() {
-            self.index.delete_note_chunks(&meta.id)?;
-            return Ok(0);
+        transcript_stat: &TranscriptStatSummary,
+        loaded_transcript: &mut Option<String>,
+    ) -> bool {
+        let body_chars = body.chars().count();
+        if body_chars > LONG_NOTE_CHUNK_THRESHOLD_CHARS {
+            return true;
         }
-        let texts: Vec<String> = specs.iter().map(|s| s.embed_text.clone()).collect();
-        let vecs = self.embedder.try_embed_documents_batch(&texts);
+        if !transcript_stat.has_files {
+            return false;
+        }
+        let max_possible_transcript_chars = transcript_stat.total_bytes as usize;
+        if body_chars.saturating_add(max_possible_transcript_chars)
+            <= LONG_NOTE_CHUNK_THRESHOLD_CHARS
+        {
+            return false;
+        }
+        let min_possible_transcript_chars = (transcript_stat.total_bytes / 4) as usize;
+        if body_chars.saturating_add(min_possible_transcript_chars)
+            > LONG_NOTE_CHUNK_THRESHOLD_CHARS
+        {
+            return true;
+        }
+        let t = loaded_transcript.get_or_insert_with(|| self.collect_note_transcript_text(meta));
+        body_chars.saturating_add(t.chars().count()) > LONG_NOTE_CHUNK_THRESHOLD_CHARS
+    }
+
+    fn has_any_chunks_or_fingerprints(&self, note_id: &str, model_id: &str) -> Result<bool> {
+        for region in [REGION_SUMMARY, REGION_NOTES, REGION_TRANSCRIPT] {
+            if self
+                .index
+                .get_region_fingerprint(note_id, region, model_id)?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(!self
+            .index
+            .load_all_note_chunks_raw(note_id, model_id)?
+            .is_empty())
+    }
+
+    /// 按分区加载既有 `text_hash -> vector` 缓存，仅对真正 miss 的子块调用批推理，组装 `ChunkInsertItem`。
+    fn prepare_region_chunk_items(
+        &self,
+        note_id: &str,
+        region: &str,
+        model_id: &str,
+        specs: Vec<NoteChunkSpec>,
+    ) -> Result<Vec<ChunkInsertItem>> {
+        if specs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let existing_rows = self
+            .index
+            .load_note_chunks_for_region(note_id, region, model_id)?;
+        let mut existing_by_hash: HashMap<String, Vec<f32>> =
+            HashMap::with_capacity(existing_rows.len());
+        for row in existing_rows {
+            if !row.text_hash.is_empty() && !row.vector_bytes.is_empty() {
+                existing_by_hash
+                    .entry(row.text_hash)
+                    .or_insert_with(|| decode_vector_le(&row.vector_bytes));
+            }
+        }
+
+        let hashes: Vec<String> = specs.iter().map(|s| sha256_hex(&s.embed_text)).collect();
+        let mut resolved_vecs: Vec<Option<Vec<f32>>> = vec![None; specs.len()];
+        let mut miss_indices: Vec<usize> = Vec::new();
+        let mut miss_texts: Vec<String> = Vec::new();
+
+        for (idx, (spec, hash)) in specs.iter().zip(hashes.iter()).enumerate() {
+            if let Some(cached) = existing_by_hash.get(hash) {
+                resolved_vecs[idx] = Some(cached.clone());
+            } else {
+                miss_indices.push(idx);
+                miss_texts.push(spec.embed_text.clone());
+            }
+        }
+
+        if !miss_texts.is_empty() {
+            let computed = self.embedder.try_embed_documents_batch(&miss_texts);
+            for (idx, vec_opt) in miss_indices.into_iter().zip(computed.into_iter()) {
+                resolved_vecs[idx] = vec_opt;
+            }
+        }
+
         let items: Vec<ChunkInsertItem> = specs
             .into_iter()
-            .zip(vecs.into_iter())
-            .filter_map(|(spec, vec_opt)| {
+            .zip(hashes.into_iter())
+            .zip(resolved_vecs.into_iter())
+            .filter_map(|((spec, text_hash), vec_opt)| {
                 let vector = vec_opt?;
                 if vector.is_empty() {
                     return None;
                 }
                 Some(ChunkInsertItem {
                     chunk_id: spec.chunk_id,
+                    region: spec.region,
                     source_kind: spec.source_kind,
                     seq: spec.seq,
                     heading_path: spec.heading_path,
@@ -2020,18 +2588,266 @@ impl Vault {
                     parent_end: spec.parent_end,
                     child_start: spec.child_start,
                     child_end: spec.child_end,
+                    text_hash,
                     vector,
                 })
             })
             .collect();
-        let count = items.len();
-        self.index.replace_note_chunks(
-            &meta.id,
-            self.embedder.model_id(),
-            &items,
-            &meta.updated_at.to_rfc3339(),
-        )?;
-        Ok(count)
+        Ok(items)
+    }
+
+    /// 同步整篇向量（带 `embed_hash` 短路）：若预计算向量为空且既有 `embed_hash` 命中则 0 推理跳过。
+    fn sync_doc_embedding_with_hash(
+        &self,
+        meta: &NoteMeta,
+        body: &str,
+        transcript_text: &str,
+        precomputed_vec: Option<Vec<f32>>,
+    ) -> Result<bool> {
+        let model_id = self.embedder.model_id();
+        let doc_hash = self.compute_note_doc_embed_hash(meta, body, transcript_text);
+        if doc_hash.is_empty() {
+            return Ok(false);
+        }
+        if let Some(vec) = precomputed_vec {
+            if !vec.is_empty() {
+                self.index
+                    .upsert_note_embedding_with_hash(&meta.id, model_id, &vec, &doc_hash)?;
+                return Ok(true);
+            }
+        }
+        if self
+            .index
+            .get_note_embedding_hash(&meta.id, model_id)?
+            .as_deref()
+            == Some(doc_hash.as_str())
+        {
+            return Ok(false);
+        }
+        let embed_text = build_embed_text(meta, body, transcript_text);
+        if embed_text.trim().is_empty() {
+            return Ok(false);
+        }
+        if let Some(vec) = self.embedder.try_embed_document(&embed_text) {
+            self.index
+                .upsert_note_embedding_with_hash(&meta.id, model_id, &vec, &doc_hash)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// 为单篇活跃笔记按三区硬隔离 + 指纹短路 + 局部 Diff 增量同步长文父子分层子块向量：
+    /// - 短笔记（正文+逐字稿 ≤ 1200 字）零切块，按需清理旧子块与指纹；
+    /// - 长笔记按 `summary -> notes -> transcript` 顺序逐区比对指纹，仅对变更分区执行 `sync_region_chunks_diff`。
+    fn sync_note_chunks_for_active(
+        &self,
+        meta: &NoteMeta,
+        body: &str,
+        transcript_text: &str,
+    ) -> Result<usize> {
+        let model_id = self.embedder.model_id();
+        let total_chars = body.chars().count() + transcript_text.chars().count();
+        if total_chars <= LONG_NOTE_CHUNK_THRESHOLD_CHARS {
+            if self.has_any_chunks_or_fingerprints(&meta.id, model_id)? {
+                self.index.delete_note_chunks(&meta.id)?;
+                self.index.delete_note_region_fingerprints(&meta.id)?;
+            }
+            return Ok(0);
+        }
+
+        let body_regions = inspect_body_regions(body);
+        let transcript_stat = self.compute_transcript_stat_summary(meta);
+        let transcript_fp = if !transcript_stat.fingerprint.is_empty() {
+            transcript_stat.fingerprint
+        } else if !transcript_text.trim().is_empty() {
+            sha256_hex(transcript_text.trim())
+        } else {
+            String::new()
+        };
+
+        let mut total_synced = 0usize;
+
+        for (region, expected_fp) in [
+            (REGION_SUMMARY, body_regions.summary_fingerprint.as_str()),
+            (REGION_NOTES, body_regions.notes_fingerprint.as_str()),
+        ] {
+            let stored_fp = self
+                .index
+                .get_region_fingerprint(&meta.id, region, model_id)?;
+            if stored_fp.as_deref().unwrap_or("") == expected_fp {
+                continue;
+            }
+            if expected_fp.is_empty() {
+                self.index.delete_note_chunks_for_region(&meta.id, region)?;
+                continue;
+            }
+            let specs = build_body_region_chunks(&meta.id, body, region);
+            if specs.is_empty() {
+                self.index.delete_note_chunks_for_region(&meta.id, region)?;
+                self.index
+                    .upsert_region_fingerprint(&meta.id, region, model_id, expected_fp)?;
+                continue;
+            }
+            let items = self.prepare_region_chunk_items(&meta.id, region, model_id, specs)?;
+            if items.is_empty() {
+                self.index.delete_note_chunks_for_region(&meta.id, region)?;
+            } else {
+                total_synced += items.len();
+                self.index
+                    .sync_region_chunks_diff(&meta.id, region, model_id, &items)?;
+                self.index
+                    .upsert_region_fingerprint(&meta.id, region, model_id, expected_fp)?;
+            }
+        }
+
+        let stored_t_fp =
+            self.index
+                .get_region_fingerprint(&meta.id, REGION_TRANSCRIPT, model_id)?;
+        if stored_t_fp.as_deref().unwrap_or("") != transcript_fp.as_str() {
+            if transcript_fp.is_empty() || transcript_text.trim().is_empty() {
+                self.index
+                    .delete_note_chunks_for_region(&meta.id, REGION_TRANSCRIPT)?;
+            } else {
+                let specs = build_transcript_region_chunks(&meta.id, transcript_text);
+                if specs.is_empty() {
+                    self.index
+                        .delete_note_chunks_for_region(&meta.id, REGION_TRANSCRIPT)?;
+                    self.index.upsert_region_fingerprint(
+                        &meta.id,
+                        REGION_TRANSCRIPT,
+                        model_id,
+                        &transcript_fp,
+                    )?;
+                } else {
+                    let items = self.prepare_region_chunk_items(
+                        &meta.id,
+                        REGION_TRANSCRIPT,
+                        model_id,
+                        specs,
+                    )?;
+                    if items.is_empty() {
+                        self.index
+                            .delete_note_chunks_for_region(&meta.id, REGION_TRANSCRIPT)?;
+                    } else {
+                        total_synced += items.len();
+                        self.index.sync_region_chunks_diff(
+                            &meta.id,
+                            REGION_TRANSCRIPT,
+                            model_id,
+                            &items,
+                        )?;
+                        self.index.upsert_region_fingerprint(
+                            &meta.id,
+                            REGION_TRANSCRIPT,
+                            model_id,
+                            &transcript_fp,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(total_synced)
+    }
+
+    /// 存量老库零推理预热：
+    /// 找出最多 `limit` 篇存在 `text_hash = '' OR region = ''` 老子块的活跃笔记，
+    /// 按本地 `body` / `transcript` 原文切片复算真实 `region` 与 `text_hash` 并原地更新 SQLite + `ChunkVectorCache`，
+    /// **全程零 ONNX 推理**，返回本次成功补齐元数据的子块条数。
+    pub fn warm_legacy_chunk_metadata(&self, limit: usize) -> Result<usize> {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let model_id = self.embedder.model_id();
+        let note_ids = self.index.list_notes_with_legacy_chunks(model_id, limit)?;
+        if note_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let mut total_updated = 0usize;
+        for note_id in note_ids {
+            let Ok(note) = self.get_note(&note_id) else {
+                continue;
+            };
+            let rows = self.index.load_all_note_chunks_raw(&note_id, model_id)?;
+            let needs_warm: Vec<_> = rows
+                .into_iter()
+                .filter(|r| r.text_hash.is_empty() || r.region.is_empty())
+                .collect();
+            if needs_warm.is_empty() {
+                continue;
+            }
+
+            let has_transcript_rows = needs_warm
+                .iter()
+                .any(|r| r.source_kind.eq_ignore_ascii_case("transcript"));
+            let has_body_rows = needs_warm
+                .iter()
+                .any(|r| !r.source_kind.eq_ignore_ascii_case("transcript"));
+
+            let transcript_text = if has_transcript_rows {
+                self.collect_note_transcript_text(&note.meta)
+            } else {
+                String::new()
+            };
+
+            let summary_spans: Vec<(usize, usize)> = if has_body_rows {
+                build_body_region_chunks(&note_id, &note.body, REGION_SUMMARY)
+                    .into_iter()
+                    .map(|s| (s.parent_start, s.parent_end))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let mut updates: Vec<(String, String, String)> = Vec::with_capacity(needs_warm.len());
+            for row in needs_warm {
+                let is_transcript = row.source_kind.eq_ignore_ascii_case("transcript");
+                let cs = row.child_start.max(0) as usize;
+                let ce = row.child_end.max(0) as usize;
+
+                let region = if !row.region.is_empty() {
+                    row.region.clone()
+                } else if is_transcript {
+                    REGION_TRANSCRIPT.to_string()
+                } else {
+                    let mid = cs.saturating_add(ce) / 2;
+                    let in_summary = summary_spans
+                        .iter()
+                        .any(|&(s, e)| (mid >= s && mid < e) || (cs >= s && ce <= e && cs < ce));
+                    if in_summary {
+                        REGION_SUMMARY.to_string()
+                    } else {
+                        REGION_NOTES.to_string()
+                    }
+                };
+
+                let text_hash = if !row.text_hash.is_empty() {
+                    row.text_hash.clone()
+                } else {
+                    let src = if is_transcript {
+                        transcript_text.as_str()
+                    } else {
+                        note.body.as_str()
+                    };
+                    let child_slice = slice_chars(src, cs, ce).trim();
+                    if child_slice.is_empty() {
+                        sha256_hex(&format!("legacy-empty:{}", row.chunk_id))
+                    } else {
+                        let embed_text = format_chunk_embed_text(&row.heading_path, child_slice);
+                        sha256_hex(&embed_text)
+                    }
+                };
+
+                updates.push((row.chunk_id, region, text_hash));
+            }
+
+            if !updates.is_empty() {
+                total_updated += self.index.update_legacy_chunk_metadata(&updates)?;
+            }
+        }
+
+        Ok(total_updated)
     }
 
     /// 后台幂等增量补算长笔记子块向量（每次最多补算 `batch_limit` 篇，不阻塞冷启动），返回本次成功补算的笔记篇数
@@ -2049,8 +2865,9 @@ impl Vault {
         if batch_limit == 0 || cancel.load(Ordering::Relaxed) {
             return Ok(0);
         }
+        let model_id = self.embedder.model_id();
         let candidates = self.index.list_notes_needing_chunk_backfill(
-            self.embedder.model_id(),
+            model_id,
             LONG_NOTE_CHUNK_THRESHOLD_CHARS,
             batch_limit,
         )?;
@@ -2059,49 +2876,85 @@ impl Vault {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let specs = build_parent_child_chunks(
-                &cand.note_id,
-                &cand.title,
-                &cand.body_raw,
-                &cand.transcript_text,
-            );
-            if specs.is_empty() {
+            let total_chars = cand.body_raw.chars().count() + cand.transcript_text.chars().count();
+            if total_chars <= LONG_NOTE_CHUNK_THRESHOLD_CHARS {
                 continue;
             }
-            let texts: Vec<String> = specs.iter().map(|s| s.embed_text.clone()).collect();
-            let vecs = self.embedder.try_embed_documents_batch(&texts);
-            if cancel.load(Ordering::Relaxed) {
-                break;
+            let body_regions = inspect_body_regions(&cand.body_raw);
+            let transcript_fp = if cand.transcript_text.trim().is_empty() {
+                String::new()
+            } else if let Ok(disk_note) = self.get_note(&cand.note_id) {
+                let stat = self.compute_transcript_stat_summary(&disk_note.meta);
+                if !stat.fingerprint.is_empty() {
+                    stat.fingerprint
+                } else {
+                    sha256_hex(cand.transcript_text.trim())
+                }
+            } else {
+                sha256_hex(cand.transcript_text.trim())
+            };
+
+            let mut any_written = false;
+            for (region, expected_fp) in [
+                (REGION_SUMMARY, body_regions.summary_fingerprint.as_str()),
+                (REGION_NOTES, body_regions.notes_fingerprint.as_str()),
+            ] {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if expected_fp.is_empty() {
+                    continue;
+                }
+                let specs = build_body_region_chunks(&cand.note_id, &cand.body_raw, region);
+                if specs.is_empty() {
+                    continue;
+                }
+                let items =
+                    self.prepare_region_chunk_items(&cand.note_id, region, model_id, specs)?;
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !items.is_empty() {
+                    self.index
+                        .sync_region_chunks_diff(&cand.note_id, region, model_id, &items)?;
+                    self.index.upsert_region_fingerprint(
+                        &cand.note_id,
+                        region,
+                        model_id,
+                        expected_fp,
+                    )?;
+                    any_written = true;
+                }
             }
-            let items: Vec<ChunkInsertItem> = specs
-                .into_iter()
-                .zip(vecs.into_iter())
-                .filter_map(|(spec, vec_opt)| {
-                    let vector = vec_opt?;
-                    if vector.is_empty() {
-                        return None;
+
+            if !cancel.load(Ordering::Relaxed) && !transcript_fp.is_empty() {
+                let specs = build_transcript_region_chunks(&cand.note_id, &cand.transcript_text);
+                if !specs.is_empty() {
+                    let items = self.prepare_region_chunk_items(
+                        &cand.note_id,
+                        REGION_TRANSCRIPT,
+                        model_id,
+                        specs,
+                    )?;
+                    if !cancel.load(Ordering::Relaxed) && !items.is_empty() {
+                        self.index.sync_region_chunks_diff(
+                            &cand.note_id,
+                            REGION_TRANSCRIPT,
+                            model_id,
+                            &items,
+                        )?;
+                        self.index.upsert_region_fingerprint(
+                            &cand.note_id,
+                            REGION_TRANSCRIPT,
+                            model_id,
+                            &transcript_fp,
+                        )?;
+                        any_written = true;
                     }
-                    Some(ChunkInsertItem {
-                        chunk_id: spec.chunk_id,
-                        source_kind: spec.source_kind,
-                        seq: spec.seq,
-                        heading_path: spec.heading_path,
-                        parent_idx: spec.parent_idx,
-                        parent_start: spec.parent_start,
-                        parent_end: spec.parent_end,
-                        child_start: spec.child_start,
-                        child_end: spec.child_end,
-                        vector,
-                    })
-                })
-                .collect();
-            if !items.is_empty() {
-                self.index.replace_note_chunks(
-                    &cand.note_id,
-                    self.embedder.model_id(),
-                    &items,
-                    &cand.updated_at,
-                )?;
+                }
+            }
+
+            if any_written {
                 processed += 1;
             }
         }
@@ -2199,6 +3052,7 @@ impl Vault {
         write_atomic(&note.path, serialized.as_bytes())?;
         self.register_suppressed_hash(&note.path, &hash);
         let transcript_text = self.collect_note_transcript_text(&note.meta);
+        // 先轻量写元数据与 FTS5（不清除既有 note_chunks 缓存），再按 embed_hash 短路更新整篇向量与三区局部 Diff
         self.index.upsert_note_with_precomputed_vector(
             &note.meta,
             &note.body,
@@ -2206,9 +3060,10 @@ impl Vault {
             &hash,
             false,
             self.embedder.as_ref(),
-            precomputed_vec,
-            false,
+            None,
+            true,
         )?;
+        self.sync_doc_embedding_with_hash(&note.meta, &note.body, &transcript_text, precomputed_vec)?;
         self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
         Ok(())
     }
@@ -2243,6 +3098,16 @@ impl Vault {
 
     /// 从回收站一键恢复回 `notes/`，保留原始元数据并重新入索引
     pub fn restore_note(&self, id: &str) -> Result<Note> {
+        let (note, _) = self.restore_note_inner(id, false)?;
+        Ok(note)
+    }
+
+    /// 零阻塞快速恢复（供桌面端调用）：稠密/远端模型先落盘与建 FTS5 并返回 `(note, true)` 交由后台异步补算向量。
+    pub fn restore_note_fast(&self, id: &str) -> Result<(Note, bool)> {
+        self.restore_note_inner(id, true)
+    }
+
+    fn restore_note_inner(&self, id: &str, allow_async_embedding: bool) -> Result<(Note, bool)> {
         validate_note_id(id)?;
         let _note_guard = self.lock_note(id);
         let mut note = self.get_trashed_note(id)?;
@@ -2260,16 +3125,23 @@ impl Vault {
 
         note.path = active_path;
         let transcript_text = self.collect_note_transcript_text(&note.meta);
-        self.index.upsert_note_with_transcript(
+        let skip_embedding = allow_async_embedding
+            && (self.embedder.is_remote() || self.embedder.is_dense_semantic());
+        self.index.upsert_note_with_precomputed_vector(
             &note.meta,
             &note.body,
             &transcript_text,
             &hash,
             false,
             self.embedder.as_ref(),
+            None,
+            true,
         )?;
-        self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
-        Ok(note)
+        if !skip_embedding {
+            self.sync_doc_embedding_with_hash(&note.meta, &note.body, &transcript_text, None)?;
+            self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
+        }
+        Ok((note, skip_embedding))
     }
 
     /// 彻底删除回收站笔记，并同步清理该笔记专属 `assets/<id>/` 与 `.mote/recordings/<id>/`
@@ -2540,6 +3412,21 @@ impl Vault {
     /// 合并两张卡片：将 `source_id` 的正文、主题/标签、图片附件和所有录音/逐字稿并入 `target_id`，
     /// 并把 `source_id` 软删除进回收站（随时可撤销恢复，且即使 source 后续被彻底删除也不破坏目标附件与录音）
     pub fn merge_notes(&self, target_id: &str, source_id: &str) -> Result<Note> {
+        let (note, _) = self.merge_notes_inner(target_id, source_id, false)?;
+        Ok(note)
+    }
+
+    /// 零阻塞快速合并（供桌面端调用）：稠密/远端模型走 `persist_active_note_metadata_only` 返回 `(merged, true)`。
+    pub fn merge_notes_fast(&self, target_id: &str, source_id: &str) -> Result<(Note, bool)> {
+        self.merge_notes_inner(target_id, source_id, true)
+    }
+
+    fn merge_notes_inner(
+        &self,
+        target_id: &str,
+        source_id: &str,
+        allow_async_embedding: bool,
+    ) -> Result<(Note, bool)> {
         if target_id == source_id {
             return Err(MoteError::Config("不能将笔记与自身合并".to_string()));
         }
@@ -2676,7 +3563,13 @@ impl Vault {
         target.meta.version += 1;
         target.body = merged_body;
 
-        self.persist_active_note(&target)?;
+        let skip_embedding = allow_async_embedding
+            && (self.embedder.is_remote() || self.embedder.is_dense_semantic());
+        if skip_embedding {
+            self.persist_active_note_metadata_only(&target)?;
+        } else {
+            self.persist_active_note(&target)?;
+        }
 
         // 已持有双锁，直接执行 source 软删逻辑避免二次重入 lock_note(source_id)
         let mut src_to_trash = source;
@@ -2699,7 +3592,7 @@ impl Vault {
             self.embedder.as_ref(),
         )?;
 
-        Ok(target)
+        Ok((target, skip_embedding))
     }
 
     /// 拆分一张卡片：原卡保留 `first_body` 及原有录音，后半段 `second_body` 拆为一张继承原主题、附件与录音播放器的新独立卡片
@@ -2709,26 +3602,56 @@ impl Vault {
         first_body: String,
         second_body: String,
     ) -> Result<(Note, Note)> {
+        let (first, second, _) = self.split_note_inner(id, first_body, second_body, false)?;
+        Ok((first, second))
+    }
+
+    /// 零阻塞快速拆分（供桌面端调用）：稠密/远端模型先落盘与建 FTS5 并返回 `(first, second, needs_async_embed)`。
+    pub fn split_note_fast(
+        &self,
+        id: &str,
+        first_body: String,
+        second_body: String,
+    ) -> Result<(Note, Note, bool)> {
+        self.split_note_inner(id, first_body, second_body, true)
+    }
+
+    fn split_note_inner(
+        &self,
+        id: &str,
+        first_body: String,
+        second_body: String,
+        allow_async_embedding: bool,
+    ) -> Result<(Note, Note, bool)> {
         let trimmed_second = second_body.trim();
         if trimmed_second.is_empty() {
             return Err(MoteError::Config("拆分后的后半段内容不能为空".to_string()));
         }
         let orig = self.get_note(id)?;
         let expected = orig.meta.version;
-        let updated_first = self.update_note_content(id, first_body, None, Some(expected))?;
+        let (updated_first, needs_first) = self.update_note_content_inner(
+            id,
+            first_body,
+            None,
+            Some(expected),
+            allow_async_embedding,
+        )?;
 
-        let mut new_second = self.create_note(CreateNoteInput {
-            body: trimmed_second.to_string(),
-            title: None,
-            topics: if orig.meta.topics.is_empty() {
-                None
-            } else {
-                Some(orig.meta.topics.clone())
+        let (mut new_second, needs_second) = self.create_note_inner(
+            CreateNoteInput {
+                body: trimmed_second.to_string(),
+                title: None,
+                topics: if orig.meta.topics.is_empty() {
+                    None
+                } else {
+                    Some(orig.meta.topics.clone())
+                },
+                tags: None,
+                summary: None,
+                lock_topics: orig.meta.topics_locked,
             },
-            tags: None,
-            summary: None,
-            lock_topics: orig.meta.topics_locked,
-        })?;
+            allow_async_embedding,
+        )?;
 
         let mut second_modified = false;
         let cloned_second_body =
@@ -2752,13 +3675,23 @@ impl Vault {
             second_modified = true;
         }
 
+        let skip_embedding = allow_async_embedding
+            && (self.embedder.is_remote() || self.embedder.is_dense_semantic());
         if second_modified {
             new_second.meta.updated_at = Local::now();
             new_second.meta.version += 1;
-            self.persist_active_note(&new_second)?;
+            if skip_embedding {
+                self.persist_active_note_metadata_only(&new_second)?;
+            } else {
+                self.persist_active_note(&new_second)?;
+            }
         }
 
-        Ok((updated_first, new_second))
+        Ok((
+            updated_first,
+            new_second,
+            needs_first || needs_second || (second_modified && skip_embedding),
+        ))
     }
 
     pub fn list_trash(&self) -> Result<Vec<NoteSummary>> {
@@ -5453,6 +6386,25 @@ impl Vault {
     /// 为指定笔记挂载（或更新）一条录音元数据，同步写入 Frontmatter 并把逐字稿纳入 FTS5 全文索引；
     /// 同时更新形态为 `NoteKind::Meeting`。
     pub fn attach_recording(&self, note_id: &str, recording: RecordingMeta) -> Result<Note> {
+        let (note, _) = self.attach_recording_inner(note_id, recording, false)?;
+        Ok(note)
+    }
+
+    /// 零阻塞快速挂载录音（供桌面端停录与优雅退出使用）：稠密/远端模型走 `persist_active_note_metadata_only` 返回 `(note, true)`。
+    pub fn attach_recording_fast(
+        &self,
+        note_id: &str,
+        recording: RecordingMeta,
+    ) -> Result<(Note, bool)> {
+        self.attach_recording_inner(note_id, recording, true)
+    }
+
+    fn attach_recording_inner(
+        &self,
+        note_id: &str,
+        recording: RecordingMeta,
+        allow_async_embedding: bool,
+    ) -> Result<(Note, bool)> {
         validate_note_id(note_id)?;
         let _note_guard = self.lock_note(note_id);
         let mut note = self.get_note(note_id)?;
@@ -5480,8 +6432,15 @@ impl Vault {
         }
         note.meta.updated_at = Local::now();
         note.meta.version += 1;
-        self.persist_active_note(&note)?;
-        Ok(note)
+        let skip_embedding = allow_async_embedding
+            && (self.embedder.is_remote() || self.embedder.is_dense_semantic());
+        if skip_embedding {
+            self.persist_active_note_metadata_only(&note)?;
+            Ok((note, true))
+        } else {
+            self.persist_active_note(&note)?;
+            Ok((note, false))
+        }
     }
 
     /// 读取指定笔记某条录音的元数据、原始逐字稿 Markdown 与解析后的片段列表；
@@ -5524,6 +6483,29 @@ impl Vault {
         recording_id: &str,
         segments: &[TranscriptSegment],
     ) -> Result<(RecordingMeta, String)> {
+        let (rec, markdown, _) =
+            self.replace_recording_transcript_inner(note_id, recording_id, segments, false)?;
+        Ok((rec, markdown))
+    }
+
+    /// 零阻塞快速覆盖逐字稿（供桌面端重转写使用）：立即落盘与更新 FTS5 且保留既有子块缓存，
+    /// 稠密/远端模型返回 `(rec, markdown, true)` 交由后台异步增量 Diff 补算。
+    pub fn replace_recording_transcript_fast(
+        &self,
+        note_id: &str,
+        recording_id: &str,
+        segments: &[TranscriptSegment],
+    ) -> Result<(RecordingMeta, String, bool)> {
+        self.replace_recording_transcript_inner(note_id, recording_id, segments, true)
+    }
+
+    fn replace_recording_transcript_inner(
+        &self,
+        note_id: &str,
+        recording_id: &str,
+        segments: &[TranscriptSegment],
+        allow_async_embedding: bool,
+    ) -> Result<(RecordingMeta, String, bool)> {
         validate_note_id(note_id)?;
         let _note_guard = self.lock_note(note_id);
         let mut note = self.get_note(note_id)?;
@@ -5550,6 +6532,14 @@ impl Vault {
         }
         write_atomic(&abs_path, markdown.as_bytes())?;
 
+        // 仅使 transcript 分区指纹失效（保留 note_chunks 既有向量缓存供后续局部 Diff 复用）
+        let _ = self.index.upsert_region_fingerprint(
+            &note.meta.id,
+            REGION_TRANSCRIPT,
+            self.embedder.model_id(),
+            "",
+        );
+
         let transcript_text = self.collect_note_transcript_text(&note.meta);
         let mut meta_changed = false;
         if note.meta.note_kind != NoteKind::Meeting {
@@ -5565,21 +6555,28 @@ impl Vault {
             self.register_suppressed_hash(&note.path, &hash);
         }
 
-        // 同步刷新该笔记的 SQLite FTS5、形态与长文逐字稿子块索引
-        self.index.upsert_note_with_transcript(
+        let skip_embedding = allow_async_embedding
+            && (self.embedder.is_remote() || self.embedder.is_dense_semantic());
+        // 先更新 SQLite 元数据与 FTS5（不清除既有 note_chunks 缓存）
+        self.index.upsert_note_with_precomputed_vector(
             &note.meta,
             &note.body,
             &transcript_text,
             &hash,
             false,
             self.embedder.as_ref(),
+            None,
+            true,
         )?;
-        self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
+        if !skip_embedding {
+            self.sync_doc_embedding_with_hash(&note.meta, &note.body, &transcript_text, None)?;
+            self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
+        }
 
-        Ok((rec, markdown))
+        Ok((rec, markdown, skip_embedding))
     }
 
-    /// 记录某条录音最近一次整理纪要时使用的模板 ID
+    /// 记录某条录音最近一次整理纪要时使用的模板 ID（仅改 Frontmatter 元数据，零向量/子块重算）
     pub fn update_recording_template(
         &self,
         note_id: &str,
@@ -5603,12 +6600,32 @@ impl Vault {
         rec.template_id = Some(template_id.trim().to_string());
         note.meta.updated_at = Local::now();
         note.meta.version += 1;
-        self.persist_active_note(&note)?;
+        // 仅修改 Frontmatter `template_id`，严禁触发整篇/子块向量重算
+        self.persist_active_note_metadata_only(&note)?;
         Ok(note)
     }
 
     /// 删除笔记关联的一条录音（先原子更新 Frontmatter 与索引，成功后才清理磁盘音频与逐字稿，防止半失败数据丢失）
     pub fn delete_recording(&self, note_id: &str, recording_id: &str) -> Result<Note> {
+        let (note, _) = self.delete_recording_inner(note_id, recording_id, false)?;
+        Ok(note)
+    }
+
+    /// 零阻塞快速删除录音（供桌面端调用）：稠密/远端模型走 `persist_active_note_metadata_only` 返回 `(note, true)`。
+    pub fn delete_recording_fast(
+        &self,
+        note_id: &str,
+        recording_id: &str,
+    ) -> Result<(Note, bool)> {
+        self.delete_recording_inner(note_id, recording_id, true)
+    }
+
+    fn delete_recording_inner(
+        &self,
+        note_id: &str,
+        recording_id: &str,
+        allow_async_embedding: bool,
+    ) -> Result<(Note, bool)> {
         validate_note_id(note_id)?;
         let _note_guard = self.lock_note(note_id);
         let mut note = self.get_note(note_id)?;
@@ -5635,7 +6652,19 @@ impl Vault {
         );
         note.meta.updated_at = Local::now();
         note.meta.version += 1;
-        self.persist_active_note(&note)?;
+
+        let skip_embedding = allow_async_embedding
+            && (self.embedder.is_remote() || self.embedder.is_dense_semantic());
+        if skip_embedding {
+            self.persist_active_note_metadata_only(&note)?;
+            if note.meta.recordings.is_empty() {
+                // 录音已全部移除，立刻轻量清理逐字稿分区子块与指纹，避免残留脏召回
+                self.index
+                    .delete_note_chunks_for_region(&note.meta.id, REGION_TRANSCRIPT)?;
+            }
+        } else {
+            self.persist_active_note(&note)?;
+        }
 
         // Frontmatter 与索引均安全落盘后，再清理对应磁盘音频与逐字稿文件
         for rel in [&removed.audio_rel_path, &removed.transcript_rel_path] {
@@ -5656,7 +6685,7 @@ impl Vault {
             }
         }
 
-        Ok(note)
+        Ok((note, skip_embedding))
     }
 
     /// 从磁盘 Markdown 真相源完整重建 SQLite 索引（索引损坏/外部同步后一键修复）
@@ -5978,6 +7007,15 @@ impl Vault {
                 content_hash: p.content_hash.as_str(),
                 in_trash: p.in_trash,
                 embedding: p.embedding.as_deref(),
+                embed_hash: if p.in_trash || p.embedding.is_none() {
+                    String::new()
+                } else {
+                    self.compute_note_doc_embed_hash(
+                        &p.note.meta,
+                        &p.note.body,
+                        p.transcript_text.as_str(),
+                    )
+                },
                 title_tok: p.title_tok.clone(),
                 summary_tok: p.summary_tok.clone(),
                 topics_tok: p.topics_tok.clone(),
@@ -6074,15 +7112,28 @@ impl Vault {
             }
         }
         let transcript_text = self.collect_note_transcript_text(&note.meta);
-        self.index.upsert_note_with_transcript(
-            &note.meta,
-            &note.body,
-            &transcript_text,
-            &final_hash,
-            in_trash,
-            self.embedder.as_ref(),
-        )?;
-        if !in_trash {
+        if in_trash {
+            self.index.upsert_note_with_transcript(
+                &note.meta,
+                &note.body,
+                &transcript_text,
+                &final_hash,
+                true,
+                self.embedder.as_ref(),
+            )?;
+        } else {
+            // 外部文件变更同样保留既有 note_chunks 缓存，走 embed_hash 短路 + 三区局部 Diff 增量复用
+            self.index.upsert_note_with_precomputed_vector(
+                &note.meta,
+                &note.body,
+                &transcript_text,
+                &final_hash,
+                false,
+                self.embedder.as_ref(),
+                None,
+                true,
+            )?;
+            self.sync_doc_embedding_with_hash(&note.meta, &note.body, &transcript_text, None)?;
             self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
         }
         Ok(true)
@@ -6450,6 +7501,11 @@ impl Vault {
                     content_hash: p.hash.as_str(),
                     in_trash: false,
                     embedding: p.embedding.as_deref(),
+                    embed_hash: if p.embedding.is_none() {
+                        String::new()
+                    } else {
+                        self.compute_note_doc_embed_hash(&p.meta, &p.body, "")
+                    },
                     title_tok: p.title_tok.clone(),
                     summary_tok: p.summary_tok.clone(),
                     topics_tok: p.topics_tok.clone(),
@@ -6871,10 +7927,11 @@ where
                     } else {
                         truncate_chars(&raw_snip.replace('\n', " "), 160)
                     };
+                    let region_key = ch.effective_region().to_string();
                     (
-                        sk.clone(),
+                        sk,
                         hp,
-                        (sk, ch.parent_idx),
+                        (region_key, ch.parent_idx),
                         parent_slice.to_string(),
                         truncate_chars(&rerank_body, 750),
                         snip,
@@ -7117,6 +8174,21 @@ pub fn build_local_ask_summary(question: &str, hits: &[SearchHit], llm_failed: b
     }
 
     lines.join("\n")
+}
+
+/// 按 `frontmatter::serialize_note_file` 的规范化语义判断两段正文落盘后是否完全等价：
+/// 忽略开头多余空行，并兼容磁盘序列化对非空正文自动补齐的单个尾随 `\n`（保留用户显式多敲的空行差异）。
+fn bodies_equal_on_disk(a: &str, b: &str) -> bool {
+    let a = a.trim_start_matches('\n');
+    let b = b.trim_start_matches('\n');
+    if a == b {
+        return true;
+    }
+    match (a.strip_suffix('\n'), b.strip_suffix('\n')) {
+        (Some(a_no_nl), None) => !a_no_nl.is_empty() && !a_no_nl.ends_with('\n') && a_no_nl == b,
+        (None, Some(b_no_nl)) => !b_no_nl.is_empty() && !b_no_nl.ends_with('\n') && a == b_no_nl,
+        _ => false,
+    }
 }
 
 /// 确定性录音线索（单流兜底，严格尊重笔记级负样本）：
@@ -7365,5 +8437,722 @@ mod rag_pipeline_tests {
             Some("transcript")
         );
         assert!(resp_t.citations[0].snippet.contains("法兰克福"));
+    }
+
+    #[test]
+    fn incremental_chunk_reuse_and_fast_update_avoid_full_reembed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDenseEmbedder {
+            inner: crate::embedder::LocalLexicalEmbedder,
+            single_calls: Arc<AtomicUsize>,
+            batch_item_calls: Arc<AtomicUsize>,
+        }
+
+        impl Embedder for CountingDenseEmbedder {
+            fn model_id(&self) -> &str {
+                "mock-dense-counting-v1"
+            }
+            fn dims(&self) -> usize {
+                self.inner.dims()
+            }
+            fn is_dense_semantic(&self) -> bool {
+                true
+            }
+            fn embed_document(&self, text: &str) -> Vec<f32> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.embed_document(text)
+            }
+            fn try_embed_document(&self, text: &str) -> Option<Vec<f32>> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                Some(self.inner.embed_document(text))
+            }
+            fn try_embed_documents_batch(&self, texts: &[String]) -> Vec<Option<Vec<f32>>> {
+                self.batch_item_calls.fetch_add(texts.len(), Ordering::SeqCst);
+                texts
+                    .iter()
+                    .map(|t| Some(self.inner.embed_document(t)))
+                    .collect()
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        let batch_item_calls = Arc::new(AtomicUsize::new(0));
+        let embedder: Arc<dyn Embedder> = Arc::new(CountingDenseEmbedder {
+            inner: crate::embedder::LocalLexicalEmbedder::default(),
+            single_calls: Arc::clone(&single_calls),
+            batch_item_calls: Arc::clone(&batch_item_calls),
+        });
+        let vault = Vault::open_with_shared_embedder(dir.path(), embedder, 14, Vec::new()).unwrap();
+
+        // 创建长正文 + 万字逐字稿的会议笔记（模拟 30+ 子块场景）
+        let base_body = format!(
+            "# 架构评审\n\n{}\n\n## 我的手记\n\n初始手记第一条。",
+            "关于高可用架构与索引调优的详细记录，包含存储引擎和压测数据。".repeat(45)
+        );
+        let note = vault
+            .create_note(CreateNoteInput {
+                body: base_body.clone(),
+                title: Some("架构周会".into()),
+                topics: Some(vec!["研发".into()]),
+                tags: None,
+                summary: None,
+                lock_topics: true,
+            })
+            .unwrap();
+
+        let rec = RecordingMeta {
+            id: "rec-inc-1".to_string(),
+            created_at: Local::now(),
+            duration_secs: 600,
+            audio_rel_path: ".mote/recordings/rec-inc-1.m4a".to_string(),
+            transcript_rel_path: ".mote/recordings/rec-inc-1.txt".to_string(),
+            template_id: None,
+            dual_track: true,
+        };
+        vault.attach_recording(&note.meta.id, rec.clone()).unwrap();
+        let long_transcript_segs: Vec<TranscriptSegment> = (0..40)
+            .map(|i| TranscriptSegment {
+                start_ms: (i as u64) * 10_000,
+                end_ms: ((i + 1) as u64) * 10_000,
+                track: AudioTrack::Other,
+                text: format!(
+                    "第 {} 段会议原声讨论：关于端侧模型内存治理、增量哈希复用与搜索召回率提升方案。",
+                    i + 1
+                ),
+            })
+            .collect();
+        vault
+            .replace_recording_transcript(&note.meta.id, &rec.id, &long_transcript_segs)
+            .unwrap();
+
+        let initial_batch_items = batch_item_calls.load(Ordering::SeqCst);
+        assert!(
+            initial_batch_items >= 10,
+            "initial long note + transcript should embed many chunks, got {}",
+            initial_batch_items
+        );
+
+        // 重置计数，仅在正文末尾手记追加 11 个字并用 update_note_content_fast 保存
+        single_calls.store(0, Ordering::SeqCst);
+        batch_item_calls.store(0, Ordering::SeqCst);
+        let edited_body = format!("{}\n补充手记十一字记录", base_body);
+        let (saved, needs_async) = vault
+            .update_note_content_fast(&note.meta.id, edited_body, None, None)
+            .unwrap();
+        assert!(needs_async);
+        assert_eq!(
+            single_calls.load(Ordering::SeqCst),
+            0,
+            "update_note_content_fast must NOT run sync dense embedding"
+        );
+        assert_eq!(
+            batch_item_calls.load(Ordering::SeqCst),
+            0,
+            "update_note_content_fast must NOT run sync chunk embedding"
+        );
+        // FTS5 必须立刻可搜到新改的 11 个字
+        let fts_hits = vault
+            .search_notes(&SearchQuery {
+                query: "补充手记十一字记录".into(),
+                mode: SearchMode::Keyword,
+                limit: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(fts_hits.iter().any(|h| h.note.id == saved.meta.id));
+
+        // 后台回填：整篇 1 次 + 子块仅重算真正变更的那 1~2 个子块（未变逐字稿与正文子块 100% 复用）
+        assert!(vault.backfill_note_embedding(&saved.meta.id).unwrap());
+        assert_eq!(single_calls.load(Ordering::SeqCst), 1);
+        let recomputed_chunks = batch_item_calls.load(Ordering::SeqCst);
+        assert!(
+            recomputed_chunks <= 2,
+            "editing tail of hand notes must reuse unchanged body & transcript chunks, recomputed={}",
+            recomputed_chunks
+        );
+
+        // 再次无改动回填：整篇 embed_hash 短路 + 分区指纹短路，0 次整篇推理且 0 个子块重算
+        single_calls.store(0, Ordering::SeqCst);
+        batch_item_calls.store(0, Ordering::SeqCst);
+        assert!(!vault.backfill_note_embedding(&saved.meta.id).unwrap());
+        assert_eq!(
+            single_calls.load(Ordering::SeqCst),
+            0,
+            "unchanged note backfill must short-circuit doc embedding via embed_hash"
+        );
+        assert_eq!(
+            batch_item_calls.load(Ordering::SeqCst),
+            0,
+            "unchanged note backfill must embed 0 chunks"
+        );
+
+        // 同步 update_note_content 路径同样必须复用未变更正文与逐字稿子块（绝不因 upsert 清理缓存而全量重算）
+        batch_item_calls.store(0, Ordering::SeqCst);
+        let sync_edited = format!("{}\n再次微调手记五字", saved.body);
+        vault
+            .update_note_content(&saved.meta.id, sync_edited, None, None)
+            .unwrap();
+        let sync_recomputed = batch_item_calls.load(Ordering::SeqCst);
+        assert!(
+            sync_recomputed <= 2,
+            "sync update_note_content must also reuse unchanged chunks, recomputed={}",
+            sync_recomputed
+        );
+    }
+
+    #[test]
+    fn three_region_isolation_embed_hash_short_circuit_title_decoupling_and_head_resync() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingGemmaEmbedder {
+            inner: crate::embedder::LocalLexicalEmbedder,
+            single_calls: Arc<AtomicUsize>,
+            batch_item_calls: Arc<AtomicUsize>,
+        }
+
+        impl Embedder for CountingGemmaEmbedder {
+            fn model_id(&self) -> &str {
+                "embeddinggemma-300m-q4"
+            }
+            fn dims(&self) -> usize {
+                self.inner.dims()
+            }
+            fn is_dense_semantic(&self) -> bool {
+                true
+            }
+            fn embed_document(&self, text: &str) -> Vec<f32> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.embed_document(text)
+            }
+            fn try_embed_document(&self, text: &str) -> Option<Vec<f32>> {
+                self.single_calls.fetch_add(1, Ordering::SeqCst);
+                Some(self.inner.embed_document(text))
+            }
+            fn try_embed_documents_batch(&self, texts: &[String]) -> Vec<Option<Vec<f32>>> {
+                self.batch_item_calls.fetch_add(texts.len(), Ordering::SeqCst);
+                texts
+                    .iter()
+                    .map(|t| Some(self.inner.embed_document(t)))
+                    .collect()
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let single_calls = Arc::new(AtomicUsize::new(0));
+        let batch_item_calls = Arc::new(AtomicUsize::new(0));
+        let embedder: Arc<dyn Embedder> = Arc::new(CountingGemmaEmbedder {
+            inner: crate::embedder::LocalLexicalEmbedder::default(),
+            single_calls: Arc::clone(&single_calls),
+            batch_item_calls: Arc::clone(&batch_item_calls),
+        });
+        let vault = Vault::open_with_shared_embedder(dir.path(), embedder, 14, Vec::new()).unwrap();
+
+        // 构造含长 AI 纪要（>2000 字，超出 1600 有效前缀窗口）+ 多段手记 + 长逐字稿的会议笔记
+        let summary_block = format!(
+            "<!-- mote:summary:start -->\n## 会议纪要\n\n{}\n<!-- mote:summary:end -->",
+            (0..35)
+                .map(|i| format!(
+                    "纪要条目 {}：系统架构评审确定采用三区硬隔离、局部 Diff 与端侧内存治理方案，降低长文编辑内存尖峰。",
+                    i + 1
+                ))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        );
+        let notes_paragraphs: Vec<String> = (0..55)
+            .map(|i| {
+                format!(
+                    "手记段落 {}：记录项目阶段性风险点、数据库索引压测曲线以及客户端防抖调度验收细则，编号 TAG-{}。",
+                    i + 1,
+                    1000 + i
+                )
+            })
+            .collect();
+        let notes_block = format!("## 我的手记\n\n{}", notes_paragraphs.join("\n\n"));
+        let full_body = format!("{}\n\n{}", summary_block, notes_block);
+
+        let (note, needs_async_create) = vault
+            .create_note_fast(CreateNoteInput {
+                body: full_body.clone(),
+                title: Some("季度架构复盘会".into()),
+                topics: Some(vec!["研发".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(needs_async_create);
+        assert_eq!(single_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(batch_item_calls.load(Ordering::SeqCst), 0);
+
+        let rec = RecordingMeta {
+            id: "rec-3reg-1".to_string(),
+            created_at: Local::now(),
+            duration_secs: 900,
+            audio_rel_path: ".mote/recordings/rec-3reg-1.m4a".to_string(),
+            transcript_rel_path: ".mote/recordings/rec-3reg-1.transcript.md".to_string(),
+            template_id: None,
+            dual_track: true,
+        };
+        let (_, needs_attach) = vault.attach_recording_fast(&note.meta.id, rec.clone()).unwrap();
+        assert!(needs_attach);
+        let segs: Vec<TranscriptSegment> = (0..45)
+            .map(|i| TranscriptSegment {
+                start_ms: (i as u64) * 15_000,
+                end_ms: ((i + 1) as u64) * 15_000,
+                track: AudioTrack::Other,
+                text: format!(
+                    "第 {} 句会议原声转写：详细讨论亚太区容灾切换、冷启动延迟与存储分片策略。",
+                    i + 1
+                ),
+            })
+            .collect();
+        let (_, _, needs_tr) = vault
+            .replace_recording_transcript_fast(&note.meta.id, &rec.id, &segs)
+            .unwrap();
+        assert!(needs_tr);
+        assert_eq!(single_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(batch_item_calls.load(Ordering::SeqCst), 0);
+
+        // 首次完整后台回填
+        let first_out = vault.backfill_note_embedding_detailed(&note.meta.id).unwrap();
+        assert!(first_out.updated_vectors);
+        assert!(!first_out.metadata_changed);
+        assert_eq!(single_calls.load(Ordering::SeqCst), 1);
+        let initial_chunks = batch_item_calls.load(Ordering::SeqCst);
+        assert!(initial_chunks >= 12, "initial_chunks={}", initial_chunks);
+
+        // 场景 A：仅在手记末尾新增 11 个字 -> 整篇向量 embed_hash 短路（0 推理），summary & transcript 0 重算，仅 notes 1~2 块重算
+        single_calls.store(0, Ordering::SeqCst);
+        batch_item_calls.store(0, Ordering::SeqCst);
+        let tail_edited = format!("{}\n\n补充手记十一字验证", full_body);
+        let (saved_tail, needs_tail) = vault
+            .update_note_content_fast(&note.meta.id, tail_edited.clone(), None, None)
+            .unwrap();
+        assert!(needs_tail);
+        let out_tail = vault
+            .backfill_note_embedding_detailed(&saved_tail.meta.id)
+            .unwrap();
+        assert!(out_tail.updated_vectors);
+        assert!(!out_tail.metadata_changed);
+        assert_eq!(
+            single_calls.load(Ordering::SeqCst),
+            0,
+            "editing tail beyond 1600-char doc window must skip whole-doc embedding via embed_hash"
+        );
+        let tail_recomputed = batch_item_calls.load(Ordering::SeqCst);
+        assert!(
+            tail_recomputed >= 1 && tail_recomputed <= 2,
+            "tail edit in notes should recompute only 1~2 chunks, got {}",
+            tail_recomputed
+        );
+
+        // 场景 B：幂等短路 —— 标题与正文完全未变化，update_note_content_fast 不推进版本且不触发异步回填
+        let ver_before_noop = saved_tail.meta.version;
+        let (noop_note, noop_needs_async) = vault
+            .update_note_content_fast(
+                &note.meta.id,
+                tail_edited.clone(),
+                Some("季度架构复盘会".into()),
+                Some(ver_before_noop),
+            )
+            .unwrap();
+        assert!(!noop_needs_async);
+        assert_eq!(noop_note.meta.version, ver_before_noop);
+
+        // 场景 C：仅修改标题 -> 决策 A1 标题解耦，0 子块重算（仅整篇向量 1 次）
+        single_calls.store(0, Ordering::SeqCst);
+        batch_item_calls.store(0, Ordering::SeqCst);
+        let (_, needs_title) = vault
+            .update_note_content_fast(
+                &note.meta.id,
+                tail_edited.clone(),
+                Some("季度架构深度复盘总纲".into()),
+                None,
+            )
+            .unwrap();
+        assert!(needs_title);
+        let out_title = vault.backfill_note_embedding_detailed(&note.meta.id).unwrap();
+        assert!(out_title.updated_vectors);
+        assert_eq!(single_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            batch_item_calls.load(Ordering::SeqCst),
+            0,
+            "changing title alone must recompute 0 chunks"
+        );
+
+        // 场景 D：在手记区开头插入新段落 -> 锚点抗漂移 Re-sync，大部分后续 notes 子块复用旧向量，summary & transcript 0 重算
+        single_calls.store(0, Ordering::SeqCst);
+        batch_item_calls.store(0, Ordering::SeqCst);
+        let notes_total_before = vault
+            .index
+            .load_note_chunks_for_region(&note.meta.id, REGION_NOTES, "embeddinggemma-300m-q4")
+            .unwrap()
+            .len();
+        assert!(notes_total_before >= 4);
+        let head_inserted_notes = format!(
+            "## 我的手记\n\n开头新插入的一段补充背景说明，用于验证抗漂移锚点自愈并复用后续子块。\n\n{}",
+            notes_paragraphs.join("\n\n")
+        );
+        let head_inserted_body = format!("{}\n\n{}", summary_block, head_inserted_notes);
+        vault
+            .update_note_content_fast(&note.meta.id, head_inserted_body, None, None)
+            .unwrap();
+        let out_head = vault.backfill_note_embedding_detailed(&note.meta.id).unwrap();
+        assert!(out_head.updated_vectors);
+        assert_eq!(single_calls.load(Ordering::SeqCst), 0);
+        let head_recomputed = batch_item_calls.load(Ordering::SeqCst);
+        assert!(
+            head_recomputed < notes_total_before,
+            "head insertion should resync and reuse unchanged downstream chunks: recomputed={} total_notes_chunks={}",
+            head_recomputed,
+            notes_total_before
+        );
+
+        // 场景 E：update_recording_template 仅改 Frontmatter，0 推理、0 子块重算
+        single_calls.store(0, Ordering::SeqCst);
+        batch_item_calls.store(0, Ordering::SeqCst);
+        let after_tpl = vault
+            .update_recording_template(&note.meta.id, &rec.id, "tpl-executive-summary")
+            .unwrap();
+        assert_eq!(
+            after_tpl.meta.recordings[0].template_id.as_deref(),
+            Some("tpl-executive-summary")
+        );
+        assert_eq!(single_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(batch_item_calls.load(Ordering::SeqCst), 0);
+
+        // 场景 F：外部文件编辑触发 sync_file_if_changed，不清除旧子块缓存，仅重算末尾 1~2 块
+        single_calls.store(0, Ordering::SeqCst);
+        batch_item_calls.store(0, Ordering::SeqCst);
+        let note_path = vault.note_path(&note.meta.id);
+        let raw_disk = fs::read_to_string(&note_path).unwrap();
+        fs::write(&note_path, format!("{}\n\n外部编辑器补充末尾一行。", raw_disk)).unwrap();
+        assert!(vault.sync_file_if_changed(&note_path).unwrap());
+        assert_eq!(
+            single_calls.load(Ordering::SeqCst),
+            0,
+            "external tail edit beyond doc window should also skip doc embedding via embed_hash"
+        );
+        let ext_recomputed = batch_item_calls.load(Ordering::SeqCst);
+        assert!(
+            ext_recomputed >= 1 && ext_recomputed <= 2,
+            "sync_file_if_changed must preserve and reuse unchanged chunk vectors, recomputed={}",
+            ext_recomputed
+        );
+
+        // 场景 G：全量 reindex 后必须已写入 embed_hash，首次末尾编辑即刻触发 0 次整篇向量短路
+        vault.reindex().unwrap();
+        assert!(
+            vault
+                .index
+                .get_note_embedding_hash(&note.meta.id, "embeddinggemma-300m-q4")
+                .unwrap()
+                .is_some(),
+            "reindex must persist embed_hash for subsequent short-circuit"
+        );
+        single_calls.store(0, Ordering::SeqCst);
+        batch_item_calls.store(0, Ordering::SeqCst);
+        let after_reindex_note = vault.get_note(&note.meta.id).unwrap();
+        vault
+            .update_note_content_fast(
+                &note.meta.id,
+                format!("{}\n\nreindex 后首次末尾追加十一字", after_reindex_note.body),
+                None,
+                None,
+            )
+            .unwrap();
+        let after_reindex_out = vault.backfill_note_embedding_detailed(&note.meta.id).unwrap();
+        assert!(after_reindex_out.updated_vectors);
+        assert_eq!(
+            single_calls.load(Ordering::SeqCst),
+            0,
+            "first tail edit right after reindex must short-circuit whole-doc embedding via embed_hash"
+        );
+        let after_reindex_chunks = batch_item_calls.load(Ordering::SeqCst);
+        assert!(
+            after_reindex_chunks >= 1 && after_reindex_chunks <= 2,
+            "first tail edit after reindex should only recompute 1~2 chunks, got {}",
+            after_reindex_chunks
+        );
+    }
+
+    #[test]
+    fn backfill_discards_stale_writeback_when_note_version_advances_during_inference() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RacingEmbedder {
+            inner: crate::embedder::LocalLexicalEmbedder,
+            vault_root: PathBuf,
+            target_note_id: Mutex<Option<String>>,
+            raced: Arc<AtomicBool>,
+        }
+
+        impl Embedder for RacingEmbedder {
+            fn model_id(&self) -> &str {
+                "mock-racing-dense-v1"
+            }
+            fn dims(&self) -> usize {
+                self.inner.dims()
+            }
+            fn is_dense_semantic(&self) -> bool {
+                true
+            }
+            fn embed_document(&self, text: &str) -> Vec<f32> {
+                self.inner.embed_document(text)
+            }
+            fn try_embed_document(&self, text: &str) -> Option<Vec<f32>> {
+                if !self.raced.swap(true, Ordering::SeqCst) {
+                    if let Some(nid) = self.target_note_id.lock().unwrap().clone() {
+                        // 模拟 ONNX 推理期间用户并发敲字保存推进 version
+                        let other_vault = Vault::open(&self.vault_root).unwrap();
+                        other_vault
+                            .update_note_content(
+                                &nid,
+                                "并发编辑后的最新版本正文内容，旧推理结果必须被丢弃。".into(),
+                                None,
+                                None,
+                            )
+                            .unwrap();
+                    }
+                }
+                Some(self.inner.embed_document(text))
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let raced = Arc::new(AtomicBool::new(false));
+        let racing = Arc::new(RacingEmbedder {
+            inner: crate::embedder::LocalLexicalEmbedder::default(),
+            vault_root: dir.path().to_path_buf(),
+            target_note_id: Mutex::new(None),
+            raced: Arc::clone(&raced),
+        });
+        let vault = Vault::open_with_shared_embedder(
+            dir.path(),
+            Arc::clone(&racing) as Arc<dyn Embedder>,
+            14,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let (note, needs_async) = vault
+            .create_note_fast(CreateNoteInput {
+                body: "第一版草稿正文，触发后台回填期间会被并发覆盖。".into(),
+                title: Some("并发防覆盖测试".into()),
+                topics: Some(vec!["研发".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(needs_async);
+        *racing.target_note_id.lock().unwrap() = Some(note.meta.id.clone());
+
+        // 第一次回填在推理期间遭遇版本推进，必须丢弃陈旧写回
+        let outcome = vault.backfill_note_embedding_detailed(&note.meta.id).unwrap();
+        assert!(raced.load(Ordering::SeqCst));
+        assert!(!outcome.updated_vectors);
+        assert!(!outcome.metadata_changed);
+        assert!(
+            vault
+                .index
+                .get_note_embedding_hash(&note.meta.id, "mock-racing-dense-v1")
+                .unwrap()
+                .is_none(),
+            "stale backfill must NOT write embed_hash into note_embeddings"
+        );
+
+        // 紧接着针对最新版本的回填应当正常落库
+        let fresh_outcome = vault.backfill_note_embedding_detailed(&note.meta.id).unwrap();
+        assert!(fresh_outcome.updated_vectors);
+        assert!(vault
+            .index
+            .get_note_embedding_hash(&note.meta.id, "mock-racing-dense-v1")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn fast_write_bypasses_and_warm_legacy_chunk_metadata_zero_inference() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingDense {
+            inner: crate::embedder::LocalLexicalEmbedder,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Embedder for CountingDense {
+            fn model_id(&self) -> &str {
+                "mock-fast-dense-v1"
+            }
+            fn dims(&self) -> usize {
+                self.inner.dims()
+            }
+            fn is_dense_semantic(&self) -> bool {
+                true
+            }
+            fn embed_document(&self, text: &str) -> Vec<f32> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.embed_document(text)
+            }
+            fn try_embed_document(&self, text: &str) -> Option<Vec<f32>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Some(self.inner.embed_document(text))
+            }
+            fn try_embed_documents_batch(&self, texts: &[String]) -> Vec<Option<Vec<f32>>> {
+                self.calls.fetch_add(texts.len(), Ordering::SeqCst);
+                texts
+                    .iter()
+                    .map(|t| Some(self.inner.embed_document(t)))
+                    .collect()
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let embedder: Arc<dyn Embedder> = Arc::new(CountingDense {
+            inner: crate::embedder::LocalLexicalEmbedder::default(),
+            calls: Arc::clone(&calls),
+        });
+        let vault = Vault::open_with_shared_embedder(dir.path(), embedder, 14, Vec::new()).unwrap();
+
+        // 1. 验证全部 *_fast 旁路在稠密模型下均 0 同步推理且返回 needs_async == true
+        let (n1, f1) = vault
+            .create_note_fast(CreateNoteInput {
+                body: "卡片一内容，用于合并与拆分快速路径测试。".into(),
+                topics: Some(vec!["测试".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let (n2, f2) = vault
+            .create_note_fast(CreateNoteInput {
+                body: "卡片二内容，将被合并至卡片一。".into(),
+                topics: Some(vec!["测试".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(f1 && f2);
+
+        let (merged, f_merge) = vault.merge_notes_fast(&n1.meta.id, &n2.meta.id).unwrap();
+        assert!(f_merge);
+        assert!(merged.body.contains("卡片二内容"));
+
+        let (sp1, sp2, f_split) = vault
+            .split_note_fast(&merged.meta.id, "前半段内容".into(), "后半段拆出内容".into())
+            .unwrap();
+        assert!(f_split);
+        assert_eq!(sp1.body, "前半段内容");
+        assert_eq!(sp2.body, "后半段拆出内容");
+
+        vault.trash_note(&sp2.meta.id).unwrap();
+        let (restored, f_restore) = vault.restore_note_fast(&sp2.meta.id).unwrap();
+        assert!(f_restore);
+        assert!(restored.meta.deleted_at.is_none());
+
+        let rec = RecordingMeta {
+            id: "rec-fast-del".into(),
+            created_at: Local::now(),
+            duration_secs: 60,
+            audio_rel_path: ".mote/recordings/rec-fast-del.m4a".into(),
+            transcript_rel_path: ".mote/recordings/rec-fast-del.transcript.md".into(),
+            template_id: None,
+            dual_track: false,
+        };
+        let (_, f_att) = vault.attach_recording_fast(&sp1.meta.id, rec.clone()).unwrap();
+        assert!(f_att);
+        let (_, f_del) = vault.delete_recording_fast(&sp1.meta.id, &rec.id).unwrap();
+        assert!(f_del);
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "all *_fast write bypasses must perform 0 sync dense embeddings"
+        );
+
+        // 2. 验证存量老库零推理预热 warm_legacy_chunk_metadata
+        let summary_text = "AI 纪要结论：统一使用端侧增量架构，降低内存占用。".repeat(25);
+        let notes_text = "手记补充内容：确认发布前压测通过且零回归。".repeat(25);
+        let legacy_body = format!(
+            "<!-- mote:summary:start -->\n## 摘要\n{}\n<!-- mote:summary:end -->\n\n## 手记\n{}",
+            summary_text, notes_text
+        );
+        let (legacy_note, _) = vault
+            .create_note_fast(CreateNoteInput {
+                body: legacy_body.clone(),
+                title: Some("老库笔记".into()),
+                topics: Some(vec!["研发".into()]),
+                lock_topics: true,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // 模拟老库中 region='' 且 text_hash='' 的旧子块行（使用真实偏移切片）
+        let sum_specs = build_body_region_chunks(&legacy_note.meta.id, &legacy_body, REGION_SUMMARY);
+        let notes_specs = build_body_region_chunks(&legacy_note.meta.id, &legacy_body, REGION_NOTES);
+        assert!(!sum_specs.is_empty() && !notes_specs.is_empty());
+        let dummy_vec = crate::embedder::LocalLexicalEmbedder::default().embed_document("legacy");
+        let legacy_items: Vec<ChunkInsertItem> = sum_specs
+            .iter()
+            .chain(notes_specs.iter())
+            .enumerate()
+            .map(|(i, s)| ChunkInsertItem {
+                chunk_id: format!("{}#body#{}", legacy_note.meta.id, i),
+                region: String::new(),
+                source_kind: "body".to_string(),
+                seq: i,
+                heading_path: s.heading_path.clone(),
+                parent_idx: s.parent_idx,
+                parent_start: s.parent_start,
+                parent_end: s.parent_end,
+                child_start: s.child_start,
+                child_end: s.child_end,
+                text_hash: String::new(),
+                vector: dummy_vec.clone(),
+            })
+            .collect();
+        let expected_legacy_count = legacy_items.len();
+        vault
+            .index
+            .replace_note_chunks(
+                &legacy_note.meta.id,
+                "mock-fast-dense-v1",
+                &legacy_items,
+                &legacy_note.meta.updated_at.to_rfc3339(),
+            )
+            .unwrap();
+
+        calls.store(0, Ordering::SeqCst);
+        let warmed = vault.warm_legacy_chunk_metadata(50).unwrap();
+        assert_eq!(warmed, expected_legacy_count);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "warm_legacy_chunk_metadata must perform ZERO ONNX inferences"
+        );
+        // 二次预热幂等返回 0
+        assert_eq!(vault.warm_legacy_chunk_metadata(50).unwrap(), 0);
+
+        // 验证老子块已按区间准确标好 summary / notes 且补齐了非空 text_hash
+        let warmed_rows = vault
+            .index
+            .load_all_note_chunks_raw(&legacy_note.meta.id, "mock-fast-dense-v1")
+            .unwrap();
+        assert!(warmed_rows.iter().all(|r| !r.text_hash.is_empty()));
+        assert!(warmed_rows.iter().any(|r| r.region == REGION_SUMMARY));
+        assert!(warmed_rows.iter().any(|r| r.region == REGION_NOTES));
+
+        // 随后执行 backfill_note_embedding_detailed，应 100% 复用预热好的老子块向量（0 子块推理！）
+        calls.store(0, Ordering::SeqCst);
+        let out = vault
+            .backfill_note_embedding_detailed(&legacy_note.meta.id)
+            .unwrap();
+        assert!(out.updated_vectors);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "after warming legacy metadata, backfill should only compute whole-doc vector (1 call) and reuse 100% of warmed chunks"
+        );
     }
 }

@@ -469,10 +469,13 @@ function buildMockAsrPresetsSnapshot(): AsrPresetsSnapshot {
         ],
         hardware_check: {
           level: "recommended",
+          block_reason: "ok",
           can_download: true,
           requires_confirmation: false,
+          estimated_peak_mb: 550,
+          is_default_pick: true,
           headline: "当前设备可流畅运行轻量模型",
-          reasons: ["可用磁盘空间充足（120.4 GB）", "内存占用低（约 350 MB 峰值）"],
+          reasons: ["可用磁盘空间充足（120.4 GB）", "内存占用低（约 550 MB 峰值）"],
         },
       },
       {
@@ -493,8 +496,11 @@ function buildMockAsrPresetsSnapshot(): AsrPresetsSnapshot {
         ],
         hardware_check: {
           level: "recommended",
+          block_reason: "ok",
           can_download: true,
           requires_confirmation: false,
+          estimated_peak_mb: 2200,
+          is_default_pick: false,
           headline: "Apple Silicon + 24 GB 内存，推荐运行高精度档",
           reasons: ["Apple arm64 芯片", "总内存 24.0 GB ≥ 16 GB", "可用磁盘 120.4 GB ≥ 2.5 GB"],
         },
@@ -513,8 +519,11 @@ function buildMockAsrPresetsSnapshot(): AsrPresetsSnapshot {
         files: [],
         hardware_check: {
           level: "recommended",
-          can_download: true,
+          block_reason: "ok",
+          can_download: false,
           requires_confirmation: false,
+          estimated_peak_mb: 0,
+          is_default_pick: false,
           headline: "云端推理无本机硬件限制",
           reasons: ["无需下载大模型权重"],
         },
@@ -1740,6 +1749,14 @@ export const mockApi = {
 
   async getModelStatus(): Promise<ModelPresetsSnapshot> {
     const preset = mockConfig.embedding_preset;
+    const hardware = {
+      arch: "arm64",
+      cpu_brand: "Apple Silicon (Preview)",
+      physical_cores: 8,
+      total_memory_gb: 24,
+      available_memory_gb: 14.5,
+      disk_free_gb: 120.4,
+    };
     const presets: ModelPresetsSnapshot["presets"] = [
       {
         preset: "embedding-gemma300m-q4",
@@ -1748,15 +1765,25 @@ export const mockApi = {
         repo_id: "onnx-community/embeddinggemma-300m-ONNX",
         filename: "onnx/model_q4.onnx",
         dims: 512,
-        max_context_tokens: 2048,
+        max_context_tokens: 1024,
         approx_size_mb: 220,
-        description: "默认推荐：2048 长上下文覆盖 95% 笔记免切块，中英混写表现均衡，空闲 60s 自动卸载释放内存。",
+        description: "中英混写表现均衡，1024 上下文配合长文智能分段，空闲 60s 自动卸载释放内存。",
         download_url: "https://huggingface.co/onnx-community/embeddinggemma-300m-ONNX/resolve/main/onnx/model_q4.onnx",
         cache_path: "~/.config/mote/models/embeddinggemma-300m-q4/model_q4.onnx",
         cache_dir: "~/.config/mote/models/embeddinggemma-300m-q4",
         downloaded: false,
         local_size_bytes: null,
         files: [],
+        hardware_check: {
+          level: "recommended",
+          block_reason: "ok",
+          can_download: true,
+          requires_confirmation: false,
+          estimated_peak_mb: 1000,
+          is_default_pick: true,
+          headline: "当前设备可流畅运行该模型",
+          reasons: ["总内存 24.0 GB 充足", "可用磁盘 120.4 GB ≥ 0.7 GB"],
+        },
       },
       {
         preset: "bge-small-zh-v15-int8",
@@ -1774,6 +1801,16 @@ export const mockApi = {
         downloaded: false,
         local_size_bytes: null,
         files: [],
+        hardware_check: {
+          level: "recommended",
+          block_reason: "ok",
+          can_download: true,
+          requires_confirmation: false,
+          estimated_peak_mb: 150,
+          is_default_pick: false,
+          headline: "轻量低开销，各类机型均可流畅运行",
+          reasons: ["可用磁盘 120.4 GB ≥ 0.2 GB"],
+        },
       },
       {
         preset: "qwen3-embedding06b-q4",
@@ -1791,6 +1828,16 @@ export const mockApi = {
         downloaded: false,
         local_size_bytes: null,
         files: [],
+        hardware_check: {
+          level: "recommended",
+          block_reason: "ok",
+          can_download: true,
+          requires_confirmation: false,
+          estimated_peak_mb: 1800,
+          is_default_pick: false,
+          headline: "大内存设备可流畅运行高精度模型",
+          reasons: ["总内存 24.0 GB ≥ 24 GB", "可用磁盘 120.4 GB ≥ 1.2 GB"],
+        },
       },
       {
         preset: "lexical-only",
@@ -1808,6 +1855,16 @@ export const mockApi = {
         downloaded: true,
         local_size_bytes: 0,
         files: [],
+        hardware_check: {
+          level: "recommended",
+          block_reason: "ok",
+          can_download: false,
+          requires_confirmation: false,
+          estimated_peak_mb: 0,
+          is_default_pick: false,
+          headline: "零模型内存占用，所有设备流畅运行",
+          reasons: [],
+        },
       },
     ];
     return {
@@ -1823,6 +1880,7 @@ export const mockApi = {
             : "模型尚未下载到本地，当前自动降级为 0MB 本地词项兜底引擎",
       },
       presets,
+      hardware,
       hf_endpoint: mockConfig.hf_endpoint ?? "https://huggingface.co",
       cache_dir: "~/.config/mote/models",
     };
@@ -1831,6 +1889,7 @@ export const mockApi = {
   async downloadModel(
     preset: EmbeddingPreset,
     _hfEndpoint?: string | null,
+    _opts?: { force?: boolean },
   ): Promise<ModelPresetsSnapshot> {
     const progress: ModelDownloadProgress = {
       preset,
@@ -1866,6 +1925,15 @@ export const mockApi = {
         mockConfig.reranker_api_model?.trim(),
     );
 
+    const hardware = {
+      arch: "arm64",
+      cpu_brand: "Apple Silicon (Preview)",
+      physical_cores: 8,
+      total_memory_gb: 24,
+      available_memory_gb: 14.5,
+      disk_free_gb: 120.4,
+    };
+
     const presets: RerankerPresetsSnapshot["presets"] = [
       {
         preset: "jina-reranker-v2-base-int8",
@@ -1883,6 +1951,16 @@ export const mockApi = {
         cache_dir: "~/.config/mote/models/jina-reranker-v2-base-int8",
         downloaded: jinaDownloaded,
         local_size_bytes: jinaDownloaded ? 293_601_280 : null,
+        hardware_check: {
+          level: "recommended",
+          block_reason: "ok",
+          can_download: true,
+          requires_confirmation: false,
+          estimated_peak_mb: 750,
+          is_default_pick: false,
+          headline: "当前设备可流畅运行该重排模型",
+          reasons: ["总内存 24.0 GB ≥ 16 GB", "可用磁盘 120.4 GB ≥ 0.8 GB"],
+        },
       },
       {
         preset: "bge-reranker-v2-m3-int8",
@@ -1900,6 +1978,16 @@ export const mockApi = {
         cache_dir: "~/.config/mote/models/bge-reranker-v2-m3-int8",
         downloaded: bgeDownloaded,
         local_size_bytes: bgeDownloaded ? 597_688_320 : null,
+        hardware_check: {
+          level: "recommended",
+          block_reason: "ok",
+          can_download: true,
+          requires_confirmation: false,
+          estimated_peak_mb: 1500,
+          is_default_pick: false,
+          headline: "大内存设备可流畅运行高精重排模型",
+          reasons: ["总内存 24.0 GB ≥ 24 GB", "可用磁盘 120.4 GB ≥ 1.6 GB"],
+        },
       },
     ];
 
@@ -1940,6 +2028,7 @@ export const mockApi = {
         fallback_reason,
       },
       presets,
+      hardware,
       hf_endpoint: mockConfig.hf_endpoint ?? "https://huggingface.co",
       cache_dir: "~/.config/mote/models",
     };
@@ -1947,6 +2036,7 @@ export const mockApi = {
 
   async downloadRerankerPreset(
     preset: RerankerPreset,
+    _opts?: { hfEndpoint?: string | null; force?: boolean },
   ): Promise<RerankerPresetsSnapshot> {
     const totalBytes =
       preset === "bge-reranker-v2-m3-int8" ? 597_688_320 : 293_601_280;

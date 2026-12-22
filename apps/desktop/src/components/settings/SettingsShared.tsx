@@ -9,8 +9,12 @@ import {
   Terminal,
 } from "lucide-react";
 import type { SettingsTabId } from "@/store/useMoteStore";
-import type { TranslationKey } from "@/i18n";
-import type { GlobalConfig } from "@/types/mote";
+import { useI18n, type TranslationKey } from "@/i18n";
+import type {
+  GlobalConfig,
+  ModelHardwareCheck,
+  SystemHardwareSummary,
+} from "@/types/mote";
 
 export type CommitConfigPatch = (
   patch: Partial<GlobalConfig>,
@@ -171,4 +175,134 @@ export function FieldGroup({
 export function formatBytesMb(bytes?: number | null): string {
   if (!bytes || bytes <= 0) return "0 MB";
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** 仅当因内存不足被阻止、且未下载且未激活时直接隐藏卡片（保留磁盘不足与历史已用兜底） */
+export function shouldHideModelByHardware(
+  check: ModelHardwareCheck | undefined,
+  downloaded: boolean,
+  active: boolean,
+): boolean {
+  return (
+    check?.level === "blocked" &&
+    check.block_reason === "memory" &&
+    !downloaded &&
+    !active
+  );
+}
+
+export function formatPeakMemoryShort(peakMb: number): string {
+  if (peakMb >= 1000) {
+    return `${(peakMb / 1000).toFixed(1)} GB`;
+  }
+  return `${peakMb} MB`;
+}
+
+export function formatHardwareCheckTooltip(
+  check: ModelHardwareCheck,
+  hardware: SystemHardwareSummary | null | undefined,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): string {
+  const lines: string[] = [];
+  const metaParts: string[] = [];
+  if (hardware && hardware.total_memory_gb > 0) {
+    const gb =
+      hardware.total_memory_gb % 1 === 0
+        ? hardware.total_memory_gb.toFixed(0)
+        : hardware.total_memory_gb.toFixed(1);
+    metaParts.push(t("settings.model.tooltipDeviceMem", { gb }));
+  }
+  if (check.estimated_peak_mb > 0) {
+    metaParts.push(
+      check.estimated_peak_mb >= 1000
+        ? t("settings.model.tooltipPeakGb", {
+            gb: (check.estimated_peak_mb / 1000).toFixed(1),
+          })
+        : t("settings.model.tooltipPeakMb", { mb: check.estimated_peak_mb }),
+    );
+  }
+  if (metaParts.length > 0) {
+    lines.push(metaParts.join(" · "));
+  }
+  if (check.headline) {
+    lines.push(check.headline);
+  }
+  for (const reason of check.reasons) {
+    if (reason) lines.push(`· ${reason}`);
+  }
+  return lines.join("\n");
+}
+
+export function getBlockedActionLabel(
+  check: ModelHardwareCheck | undefined,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): string {
+  if (check?.block_reason === "disk") return t("settings.model.hwLowDisk");
+  if (check?.block_reason === "memory") return t("settings.model.hwLowMemory");
+  return t("settings.model.hwUnsupported");
+}
+
+export function ModelHardwareBadges({
+  check,
+  hardware,
+  showTier = true,
+  forceDefaultPick = false,
+}: {
+  check?: ModelHardwareCheck;
+  hardware?: SystemHardwareSummary | null;
+  showTier?: boolean;
+  forceDefaultPick?: boolean;
+}) {
+  const { t } = useI18n();
+  const isDefaultPick = Boolean(check?.is_default_pick || forceDefaultPick);
+  const tooltip = check ? formatHardwareCheckTooltip(check, hardware, t) : undefined;
+
+  const renderTier = () => {
+    if (!check || (!showTier && check.level === "recommended")) return null;
+    if (check.level === "recommended") {
+      return (
+        <span
+          title={tooltip}
+          className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300"
+        >
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+          <span>{t("settings.model.hwRecommended")}</span>
+        </span>
+      );
+    }
+    if (check.level === "caution") {
+      return (
+        <span
+          title={tooltip}
+          className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300"
+        >
+          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+          <span>{t("settings.model.hwCaution")}</span>
+        </span>
+      );
+    }
+    return (
+      <span
+        title={tooltip}
+        className="inline-flex items-center gap-1 rounded-full bg-red-500/12 px-2 py-0.5 text-[10.5px] font-medium text-red-600 dark:text-red-400"
+      >
+        <span className="h-1.5 w-1.5 rounded-full bg-red-500" />
+        <span>{getBlockedActionLabel(check, t)}</span>
+      </span>
+    );
+  };
+
+  return (
+    <>
+      {isDefaultPick && (
+        <span
+          title={tooltip}
+          className="inline-flex items-center rounded-full bg-[var(--mote-accent-soft)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--mote-accent)]"
+        >
+          {t("settings.model.defaultPick")}
+        </span>
+      )}
+      {renderTier()}
+    </>
+  );
 }

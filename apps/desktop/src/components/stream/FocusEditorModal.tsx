@@ -286,7 +286,10 @@ export function FocusEditorModal() {
   );
 
   const flushDraftSnapshot = useCallback(
-    async (snapshot: PendingFocusDraft | null): Promise<string | null> => {
+    async (
+      snapshot: PendingFocusDraft | null,
+      opts?: { urgent?: boolean },
+    ): Promise<string | null> => {
       if (timerRef.current) {
         clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -295,12 +298,14 @@ export function FocusEditorModal() {
         return snapshot?.noteId ?? null;
       }
 
+      const saveOpts = opts?.urgent ? { urgent: true } : undefined;
+
       if (!snapshot.noteId) {
         if (materializeInFlightRef.current?.sessionKey === snapshot.sessionKey) {
           const realId = await materializeInFlightRef.current.promise;
           if (realId && snapshot.dirty && !snapshot.isTrash) {
             snapshot.dirty = false;
-            await saveCardContent(realId, snapshot.body, snapshot.title);
+            await saveCardContent(realId, snapshot.body, snapshot.title, saveOpts);
           }
           return realId;
         }
@@ -315,15 +320,18 @@ export function FocusEditorModal() {
         return snapshot.noteId;
       }
       snapshot.dirty = false;
-      await saveCardContent(snapshot.noteId, snapshot.body, snapshot.title);
+      await saveCardContent(snapshot.noteId, snapshot.body, snapshot.title, saveOpts);
       return snapshot.noteId;
     },
     [materializeDraftSnapshot, saveCardContent],
   );
 
-  const flushSave = useCallback((): Promise<string | null> => {
-    return flushDraftSnapshot(draftRef.current);
-  }, [flushDraftSnapshot]);
+  const flushSave = useCallback(
+    (opts?: { urgent?: boolean }): Promise<string | null> => {
+      return flushDraftSnapshot(draftRef.current, opts);
+    },
+    [flushDraftSnapshot],
+  );
 
   const flushSaveRef = useRef(flushSave);
   flushSaveRef.current = flushSave;
@@ -352,7 +360,7 @@ export function FocusEditorModal() {
   useEffect(() => {
     if (!sessionKey || (!note && !draftSession)) {
       if (draftRef.current) {
-        void flushDraftSnapshot(draftRef.current);
+        void flushDraftSnapshot(draftRef.current, { urgent: true });
         draftRef.current = null;
       }
       setStateSessionKey(null);
@@ -429,7 +437,7 @@ export function FocusEditorModal() {
     return () => {
       const leaving = draftRef.current;
       if (leaving && leaving.sessionKey === sessionKey) {
-        void flushDraftSnapshot(leaving).then((flushedId) => {
+        void flushDraftSnapshot(leaving, { urgent: true }).then((flushedId) => {
           const targetId = flushedId ?? leaving.noteId;
           if (targetId && !leaving.isTrash) {
             void moteApi.closeNoteHistorySession(targetId);
@@ -449,7 +457,7 @@ export function FocusEditorModal() {
       splitResizeCleanupRef.current?.();
       splitResizeCleanupRef.current = null;
       if (draftRef.current) {
-        void flushDraftSnapshotRef.current(draftRef.current);
+        void flushDraftSnapshotRef.current(draftRef.current, { urgent: true });
         draftRef.current = null;
       }
     };
@@ -585,7 +593,7 @@ export function FocusEditorModal() {
           setTimePopoverOpen(false);
           return;
         }
-        void flushSave();
+        void flushSave({ urgent: true });
         closeFocusModal();
       }
     };
@@ -1359,7 +1367,7 @@ export function FocusEditorModal() {
             type="button"
             title={t("focus.backTooltip")}
             onClick={() => {
-              void flushSave();
+              void flushSave({ urgent: true });
               closeFocusModal();
             }}
             className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
@@ -2009,7 +2017,7 @@ export function FocusEditorModal() {
           onClose={() => setQuestionInsightsOpen(false)}
           onOpenSourceNote={(sourceId) => {
             setQuestionInsightsOpen(false);
-            void flushSave().then(() => openFocusModal(sourceId));
+            void flushSave({ urgent: true }).then(() => openFocusModal(sourceId));
           }}
         />
       )}

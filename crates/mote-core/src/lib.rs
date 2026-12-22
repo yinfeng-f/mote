@@ -5,6 +5,7 @@ pub mod docx_template;
 pub mod embedder;
 pub mod error;
 pub mod frontmatter;
+pub mod hardware;
 pub mod history;
 pub mod import;
 pub mod index;
@@ -29,8 +30,9 @@ pub use chunker::{
     ExtractedContext, NoteChunkSpec, LONG_NOTE_CHUNK_THRESHOLD_CHARS,
 };
 pub use config::{
-    config_file_path, default_vault_path, merge_hotwords, models_cache_dir, resolve_vault_path,
-    AsrPreset, EmbeddingPreset, GlobalConfig, RerankerPreset, ThemeMode, WritingStyle,
+    config_file_path, default_vault_path, merge_hotwords, models_cache_dir,
+    recommended_default_embedding_preset, resolve_vault_path, AsrPreset, EmbeddingPreset,
+    GlobalConfig, RerankerPreset, ThemeMode, WritingStyle,
 };
 pub use docx::{
     extract_docx_content_from_bytes, extract_docx_content_from_path, extract_docx_text_from_path,
@@ -45,6 +47,10 @@ pub use docx_template::{
 };
 pub use embedder::{Embedder, LocalLexicalEmbedder};
 pub use error::{MoteError, Result};
+pub use hardware::{
+    detect_system_hardware, evaluate_asr_hardware, evaluate_embedding_hardware,
+    evaluate_reranker_hardware, AsrHardwareCheck, ModelHardwareCheck, SystemHardwareSummary,
+};
 pub use history::{
     close_note_session_with_conn, compute_char_delta, get_revision_detail, history_db_path,
     list_note_revisions, list_recent_revisions, purge_note_history_with_conn,
@@ -78,13 +84,12 @@ pub use llm::{
 };
 pub use local_asr::{
     build_funasr_user_prompt, build_multipart_transcription_body, dedup_dual_track_segments,
-    detect_system_hardware, encode_pcm16k_to_wav_bytes, evaluate_hardware_for_preset,
-    format_transcript_markdown, generate_smoke_test_pcm_16k, normalize_asr_transcriptions_url,
-    parse_hotwords_prompt, parse_transcript_markdown, parse_transcription_response,
-    AsrConnectionTestResult, AsrDownloadProgress, AsrHardwareCheck, AsrModelStatus, AsrPresetInfo,
-    AsrPresetsSnapshot, AsrSmokeTestResult, FbankExtractor, LocalAsrManager, RemoteAsrClient,
-    SileroVadStream, SystemHardwareSummary, TranscribeProgressUpdate, VadConfig, VadSegment,
-    TRANSCRIBE_CANCELLED_MARKER,
+    encode_pcm16k_to_wav_bytes, evaluate_hardware_for_preset, format_transcript_markdown,
+    generate_smoke_test_pcm_16k, normalize_asr_transcriptions_url, parse_hotwords_prompt,
+    parse_transcript_markdown, parse_transcription_response, AsrConnectionTestResult,
+    AsrDownloadProgress, AsrModelStatus, AsrPresetInfo, AsrPresetsSnapshot, AsrSmokeTestResult,
+    FbankExtractor, LocalAsrManager, RemoteAsrClient, SileroVadStream, TranscribeProgressUpdate,
+    VadConfig, VadSegment, TRANSCRIBE_CANCELLED_MARKER,
 };
 pub use local_embed::{
     ActiveEmbeddingStatus, IdleManagedEmbedder, LocalModelManager, LocalModelPresetInfo,

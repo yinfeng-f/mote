@@ -368,6 +368,7 @@ export const moteApi = {
     title?: string | null;
     expectedVersion?: number | null;
     revisionSource?: RevisionSource | null;
+    urgent?: boolean;
   }): Promise<Note> {
     if (isTauriEnv()) {
       return invoke<Note>("update_note_content", {
@@ -376,6 +377,7 @@ export const moteApi = {
         title: input.title ?? null,
         expectedVersion: input.expectedVersion ?? null,
         revisionSource: input.revisionSource ?? null,
+        urgent: input.urgent ?? false,
       });
     }
     return (await getMockApi()).updateNoteContent(input);
@@ -712,14 +714,16 @@ export const moteApi = {
   async downloadModel(
     preset: EmbeddingPreset,
     hfEndpoint?: string | null,
+    opts?: { force?: boolean },
   ): Promise<ModelPresetsSnapshot> {
     if (isTauriEnv()) {
       return invoke<ModelPresetsSnapshot>("download_model", {
         preset,
         hfEndpoint: hfEndpoint ?? null,
+        force: opts?.force ?? false,
       });
     }
-    return (await getMockApi()).downloadModel(preset, hfEndpoint);
+    return (await getMockApi()).downloadModel(preset, hfEndpoint, opts);
   },
 
   async deleteModel(preset: EmbeddingPreset): Promise<ModelPresetsSnapshot> {
@@ -738,13 +742,16 @@ export const moteApi = {
 
   async downloadRerankerPreset(
     preset: RerankerPreset,
+    opts?: { hfEndpoint?: string | null; force?: boolean },
   ): Promise<RerankerPresetsSnapshot> {
     if (isTauriEnv()) {
       return invoke<RerankerPresetsSnapshot>("download_reranker_preset", {
         preset,
+        hfEndpoint: opts?.hfEndpoint ?? null,
+        force: opts?.force ?? false,
       });
     }
-    return (await getMockApi()).downloadRerankerPreset(preset);
+    return (await getMockApi()).downloadRerankerPreset(preset, opts);
   },
 
   async deleteRerankerPreset(

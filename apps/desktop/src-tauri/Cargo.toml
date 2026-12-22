@@ -1,6 +1,6 @@
 [package]
 name = "mote-desktop"
-version = "0.2.6"
+version = "0.2.7"
 description = "Mote macOS minimalist local-first Markdown notes desktop shell"
 authors = ["jason"]
 edition = "2021"

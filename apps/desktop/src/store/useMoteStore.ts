@@ -617,7 +617,7 @@ interface MoteStoreState {
     id: string,
     body: string,
     title?: string | null,
-    opts?: { revisionSource?: RevisionSource },
+    opts?: { revisionSource?: RevisionSource; urgent?: boolean },
   ) => Promise<void>;
   openHistoryDrawer: (noteId: string) => void;
   closeHistoryDrawer: () => void;
@@ -1048,7 +1048,12 @@ function waitMs(ms: number): Promise<void> {
 const saveChainByNote = new Map<string, Promise<void>>();
 const pendingDraftByNote = new Map<
   string,
-  { body: string; title?: string | null; revisionSource?: RevisionSource }
+  {
+    body: string;
+    title?: string | null;
+    revisionSource?: RevisionSource;
+    urgent?: boolean;
+  }
 >();
 const autoOrganizeTimerByNote = new Map<string, ReturnType<typeof setTimeout>>();
 const autoOrganizedSnapByNote = new Map<
@@ -3651,6 +3656,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       title: title !== undefined ? title : prevDraft?.title,
       // 普通编辑覆盖旧未发草稿时绝不继承前一次 delete_notes / delete_generated 等破坏性来源
       revisionSource: opts?.revisionSource,
+      urgent: opts?.urgent,
     });
 
     const run = async () => {
@@ -3745,6 +3751,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           title: draft.title ?? null,
           expectedVersion,
           revisionSource: draft.revisionSource ?? null,
+          urgent: draft.urgent ?? false,
         });
         applySavedNote(updated);
       } catch (err) {
@@ -3774,6 +3781,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
                 title: draft.title ?? null,
                 expectedVersion: latest.meta.version,
                 revisionSource: draft.revisionSource ?? null,
+                urgent: draft.urgent ?? false,
               });
               applySavedNote(retried);
             } catch (retryErr) {

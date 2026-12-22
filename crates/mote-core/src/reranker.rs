@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 
 use crate::config::{models_cache_dir, GlobalConfig, RerankerPreset};
 use crate::error::{MoteError, Result};
+use crate::hardware::{
+    detect_system_hardware, evaluate_reranker_hardware, ModelHardwareCheck, SystemHardwareSummary,
+};
 use crate::local_embed::{ModelFileSpec, DEFAULT_HF_ENDPOINT, DEFAULT_IDLE_UNLOAD_TIMEOUT};
 use crate::query_parser::purify_question_for_fts;
 use crate::tokenizer::tokenize_for_query;
@@ -19,9 +22,9 @@ use crate::tokenizer::tokenize_for_query;
 const REMOTE_RERANK_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REMOTE_RERANK_TOTAL_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg_attr(not(feature = "local-onnx"), allow(dead_code))]
-const DEFAULT_ONNX_BATCH_SIZE: usize = 16;
+const DEFAULT_ONNX_BATCH_SIZE: usize = 8;
 #[cfg_attr(not(feature = "local-onnx"), allow(dead_code))]
-const DEFAULT_ONNX_MAX_PADDED_TOKENS: usize = 4096;
+const DEFAULT_ONNX_MAX_PADDED_TOKENS: usize = 2048;
 
 /// 参与重排的单条候选（可以是整篇短笔记，也可以是长笔记的某个命中子块）
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +124,7 @@ pub struct RerankerPresetInfo {
     pub downloaded: bool,
     pub local_size_bytes: Option<u64>,
     pub files: Vec<ModelFileSpec>,
+    pub hardware_check: ModelHardwareCheck,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +142,7 @@ pub struct ActiveRerankerStatus {
 pub struct RerankerPresetsSnapshot {
     pub status: ActiveRerankerStatus,
     pub presets: Vec<RerankerPresetInfo>,
+    pub hardware: SystemHardwareSummary,
     pub hf_endpoint: String,
     pub cache_dir: PathBuf,
 }
@@ -864,10 +869,15 @@ impl OnnxLocalReranker {
             .map(|t| t.clamp(1, 8))
             .unwrap_or_else(Self::default_threads);
 
+        let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
         let session = ort::session::Session::builder(&env)
             .map_err(|e| MoteError::Llm(format!("创建 Reranker SessionBuilder 失败: {}", e)))?
             .with_intra_threads(intra_threads)
             .map_err(|e| MoteError::Llm(format!("设置 Reranker 线程数失败: {}", e)))?
+            .with_memory_pattern(false)
+            .map_err(|e| MoteError::Llm(format!("关闭 Reranker memory pattern 失败: {}", e)))?
+            .with_execution_providers([cpu_ep])
+            .map_err(|e| MoteError::Llm(format!("配置 Reranker CPU EP 失败: {}", e)))?
             .commit_from_file(&onnx_path)
             .map_err(|e| {
                 MoteError::Llm(format!(
@@ -1148,6 +1158,10 @@ impl Reranker for OnnxLocalReranker {
                     raw_score: Some(raw_logit),
                 });
             }
+        }
+
+        if candidates.len() >= 4 {
+            crate::storage::release_unused_heap_memory();
         }
 
         sort_and_truncate_results(&mut results, candidates, options.top_k);
@@ -1507,7 +1521,26 @@ impl LocalRerankerManager {
         }
     }
 
+    /// 采集本机硬件摘要并评估指定 Reranker 档位的下载与运行建议
+    pub fn hardware_check_for_preset(
+        &self,
+        preset: RerankerPreset,
+    ) -> (SystemHardwareSummary, ModelHardwareCheck) {
+        let hw = detect_system_hardware(&self.cache_dir);
+        let check = evaluate_reranker_hardware(preset, &hw);
+        (hw, check)
+    }
+
     pub fn preset_info(&self, preset: RerankerPreset) -> RerankerPresetInfo {
+        let hw = detect_system_hardware(&self.cache_dir);
+        self.preset_info_with_hardware(preset, &hw)
+    }
+
+    fn preset_info_with_hardware(
+        &self,
+        preset: RerankerPreset,
+        hw: &SystemHardwareSummary,
+    ) -> RerankerPresetInfo {
         let (id, display_name, repo_id, filename, max_context_tokens, approx_size_mb, description) =
             match preset {
                 RerankerPreset::Disabled => (
@@ -1605,15 +1638,21 @@ impl LocalRerankerManager {
             downloaded,
             local_size_bytes,
             files,
+            hardware_check: evaluate_reranker_hardware(preset, hw),
         }
     }
 
     pub fn list_presets(&self) -> Vec<RerankerPresetInfo> {
+        let hw = detect_system_hardware(&self.cache_dir);
+        self.list_presets_with_hardware(&hw)
+    }
+
+    fn list_presets_with_hardware(&self, hw: &SystemHardwareSummary) -> Vec<RerankerPresetInfo> {
         vec![
-            self.preset_info(RerankerPreset::Disabled),
-            self.preset_info(RerankerPreset::JinaRerankerV2BaseInt8),
-            self.preset_info(RerankerPreset::BgeRerankerV2M3Int8),
-            self.preset_info(RerankerPreset::RemoteApi),
+            self.preset_info_with_hardware(RerankerPreset::Disabled, hw),
+            self.preset_info_with_hardware(RerankerPreset::JinaRerankerV2BaseInt8, hw),
+            self.preset_info_with_hardware(RerankerPreset::BgeRerankerV2M3Int8, hw),
+            self.preset_info_with_hardware(RerankerPreset::RemoteApi, hw),
         ]
     }
 
@@ -1686,9 +1725,11 @@ impl LocalRerankerManager {
     }
 
     pub fn snapshot(&self, cfg: &GlobalConfig) -> RerankerPresetsSnapshot {
+        let hardware = detect_system_hardware(&self.cache_dir);
         RerankerPresetsSnapshot {
             status: self.active_status(cfg),
-            presets: self.list_presets(),
+            presets: self.list_presets_with_hardware(&hardware),
+            hardware,
             hf_endpoint: self.effective_hf_endpoint(),
             cache_dir: self.cache_dir.clone(),
         }

@@ -7,7 +7,6 @@ import {
   EyeOff,
   FolderOpen,
   Globe,
-  Info,
   PlugZap,
   RefreshCw,
   Trash2,
@@ -26,6 +25,7 @@ import type {
   EmbeddingPreset,
   GlobalConfig,
   ModelDownloadProgress,
+  ModelHardwareCheck,
   ModelPresetsSnapshot,
   RerankerDownloadProgress,
   RerankerPreset,
@@ -33,8 +33,13 @@ import type {
 } from "@/types/mote";
 import {
   FieldGroup,
+  ModelHardwareBadges,
   SettingsSection,
   formatBytesMb,
+  formatHardwareCheckTooltip,
+  formatPeakMemoryShort,
+  getBlockedActionLabel,
+  shouldHideModelByHardware,
   type CommitConfigPatch,
 } from "./SettingsShared";
 
@@ -50,7 +55,7 @@ const MODEL_PRESETS: Array<{
     id: "embedding-gemma300m-q4",
     name: "EmbeddingGemma-300M (Q4)",
     badgeKey: "settings.ai.embedGemmaBadge",
-    size: "~220MB · 2048 ctx",
+    size: "~220MB · 1024 ctx",
     descKey: "settings.ai.embedGemmaDesc",
   },
   {
@@ -133,7 +138,6 @@ export function AiModelsTab({
 }: AiModelsTabProps) {
   const { t } = useI18n();
   const showNotice = useMoteStore((s) => s.showNotice);
-  const hardware = useMoteStore((s) => s.asrPresetsSnapshot?.hardware ?? null);
 
   // LLM 本地表单态
   const [llmProviderId, setLlmProviderId] = useState<string>(() =>
@@ -166,6 +170,8 @@ export function AiModelsTab({
   const [deletingPreset, setDeletingPreset] = useState<EmbeddingPreset | null>(
     null,
   );
+  const [cautionConfirmEmbed, setCautionConfirmEmbed] =
+    useState<EmbeddingPreset | null>(null);
 
   // Hugging Face 镜像源本地输入态
   const [hfEndpoint, setHfEndpoint] = useState(config.hf_endpoint ?? "");
@@ -178,6 +184,8 @@ export function AiModelsTab({
   const [rerankerDownloadProgress, setRerankerDownloadProgress] =
     useState<RerankerDownloadProgress | null>(null);
   const [deletingReranker, setDeletingReranker] =
+    useState<RerankerPreset | null>(null);
+  const [cautionConfirmReranker, setCautionConfirmReranker] =
     useState<RerankerPreset | null>(null);
   const [rerankerBaseUrl, setRerankerBaseUrl] = useState(
     config.reranker_api_base_url ?? "",
@@ -442,8 +450,21 @@ export function AiModelsTab({
     }
   };
 
-  const handleDownloadModel = async (preset: EmbeddingPreset) => {
+  const handleDownloadModel = async (
+    preset: EmbeddingPreset,
+    check?: ModelHardwareCheck,
+    force = false,
+  ) => {
     if (downloadingPreset) return;
+    if (check?.level === "blocked" || check?.can_download === false) {
+      showNotice(check.headline || t("settings.model.hwBlockedNotice"));
+      return;
+    }
+    if (!force && (check?.level === "caution" || check?.requires_confirmation)) {
+      setCautionConfirmEmbed(preset);
+      return;
+    }
+    setCautionConfirmEmbed(null);
     setDownloadingPreset(preset);
     setDownloadProgress({
       preset,
@@ -459,7 +480,7 @@ export function AiModelsTab({
     });
     try {
       const endpoint = hfEndpoint.trim() || null;
-      const updated = await moteApi.downloadModel(preset, endpoint);
+      const updated = await moteApi.downloadModel(preset, endpoint, { force });
       onModelSnapshotChange(updated);
       const latestCfg = await moteApi.getConfig();
       useMoteStore.setState({ config: latestCfg });
@@ -603,8 +624,21 @@ export function AiModelsTab({
     }
   };
 
-  const handleDownloadReranker = async (preset: RerankerPreset) => {
+  const handleDownloadReranker = async (
+    preset: RerankerPreset,
+    check?: ModelHardwareCheck,
+    force = false,
+  ) => {
     if (downloadingReranker) return;
+    if (check?.level === "blocked" || check?.can_download === false) {
+      showNotice(check.headline || t("settings.model.hwBlockedNotice"));
+      return;
+    }
+    if (!force && (check?.level === "caution" || check?.requires_confirmation)) {
+      setCautionConfirmReranker(preset);
+      return;
+    }
+    setCautionConfirmReranker(null);
     setDownloadingReranker(preset);
     setRerankerDownloadProgress({
       preset,
@@ -619,7 +653,11 @@ export function AiModelsTab({
       message: t("settings.ai.connectingSource"),
     });
     try {
-      const updated = await moteApi.downloadRerankerPreset(preset);
+      const endpoint = hfEndpoint.trim() || null;
+      const updated = await moteApi.downloadRerankerPreset(preset, {
+        hfEndpoint: endpoint,
+        force,
+      });
       if (mountedRef.current) setRerankerSnapshot(updated);
       const latestCfg = await moteApi.getConfig();
       useMoteStore.setState({ config: latestCfg });
@@ -660,8 +698,10 @@ export function AiModelsTab({
     rerankerStatus?.active_engine === "local-onnx" ||
     rerankerStatus?.active_engine === "remote-http";
   const isRerankerFallback = Boolean(rerankerStatus?.fallback_reason);
-  const isLowMemoryDevice = Boolean(
-    hardware && hardware.total_memory_gb > 0 && hardware.total_memory_gb <= 8,
+  const embedHardware = modelSnapshot?.hardware ?? rerankerSnapshot?.hardware ?? null;
+  const rerankHardware = rerankerSnapshot?.hardware ?? modelSnapshot?.hardware ?? null;
+  const rerankerHasExplicitDefaultPick = Boolean(
+    rerankerSnapshot?.presets.some((p) => p.hardware_check?.is_default_pick),
   );
   const isRemoteRerankerConfigured = Boolean(
     rerankerBaseUrl.trim() && rerankerModel.trim(),
@@ -988,8 +1028,14 @@ export function AiModelsTab({
             const info = modelSnapshot?.presets.find(
               (p) => p.preset === preset.id,
             );
+            const hwCheck = info?.hardware_check;
             const isLexical = preset.id === "lexical-only";
             const downloaded = isLexical ? true : Boolean(info?.downloaded);
+            if (shouldHideModelByHardware(hwCheck, downloaded, active)) {
+              return null;
+            }
+            const isBlocked =
+              hwCheck?.level === "blocked" || hwCheck?.can_download === false;
             const isDownloadingThis = downloadingPreset === preset.id;
             const progress = isDownloadingThis ? downloadProgress : null;
             const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
@@ -1031,9 +1077,14 @@ export function AiModelsTab({
                       <span className="font-medium text-[var(--mote-text)]">
                         {preset.nameKey ? t(preset.nameKey) : preset.name}
                       </span>
-                      <span className="rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-accent)] ring-1 ring-[var(--mote-border)]">
+                      <span className="rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-text-secondary)] ring-1 ring-[var(--mote-border)]">
                         {t(preset.badgeKey)}
                       </span>
+                      <ModelHardwareBadges
+                        check={hwCheck}
+                        hardware={embedHardware}
+                        showTier={!isLexical}
+                      />
                     </div>
                     <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[var(--mote-text-muted)]">
                       <span>{preset.size}</span>
@@ -1070,15 +1121,22 @@ export function AiModelsTab({
                       {!downloaded ? (
                         <button
                           type="button"
-                          disabled={Boolean(downloadingPreset)}
-                          onClick={() => void handleDownloadModel(preset.id)}
-                          className="flex items-center gap-1 rounded-lg bg-[var(--mote-accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                          disabled={Boolean(downloadingPreset) || isBlocked}
+                          title={
+                            isBlocked && hwCheck
+                              ? formatHardwareCheckTooltip(hwCheck, embedHardware, t)
+                              : undefined
+                          }
+                          onClick={() => void handleDownloadModel(preset.id, hwCheck)}
+                          className="flex items-center gap-1 rounded-lg bg-[var(--mote-accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           <Download className="h-3 w-3" />
                           <span>
                             {isDownloadingThis
                               ? t("settings.ai.downloading")
-                              : t("settings.ai.downloadAndEnable")}
+                              : isBlocked
+                                ? getBlockedActionLabel(hwCheck, t)
+                                : t("settings.ai.downloadAndEnable")}
                           </span>
                         </button>
                       ) : (
@@ -1103,6 +1161,37 @@ export function AiModelsTab({
                 <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--mote-text-secondary)]">
                   {t(preset.descKey)}
                 </p>
+
+                {cautionConfirmEmbed === preset.id && hwCheck && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/[0.09] px-3 py-2 text-[11.5px]"
+                  >
+                    <span className="text-amber-800 dark:text-amber-200">
+                      {t("settings.model.cautionConfirmPrompt", {
+                        peak: formatPeakMemoryShort(hwCheck.estimated_peak_mb),
+                      })}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCautionConfirmEmbed(null)}
+                        className="rounded-md px-2 py-0.5 text-[11px] text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)]"
+                      >
+                        {t("common.cancel")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleDownloadModel(preset.id, hwCheck, true)
+                        }
+                        className="rounded-md bg-amber-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-amber-700"
+                      >
+                        {t("settings.voice.confirmContinueDownload")}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {isDownloadingThis && progress && (
                   <div className="mt-2.5 space-y-1">
@@ -1190,28 +1279,23 @@ export function AiModelsTab({
           </p>
         </div>
 
-        {/* ≤8GB 内存机型温和轻提示 */}
-        {isLowMemoryDevice && hardware && (
-          <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-500/[0.05] px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--mote-text-secondary)]">
-            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-500" />
-            <span>
-              {t("settings.ai.rerankLowMemHint", {
-                gb: Math.round(hardware.total_memory_gb),
-              })}
-            </span>
-          </div>
-        )}
-
         <div className="space-y-2.5">
           {RERANKER_PRESETS.map((preset) => {
             const active = activeRerankerPreset === preset.id;
             const info = rerankerSnapshot?.presets.find(
               (p) => p.preset === preset.id,
             );
+            const hwCheck = info?.hardware_check;
             const isLocalModel = Boolean(preset.isLocalModel);
             const isRemote = preset.id === "remote-api";
             const isDisabled = preset.id === "disabled";
             const downloaded = isLocalModel ? Boolean(info?.downloaded) : true;
+            if (shouldHideModelByHardware(hwCheck, downloaded, active)) {
+              return null;
+            }
+            const isBlocked =
+              isLocalModel &&
+              (hwCheck?.level === "blocked" || hwCheck?.can_download === false);
             const isDownloadingThis = downloadingReranker === preset.id;
             const progress = isDownloadingThis
               ? rerankerDownloadProgress
@@ -1243,9 +1327,17 @@ export function AiModelsTab({
                       <span className="font-medium text-[var(--mote-text)]">
                         {t(preset.nameKey)}
                       </span>
-                      <span className="rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-accent)] ring-1 ring-[var(--mote-border)]">
+                      <span className="rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-text-secondary)] ring-1 ring-[var(--mote-border)]">
                         {t(preset.badgeKey)}
                       </span>
+                      <ModelHardwareBadges
+                        check={hwCheck}
+                        hardware={rerankHardware}
+                        showTier={isLocalModel}
+                        forceDefaultPick={
+                          isDisabled && !rerankerHasExplicitDefaultPick
+                        }
+                      />
                     </div>
                     <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[var(--mote-text-muted)]">
                       <span>{preset.size}</span>
@@ -1290,15 +1382,28 @@ export function AiModelsTab({
                       {!downloaded ? (
                         <button
                           type="button"
-                          disabled={Boolean(downloadingReranker)}
-                          onClick={() => void handleDownloadReranker(preset.id)}
-                          className="flex items-center gap-1 rounded-lg bg-[var(--mote-accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                          disabled={Boolean(downloadingReranker) || isBlocked}
+                          title={
+                            isBlocked && hwCheck
+                              ? formatHardwareCheckTooltip(
+                                  hwCheck,
+                                  rerankHardware,
+                                  t,
+                                )
+                              : undefined
+                          }
+                          onClick={() =>
+                            void handleDownloadReranker(preset.id, hwCheck)
+                          }
+                          className="flex items-center gap-1 rounded-lg bg-[var(--mote-accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           <Download className="h-3 w-3" />
                           <span>
                             {isDownloadingThis
                               ? t("settings.ai.downloading")
-                              : t("settings.ai.downloadAndEnable")}
+                              : isBlocked
+                                ? getBlockedActionLabel(hwCheck, t)
+                                : t("settings.ai.downloadAndEnable")}
                           </span>
                         </button>
                       ) : (
@@ -1323,6 +1428,37 @@ export function AiModelsTab({
                 <p className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--mote-text-secondary)]">
                   {t(preset.descKey)}
                 </p>
+
+                {cautionConfirmReranker === preset.id && hwCheck && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/[0.09] px-3 py-2 text-[11.5px]"
+                  >
+                    <span className="text-amber-800 dark:text-amber-200">
+                      {t("settings.model.cautionConfirmPrompt", {
+                        peak: formatPeakMemoryShort(hwCheck.estimated_peak_mb),
+                      })}
+                    </span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCautionConfirmReranker(null)}
+                        className="rounded-md px-2 py-0.5 text-[11px] text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)]"
+                      >
+                        {t("common.cancel")}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleDownloadReranker(preset.id, hwCheck, true)
+                        }
+                        className="rounded-md bg-amber-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-amber-700"
+                      >
+                        {t("settings.voice.confirmContinueDownload")}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {isDownloadingThis && progress && (
                   <div className="mt-2.5 space-y-1">

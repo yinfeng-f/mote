@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MoteError, Result};
+pub use crate::hardware::recommended_default_embedding_preset;
+use crate::hardware::{detect_system_hardware, SystemHardwareSummary};
 use crate::storage::write_atomic_private;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -413,10 +415,18 @@ pub fn default_vault_path() -> PathBuf {
 }
 
 impl GlobalConfig {
+    /// 按给定本机硬件摘要生成首次初始化默认配置（`< 11.5GB` 内存默认选用极致轻量 `BgeSmallZhV15Int8`）
+    pub fn default_for_hardware(hw: &SystemHardwareSummary) -> Self {
+        let mut cfg = Self::default();
+        cfg.embedding_preset = recommended_default_embedding_preset(hw);
+        cfg
+    }
+
     pub fn load() -> Result<Self> {
         let path = config_file_path();
         if !path.exists() {
-            return Ok(Self::default());
+            let hw = detect_system_hardware(&models_cache_dir());
+            return Ok(Self::default_for_hardware(&hw));
         }
         let raw = fs::read_to_string(&path)?;
         let cfg: Self = toml::from_str(&raw)?;
@@ -660,5 +670,35 @@ trash_retention_days = 14
         assert!(merged_long.starts_with("Mote"));
         assert!(merged_long.chars().count() <= 600);
         assert!(merged_long.split(", ").count() <= 80);
+    }
+
+    #[test]
+    fn default_for_hardware_adapts_embedding_preset_without_breaking_default() {
+        // GlobalConfig::default() 保持确定性，不破坏既有单测
+        assert_eq!(
+            GlobalConfig::default().embedding_preset,
+            EmbeddingPreset::EmbeddingGemma300mQ4
+        );
+
+        let hw_8g = SystemHardwareSummary {
+            arch: "arm64".into(),
+            cpu_brand: "Apple M1".into(),
+            physical_cores: 8,
+            total_memory_gb: 8.0,
+            available_memory_gb: 4.0,
+            disk_free_gb: 50.0,
+        };
+        let hw_12g = SystemHardwareSummary {
+            total_memory_gb: 12.0,
+            ..hw_8g.clone()
+        };
+        assert_eq!(
+            GlobalConfig::default_for_hardware(&hw_8g).embedding_preset,
+            EmbeddingPreset::BgeSmallZhV15Int8
+        );
+        assert_eq!(
+            GlobalConfig::default_for_hardware(&hw_12g).embedding_preset,
+            EmbeddingPreset::EmbeddingGemma300mQ4
+        );
     }
 }

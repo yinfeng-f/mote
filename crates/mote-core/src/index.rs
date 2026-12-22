@@ -642,6 +642,7 @@ pub type SharedVectorCache = Arc<RwLock<VectorMatrixCache>>;
 pub struct ChunkMetaRow {
     pub chunk_id: String,
     pub note_id: String,
+    pub region: String,
     pub source_kind: String,
     pub seq: usize,
     pub heading_path: String,
@@ -650,6 +651,18 @@ pub struct ChunkMetaRow {
     pub parent_end: usize,
     pub child_start: usize,
     pub child_end: usize,
+}
+
+impl ChunkMetaRow {
+    /// 有效分区名：优先返回 `region`，老库未标注时回退 `source_kind`
+    #[inline]
+    pub fn effective_region(&self) -> &str {
+        if self.region.is_empty() {
+            self.source_kind.as_str()
+        } else {
+            self.region.as_str()
+        }
+    }
 }
 
 /// 独立常驻内存长文子块向量矩阵缓存（与 `VectorMatrixCache` 同构）：
@@ -742,6 +755,128 @@ impl ChunkVectorCache {
             self.metas.push(meta);
         }
     }
+
+    /// 仅移除某篇笔记指定 `region`（及可选匹配的 legacy `region == ""` 行或显式指定的 `chunk_id`）的缓存条目，
+    /// 绝不触碰该笔记其他 `region` 或其他笔记的缓存行。
+    pub fn remove_note_region(
+        &mut self,
+        note_id: &str,
+        region: &str,
+        legacy_source_kind: Option<&str>,
+        extra_chunk_ids: Option<&HashSet<String>>,
+    ) {
+        if !self.loaded || self.dims == 0 {
+            return;
+        }
+        let mut to_remove: Vec<usize> = Vec::new();
+        {
+            let Some(rows) = self.note_to_rows.get_mut(note_id) else {
+                return;
+            };
+            let mut kept: Vec<usize> = Vec::with_capacity(rows.len());
+            for &row in rows.iter() {
+                if row >= self.metas.len() {
+                    continue;
+                }
+                let m = &self.metas[row];
+                let hit_region = m.region == region;
+                let hit_legacy = legacy_source_kind
+                    .is_some_and(|sk| m.region.is_empty() && m.source_kind == sk);
+                let hit_extra = extra_chunk_ids.is_some_and(|ids| ids.contains(&m.chunk_id));
+                if hit_region || hit_legacy || hit_extra {
+                    to_remove.push(row);
+                } else {
+                    kept.push(row);
+                }
+            }
+            if to_remove.is_empty() {
+                return;
+            }
+            *rows = kept;
+        }
+        if self
+            .note_to_rows
+            .get(note_id)
+            .is_some_and(|rows| rows.is_empty())
+        {
+            self.note_to_rows.remove(note_id);
+        }
+
+        // 降序 swap-remove：每次循环时所有 > row 的待删行都已移除，故 last_row 必然是存活行（可能属于同一 note_id 的其他 region）
+        to_remove.sort_unstable_by(|a, b| b.cmp(a));
+        for row in to_remove {
+            if row >= self.metas.len() {
+                continue;
+            }
+            let last_row = self.metas.len() - 1;
+            if row != last_row {
+                let dst_start = row * self.dims;
+                let src_start = last_row * self.dims;
+                self.data
+                    .copy_within(src_start..src_start + self.dims, dst_start);
+                self.metas.swap(row, last_row);
+                let moved_note_id = self.metas[row].note_id.clone();
+                if let Some(moved_rows) = self.note_to_rows.get_mut(&moved_note_id) {
+                    for r in moved_rows.iter_mut() {
+                        if *r == last_row {
+                            *r = row;
+                            break;
+                        }
+                    }
+                }
+            }
+            self.metas.pop();
+            self.data.truncate(self.metas.len() * self.dims);
+        }
+    }
+
+    /// 增量替换某篇笔记指定 `region` 的缓存条目，完全保留其他 `region` 的内存行
+    pub fn replace_note_region(
+        &mut self,
+        note_id: &str,
+        region: &str,
+        legacy_source_kind: Option<&str>,
+        extra_removed_chunk_ids: Option<&HashSet<String>>,
+        items: Vec<(ChunkMetaRow, Vec<f32>)>,
+    ) {
+        if !self.loaded {
+            return;
+        }
+        self.remove_note_region(note_id, region, legacy_source_kind, extra_removed_chunk_ids);
+        if items.is_empty() {
+            return;
+        }
+        for (meta, vec) in items {
+            if vec.is_empty() {
+                continue;
+            }
+            if self.dims == 0 {
+                self.dims = vec.len();
+            } else if self.dims != vec.len() {
+                self.loaded = false;
+                return;
+            }
+            let row = self.metas.len();
+            self.data.extend_from_slice(&vec);
+            self.note_to_rows
+                .entry(meta.note_id.clone())
+                .or_default()
+                .push(row);
+            self.metas.push(meta);
+        }
+    }
+
+    /// 原地更新缓存中指定 `chunk_id` 的 `region` 字段（零向量拷贝，供老库预热使用）
+    pub fn update_chunk_regions(&mut self, region_by_chunk_id: &HashMap<&str, &str>) {
+        if !self.loaded || region_by_chunk_id.is_empty() {
+            return;
+        }
+        for meta in &mut self.metas {
+            if let Some(&new_region) = region_by_chunk_id.get(meta.chunk_id.as_str()) {
+                meta.region = new_region.to_string();
+            }
+        }
+    }
 }
 
 pub type SharedChunkVectorCache = Arc<RwLock<ChunkVectorCache>>;
@@ -754,6 +889,7 @@ pub fn new_shared_chunk_vector_cache() -> SharedChunkVectorCache {
 #[derive(Debug, Clone)]
 pub struct ChunkInsertItem {
     pub chunk_id: String,
+    pub region: String,
     pub source_kind: String,
     pub seq: usize,
     pub heading_path: String,
@@ -762,7 +898,34 @@ pub struct ChunkInsertItem {
     pub parent_end: usize,
     pub child_start: usize,
     pub child_end: usize,
+    pub text_hash: String,
     pub vector: Vec<f32>,
+}
+
+/// 从 `note_chunks` 读取的既有子块行（供分区局部 Diff 与老库零推理预热使用）
+#[derive(Debug, Clone)]
+pub struct ExistingChunkRow {
+    pub chunk_id: String,
+    pub region: String,
+    pub source_kind: String,
+    pub parent_idx: i64,
+    pub child_idx: i64,
+    pub parent_start: i64,
+    pub parent_end: i64,
+    pub child_start: i64,
+    pub child_end: i64,
+    pub heading_path: String,
+    pub text_hash: String,
+    pub vector_bytes: Vec<u8>,
+}
+
+/// 分区局部 Diff 同步结果统计
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegionSyncStats {
+    pub unchanged: usize,
+    pub offset_only_updated: usize,
+    pub upserted: usize,
+    pub deleted: usize,
 }
 
 /// 子块向量语义检索的单条命中结果
@@ -770,6 +933,7 @@ pub struct ChunkInsertItem {
 pub struct ChunkSearchHit {
     pub chunk_id: String,
     pub note_id: String,
+    pub region: String,
     pub source_kind: String,
     pub seq: usize,
     pub heading_path: String,
@@ -779,6 +943,18 @@ pub struct ChunkSearchHit {
     pub child_start: usize,
     pub child_end: usize,
     pub sim: f64,
+}
+
+impl ChunkSearchHit {
+    /// 有效分区名：优先返回 `region`，老库未标注时回退 `source_kind`
+    #[inline]
+    pub fn effective_region(&self) -> &str {
+        if self.region.is_empty() {
+            self.source_kind.as_str()
+        } else {
+            self.region.as_str()
+        }
+    }
 }
 
 /// 后台增量补算长文子块时，从 SQLite 选出的待补算笔记候选（零磁盘读）
@@ -878,6 +1054,7 @@ pub struct PreTokenizedBatchItem<'a> {
     pub content_hash: &'a str,
     pub in_trash: bool,
     pub embedding: Option<&'a [f32]>,
+    pub embed_hash: String,
     pub title_tok: String,
     pub summary_tok: String,
     pub topics_tok: String,
@@ -1101,6 +1278,7 @@ impl IndexDb {
                 model_id TEXT NOT NULL,
                 dims INTEGER NOT NULL,
                 vector BLOB NOT NULL,
+                embed_hash TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL,
                 FOREIGN KEY(note_id) REFERENCES notes_meta(id) ON DELETE CASCADE
             );
@@ -1108,6 +1286,7 @@ impl IndexDb {
             CREATE TABLE IF NOT EXISTS note_chunks (
                 chunk_id TEXT PRIMARY KEY,
                 note_id TEXT NOT NULL,
+                region TEXT NOT NULL DEFAULT '',
                 source_kind TEXT NOT NULL DEFAULT 'body',
                 seq INTEGER NOT NULL DEFAULT 0,
                 heading_path TEXT NOT NULL DEFAULT '',
@@ -1116,6 +1295,7 @@ impl IndexDb {
                 parent_end INTEGER NOT NULL DEFAULT 0,
                 child_start INTEGER NOT NULL DEFAULT 0,
                 child_end INTEGER NOT NULL DEFAULT 0,
+                text_hash TEXT NOT NULL DEFAULT '',
                 model_id TEXT NOT NULL,
                 dims INTEGER NOT NULL,
                 vector BLOB NOT NULL,
@@ -1124,6 +1304,15 @@ impl IndexDb {
             );
             CREATE INDEX IF NOT EXISTS idx_note_chunks_note ON note_chunks(note_id);
             CREATE INDEX IF NOT EXISTS idx_note_chunks_model ON note_chunks(model_id, note_id);
+
+            CREATE TABLE IF NOT EXISTS note_region_fingerprints (
+                note_id TEXT NOT NULL,
+                region TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (note_id, region, model_id)
+            );
 
             CREATE TABLE IF NOT EXISTS auxiliary_embeddings (
                 cache_key TEXT NOT NULL,
@@ -1308,6 +1497,58 @@ impl IndexDb {
                 ON notes_meta(in_trash, note_kind, created_at_ms DESC, id DESC);
             ",
         )?;
+
+        // note_embeddings 整篇有效前缀哈希列迁移（支持 embed_hash 短路零推理跳过）
+        {
+            let mut stmt_ne = self.conn.prepare("PRAGMA table_info(note_embeddings)")?;
+            let ne_cols: HashSet<String> = stmt_ne
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt_ne);
+            if !ne_cols.contains("embed_hash") {
+                self.conn.execute(
+                    "ALTER TABLE note_embeddings ADD COLUMN embed_hash TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+        }
+
+        // note_chunks 增量内容哈希与三区隔离列迁移（支持分区局部 Diff 与 100% 复用未变更子块向量）
+        {
+            let mut stmt_nc = self.conn.prepare("PRAGMA table_info(note_chunks)")?;
+            let nc_cols: HashSet<String> = stmt_nc
+                .query_map([], |row| row.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            drop(stmt_nc);
+            if !nc_cols.contains("text_hash") {
+                self.conn.execute(
+                    "ALTER TABLE note_chunks ADD COLUMN text_hash TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            if !nc_cols.contains("region") {
+                self.conn.execute(
+                    "ALTER TABLE note_chunks ADD COLUMN region TEXT NOT NULL DEFAULT ''",
+                    [],
+                )?;
+            }
+            self.conn.execute_batch(
+                "
+                CREATE INDEX IF NOT EXISTS idx_note_chunks_note_region
+                    ON note_chunks(note_id, region);
+                CREATE TABLE IF NOT EXISTS note_region_fingerprints (
+                    note_id TEXT NOT NULL,
+                    region TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (note_id, region, model_id)
+                );
+                ",
+            )?;
+        }
 
         // note_topics 反范式覆盖列迁移（确保 created_at_ms / in_trash / flags / is_user_src 完整且幂等）
         let mut need_nt_backfill = false;
@@ -2168,21 +2409,21 @@ impl IndexDb {
                     let mut latest_by_note: HashMap<String, Vec<(ChunkMetaRow, Vec<f32>)>> =
                         HashMap::with_capacity(touched_ids.len());
                     let mut fetch_stmt = self.conn.prepare_cached(
-                        "SELECT c.chunk_id, c.note_id, c.source_kind, c.seq, c.heading_path,
+                        "SELECT c.chunk_id, c.note_id, c.region, c.source_kind, c.seq, c.heading_path,
                                 c.parent_idx, c.parent_start, c.parent_end, c.child_start, c.child_end,
                                 c.vector
                          FROM note_chunks c
                          JOIN notes_meta m ON m.id = c.note_id
                          WHERE c.note_id = ?1 AND c.model_id = ?2 AND m.in_trash = 0
-                         ORDER BY c.seq ASC",
+                         ORDER BY c.region ASC, c.seq ASC",
                     )?;
                     for nid in &touched_ids {
                         let mut rows = fetch_stmt.query(params![nid, model_id])?;
                         let mut list = Vec::new();
                         while let Some(r) = rows.next()? {
-                            let blob = r.get_ref(10)?.as_blob().map_err(|e| {
+                            let blob = r.get_ref(11)?.as_blob().map_err(|e| {
                                 rusqlite::Error::FromSqlConversionFailure(
-                                    10,
+                                    11,
                                     rusqlite::types::Type::Blob,
                                     Box::new(e),
                                 )
@@ -2194,14 +2435,15 @@ impl IndexDb {
                             let meta = ChunkMetaRow {
                                 chunk_id: r.get(0)?,
                                 note_id: r.get(1)?,
-                                source_kind: r.get(2)?,
-                                seq: r.get::<_, i64>(3)?.max(0) as usize,
-                                heading_path: r.get(4)?,
-                                parent_idx: r.get::<_, i64>(5)?.max(0) as usize,
-                                parent_start: r.get::<_, i64>(6)?.max(0) as usize,
-                                parent_end: r.get::<_, i64>(7)?.max(0) as usize,
-                                child_start: r.get::<_, i64>(8)?.max(0) as usize,
-                                child_end: r.get::<_, i64>(9)?.max(0) as usize,
+                                region: r.get(2)?,
+                                source_kind: r.get(3)?,
+                                seq: r.get::<_, i64>(4)?.max(0) as usize,
+                                heading_path: r.get(5)?,
+                                parent_idx: r.get::<_, i64>(6)?.max(0) as usize,
+                                parent_start: r.get::<_, i64>(7)?.max(0) as usize,
+                                parent_end: r.get::<_, i64>(8)?.max(0) as usize,
+                                child_start: r.get::<_, i64>(9)?.max(0) as usize,
+                                child_end: r.get::<_, i64>(10)?.max(0) as usize,
                             };
                             list.push((meta, vec));
                         }
@@ -2239,7 +2481,7 @@ impl IndexDb {
             let est_dims = est_dims.max(0) as usize;
 
             let mut stmt = self.conn.prepare_cached(
-                "SELECT c.chunk_id, c.note_id, c.source_kind, c.seq, c.heading_path,
+                "SELECT c.chunk_id, c.note_id, c.region, c.source_kind, c.seq, c.heading_path,
                         c.parent_idx, c.parent_start, c.parent_end, c.child_start, c.child_end,
                         c.dims, c.vector
                  FROM note_chunks c
@@ -2254,9 +2496,9 @@ impl IndexDb {
 
             let mut rows = stmt.query(params![model_id])?;
             while let Some(row) = rows.next()? {
-                let blob = row.get_ref(11)?.as_blob().map_err(|e| {
+                let blob = row.get_ref(12)?.as_blob().map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
-                        11,
+                        12,
                         rusqlite::types::Type::Blob,
                         Box::new(e),
                     )
@@ -2265,7 +2507,7 @@ impl IndexDb {
                 if vec_len == 0 || blob.len() % 4 != 0 {
                     continue;
                 }
-                let dims_hint = row.get::<_, i64>(10)?.max(0) as usize;
+                let dims_hint = row.get::<_, i64>(11)?.max(0) as usize;
                 if matrix_dims == 0 {
                     matrix_dims = if dims_hint > 0 && dims_hint == vec_len {
                         dims_hint
@@ -2280,14 +2522,15 @@ impl IndexDb {
                 let meta = ChunkMetaRow {
                     chunk_id: row.get(0)?,
                     note_id: note_id.clone(),
-                    source_kind: row.get(2)?,
-                    seq: row.get::<_, i64>(3)?.max(0) as usize,
-                    heading_path: row.get(4)?,
-                    parent_idx: row.get::<_, i64>(5)?.max(0) as usize,
-                    parent_start: row.get::<_, i64>(6)?.max(0) as usize,
-                    parent_end: row.get::<_, i64>(7)?.max(0) as usize,
-                    child_start: row.get::<_, i64>(8)?.max(0) as usize,
-                    child_end: row.get::<_, i64>(9)?.max(0) as usize,
+                    region: row.get(2)?,
+                    source_kind: row.get(3)?,
+                    seq: row.get::<_, i64>(4)?.max(0) as usize,
+                    heading_path: row.get(5)?,
+                    parent_idx: row.get::<_, i64>(6)?.max(0) as usize,
+                    parent_start: row.get::<_, i64>(7)?.max(0) as usize,
+                    parent_end: row.get::<_, i64>(8)?.max(0) as usize,
+                    child_start: row.get::<_, i64>(9)?.max(0) as usize,
+                    child_end: row.get::<_, i64>(10)?.max(0) as usize,
                 };
                 let row_idx = metas.len();
                 metas.push(meta);
@@ -2319,6 +2562,1092 @@ impl IndexDb {
         load_res
     }
 
+    /// 读取单篇笔记当前 `model_id` 已缓存的子块向量映射（`text_hash -> vector`），
+    /// 供长笔记局部编辑时零推理复用未变更的正文与逐字稿子块。
+    pub fn load_note_chunk_vectors_by_hash(
+        &self,
+        note_id: &str,
+        model_id: &str,
+    ) -> Result<HashMap<String, Vec<f32>>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT text_hash, dims, vector
+             FROM note_chunks
+             WHERE note_id = ?1 AND model_id = ?2 AND text_hash != ''",
+        )?;
+        let rows = stmt.query_map(params![note_id, model_id], |r| {
+            let hash: String = r.get(0)?;
+            let dims: i64 = r.get(1)?;
+            let blob: Vec<u8> = r.get(2)?;
+            Ok((hash, dims, blob))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (hash, dims, blob) = row?;
+            if dims > 0 {
+                let vec = decode_vector_le(&blob);
+                if vec.len() == dims as usize {
+                    out.insert(hash, vec);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 读取单篇笔记指定 `region` 在当前 `model_id` 下的既有子块行（供分区局部 Diff 与旧向量复用）：
+    /// - `region == "transcript"`：同时包含老库 `region == '' AND source_kind == 'transcript'` 行；
+    /// - `region == "notes"` 或 `"summary"`：同时包含老库 `region == '' AND source_kind == 'body'` 行，
+    ///   以便首次同步老库笔记时零推理复用旧正文向量；
+    /// - 其他自定义 `region`：严格匹配 `region = ?3`。
+    pub fn load_note_chunks_for_region(
+        &self,
+        note_id: &str,
+        region: &str,
+        model_id: &str,
+    ) -> Result<Vec<ExistingChunkRow>> {
+        let mut out = Vec::new();
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ExistingChunkRow> {
+            Ok(ExistingChunkRow {
+                chunk_id: r.get(0)?,
+                region: r.get(1)?,
+                source_kind: r.get(2)?,
+                parent_idx: r.get(3)?,
+                child_idx: r.get(4)?,
+                parent_start: r.get(5)?,
+                parent_end: r.get(6)?,
+                child_start: r.get(7)?,
+                child_end: r.get(8)?,
+                heading_path: r.get(9)?,
+                text_hash: r.get(10)?,
+                vector_bytes: r.get(11)?,
+            })
+        };
+
+        if region == "transcript" {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT chunk_id, region, source_kind, parent_idx, seq,
+                        parent_start, parent_end, child_start, child_end,
+                        heading_path, text_hash, vector
+                 FROM note_chunks
+                 WHERE note_id = ?1 AND model_id = ?2
+                   AND (region = 'transcript' OR (region = '' AND source_kind = 'transcript'))
+                 ORDER BY seq ASC, chunk_id ASC",
+            )?;
+            let rows = stmt.query_map(params![note_id, model_id], map_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else if region == "notes" || region == "summary" {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT chunk_id, region, source_kind, parent_idx, seq,
+                        parent_start, parent_end, child_start, child_end,
+                        heading_path, text_hash, vector
+                 FROM note_chunks
+                 WHERE note_id = ?1 AND model_id = ?2
+                   AND (region = ?3 OR (region = '' AND source_kind = 'body'))
+                 ORDER BY seq ASC, chunk_id ASC",
+            )?;
+            let rows = stmt.query_map(params![note_id, model_id, region], map_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT chunk_id, region, source_kind, parent_idx, seq,
+                        parent_start, parent_end, child_start, child_end,
+                        heading_path, text_hash, vector
+                 FROM note_chunks
+                 WHERE note_id = ?1 AND model_id = ?2 AND region = ?3
+                 ORDER BY seq ASC, chunk_id ASC",
+            )?;
+            let rows = stmt.query_map(params![note_id, model_id, region], map_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 单事务执行分区行级三态 Diff 并增量更新 `ChunkVectorCache`：
+    /// - 状态 1（`unchanged`）：`chunk_id`/`region`/`model_id`/`source_kind`/`seq`/`heading_path`/偏移/`text_hash` 均一致 -> **0 SQL 写**；
+    /// - 状态 2（`offset_only_updated`）：`text_hash` 与 `model_id` 一致仅偏移/序号/`chunk_id` 变化 -> 轻量 `UPDATE` 元数据，绝不重写向量 BLOB（采用临时 `chunk_id` 两步重排避免 PRIMARY KEY 冲突）；
+    /// - 状态 3（`upserted`）：真正新增或内容变更的行 -> 写入新向量 BLOB；
+    /// - 删除该 `region` 多余旧行（`transcript` 同步清理残留 `region='' AND source_kind='transcript'`，`notes` 同步清理残留 `region='' AND source_kind='body'`，`summary` 在 `notes` 已迁移或已存在时一并清理残留 `region='' AND source_kind='body'`，否则仅迁移被本 `summary` 复用的老行以免误删待同步的 `notes` 向量）；
+    /// - 内存 `ChunkVectorCache` 仅替换该 `(note_id, region)` 条目，绝不触碰其他 `region` 的磁盘行或内存缓存。
+    pub fn sync_region_chunks_diff(
+        &self,
+        note_id: &str,
+        region: &str,
+        model_id: &str,
+        items: &[ChunkInsertItem],
+    ) -> Result<RegionSyncStats> {
+        #[derive(Debug)]
+        struct ExistingMeta {
+            chunk_id: String,
+            region: String,
+            source_kind: String,
+            seq: i64,
+            heading_path: String,
+            parent_idx: i64,
+            parent_start: i64,
+            parent_end: i64,
+            child_start: i64,
+            child_end: i64,
+            text_hash: String,
+            model_id: String,
+            dims: i64,
+            /// 当此行未被匹配时，是否应由本次 `sync_region_chunks_diff` 删除
+            deletable_if_unused: bool,
+        }
+
+        enum ItemPlan {
+            Unchanged,
+            OffsetOnly { existing_idx: usize },
+            Upsert,
+        }
+
+        let updated_at = Local::now().to_rfc3339();
+        let (rev_opt, stats, cache_items, legacy_sk_for_cache, extra_removed_ids) =
+            self.run_in_immediate_tx(|| {
+                let in_trash_opt: Option<i64> = self
+                    .conn
+                    .prepare_cached("SELECT in_trash FROM notes_meta WHERE id = ?1")?
+                    .query_row(params![note_id], |r| r.get(0))
+                    .optional()?;
+                let Some(in_trash) = in_trash_opt else {
+                    return Ok((
+                        None,
+                        RegionSyncStats::default(),
+                        Vec::new(),
+                        None,
+                        HashSet::new(),
+                    ));
+                };
+
+                let mut has_notes_migrated = false;
+                if region == "summary" {
+                    let exists_flag: i64 = self
+                        .conn
+                        .prepare_cached(
+                            "SELECT CASE WHEN EXISTS (
+                                 SELECT 1 FROM note_chunks WHERE note_id = ?1 AND region = 'notes'
+                             ) OR EXISTS (
+                                 SELECT 1 FROM note_region_fingerprints
+                                 WHERE note_id = ?1 AND region = 'notes' AND model_id = ?2
+                             ) THEN 1 ELSE 0 END",
+                        )?
+                        .query_row(params![note_id, model_id], |r| r.get(0))?;
+                    has_notes_migrated = exists_flag != 0;
+                }
+
+                // 拉取该分区作用域内的所有既有行（含不同 model_id 以防换模型时撞 chunk_id 主键）
+                let mut existing: Vec<ExistingMeta> = Vec::new();
+                let map_ex = |r: &rusqlite::Row<'_>,
+                              deletable_fn: &dyn Fn(&str) -> bool|
+                 -> rusqlite::Result<ExistingMeta> {
+                    let row_region: String = r.get(1)?;
+                    let deletable_if_unused = deletable_fn(&row_region);
+                    Ok(ExistingMeta {
+                        chunk_id: r.get(0)?,
+                        region: row_region,
+                        source_kind: r.get(2)?,
+                        seq: r.get(3)?,
+                        heading_path: r.get(4)?,
+                        parent_idx: r.get(5)?,
+                        parent_start: r.get(6)?,
+                        parent_end: r.get(7)?,
+                        child_start: r.get(8)?,
+                        child_end: r.get(9)?,
+                        text_hash: r.get(10)?,
+                        model_id: r.get(11)?,
+                        dims: r.get(12)?,
+                        deletable_if_unused,
+                    })
+                };
+
+                let legacy_sk_for_cache: Option<&'static str> = if region == "transcript" {
+                    let mut stmt = self.conn.prepare_cached(
+                        "SELECT chunk_id, region, source_kind, seq, heading_path,
+                                parent_idx, parent_start, parent_end, child_start, child_end,
+                                text_hash, model_id, dims
+                         FROM note_chunks
+                         WHERE note_id = ?1
+                           AND (region = 'transcript' OR (region = '' AND source_kind = 'transcript'))
+                         ORDER BY seq ASC, chunk_id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![note_id], |r| map_ex(r, &|_| true))?;
+                    for r in rows {
+                        existing.push(r?);
+                    }
+                    Some("transcript")
+                } else if region == "notes" {
+                    let mut stmt = self.conn.prepare_cached(
+                        "SELECT chunk_id, region, source_kind, seq, heading_path,
+                                parent_idx, parent_start, parent_end, child_start, child_end,
+                                text_hash, model_id, dims
+                         FROM note_chunks
+                         WHERE note_id = ?1
+                           AND (region = 'notes' OR (region = '' AND source_kind = 'body'))
+                         ORDER BY seq ASC, chunk_id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![note_id], |r| map_ex(r, &|_| true))?;
+                    for r in rows {
+                        existing.push(r?);
+                    }
+                    Some("body")
+                } else if region == "summary" {
+                    let mut stmt = self.conn.prepare_cached(
+                        "SELECT chunk_id, region, source_kind, seq, heading_path,
+                                parent_idx, parent_start, parent_end, child_start, child_end,
+                                text_hash, model_id, dims
+                         FROM note_chunks
+                         WHERE note_id = ?1
+                           AND (region = 'summary' OR (region = '' AND source_kind = 'body'))
+                         ORDER BY seq ASC, chunk_id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![note_id], |r| {
+                        map_ex(r, &|row_reg| row_reg == "summary" || has_notes_migrated)
+                    })?;
+                    for r in rows {
+                        existing.push(r?);
+                    }
+                    if has_notes_migrated {
+                        Some("body")
+                    } else {
+                        None
+                    }
+                } else {
+                    let mut stmt = self.conn.prepare_cached(
+                        "SELECT chunk_id, region, source_kind, seq, heading_path,
+                                parent_idx, parent_start, parent_end, child_start, child_end,
+                                text_hash, model_id, dims
+                         FROM note_chunks
+                         WHERE note_id = ?1 AND region = ?2
+                         ORDER BY seq ASC, chunk_id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![note_id, region], |r| map_ex(r, &|_| true))?;
+                    for r in rows {
+                        existing.push(r?);
+                    }
+                    None
+                };
+
+                // 回收站笔记不允许保留有效子块，仅清理既有行
+                let active_items: &[ChunkInsertItem] = if in_trash == 0 { items } else { &[] };
+
+                // 建索引加速 Pass 1 / Pass 2 匹配
+                let mut ex_by_chunk_id: HashMap<&str, usize> =
+                    HashMap::with_capacity(existing.len());
+                let mut ex_by_hash: HashMap<&str, Vec<usize>> = HashMap::new();
+                for (idx, ex) in existing.iter().enumerate() {
+                    ex_by_chunk_id.insert(ex.chunk_id.as_str(), idx);
+                    if ex.model_id == model_id && !ex.text_hash.is_empty() && ex.dims > 0 {
+                        ex_by_hash.entry(ex.text_hash.as_str()).or_default().push(idx);
+                    }
+                }
+                // 每个 text_hash 桶内优先选择已属于目标 region 的行，其次老行，保证稳定性
+                for bucket in ex_by_hash.values_mut() {
+                    bucket.sort_by_key(|&idx| if existing[idx].region == region { 0u8 } else { 1u8 });
+                }
+
+                let mut used_existing = vec![false; existing.len()];
+                let mut plans: Vec<Option<ItemPlan>> = Vec::with_capacity(active_items.len());
+                for _ in 0..active_items.len() {
+                    plans.push(None);
+                }
+
+                // Pass 1: 精确匹配（所有元数据 + text_hash + model_id + region 完全一致 -> 0 SQL 写）
+                for (i, item) in active_items.iter().enumerate() {
+                    if item.text_hash.is_empty() {
+                        continue;
+                    }
+                    if let Some(&ex_idx) = ex_by_chunk_id.get(item.chunk_id.as_str()) {
+                        if used_existing[ex_idx] {
+                            continue;
+                        }
+                        let ex = &existing[ex_idx];
+                        let dims_ok = if item.vector.is_empty() {
+                            ex.dims > 0
+                        } else {
+                            ex.dims == item.vector.len() as i64
+                        };
+                        if ex.region == region
+                            && ex.model_id == model_id
+                            && ex.source_kind == item.source_kind
+                            && ex.seq == item.seq as i64
+                            && ex.heading_path == item.heading_path
+                            && ex.parent_idx == item.parent_idx as i64
+                            && ex.parent_start == item.parent_start as i64
+                            && ex.parent_end == item.parent_end as i64
+                            && ex.child_start == item.child_start as i64
+                            && ex.child_end == item.child_end as i64
+                            && ex.text_hash == item.text_hash
+                            && dims_ok
+                        {
+                            used_existing[ex_idx] = true;
+                            plans[i] = Some(ItemPlan::Unchanged);
+                        }
+                    }
+                }
+
+                // Pass 2: 同 text_hash 复用旧向量 BLOB（仅偏移/序号/heading/region/chunk_id 变化）
+                for (i, item) in active_items.iter().enumerate() {
+                    if plans[i].is_some() || item.text_hash.is_empty() {
+                        continue;
+                    }
+                    // 优先复用相同 chunk_id 的行（免重命名）
+                    let mut chosen: Option<usize> = None;
+                    if let Some(&ex_idx) = ex_by_chunk_id.get(item.chunk_id.as_str()) {
+                        if !used_existing[ex_idx] {
+                            let ex = &existing[ex_idx];
+                            let dims_ok = if item.vector.is_empty() {
+                                ex.dims > 0
+                            } else {
+                                ex.dims == item.vector.len() as i64
+                            };
+                            if ex.model_id == model_id
+                                && ex.text_hash == item.text_hash
+                                && dims_ok
+                            {
+                                chosen = Some(ex_idx);
+                            }
+                        }
+                    }
+                    if chosen.is_none() {
+                        if let Some(bucket) = ex_by_hash.get(item.text_hash.as_str()) {
+                            for &ex_idx in bucket {
+                                if used_existing[ex_idx] {
+                                    continue;
+                                }
+                                let ex = &existing[ex_idx];
+                                let dims_ok = if item.vector.is_empty() {
+                                    ex.dims > 0
+                                } else {
+                                    ex.dims == item.vector.len() as i64
+                                };
+                                if dims_ok {
+                                    chosen = Some(ex_idx);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ex_idx) = chosen {
+                        used_existing[ex_idx] = true;
+                        plans[i] = Some(ItemPlan::OffsetOnly {
+                            existing_idx: ex_idx,
+                        });
+                    }
+                }
+
+                // Pass 3: 剩余有效项（vector 非空）归为 Upsert
+                for (i, item) in active_items.iter().enumerate() {
+                    if plans[i].is_none() && !item.vector.is_empty() {
+                        plans[i] = Some(ItemPlan::Upsert);
+                    }
+                }
+
+                let mut stats = RegionSyncStats::default();
+                let mut offset_updates: Vec<(usize, usize)> = Vec::new(); // (item_idx, existing_idx)
+                let mut upserts: Vec<usize> = Vec::new();
+                let mut deletes: Vec<usize> = Vec::new();
+                let mut extra_removed_ids: HashSet<String> = HashSet::new();
+
+                for (i, plan) in plans.iter().enumerate() {
+                    match plan {
+                        Some(ItemPlan::Unchanged) => stats.unchanged += 1,
+                        Some(ItemPlan::OffsetOnly { existing_idx }) => {
+                            stats.offset_only_updated += 1;
+                            offset_updates.push((i, *existing_idx));
+                            let ex = &existing[*existing_idx];
+                            if ex.region != region {
+                                extra_removed_ids.insert(ex.chunk_id.clone());
+                            }
+                        }
+                        Some(ItemPlan::Upsert) => {
+                            stats.upserted += 1;
+                            upserts.push(i);
+                        }
+                        None => {}
+                    }
+                }
+
+                for (ex_idx, ex) in existing.iter().enumerate() {
+                    if !used_existing[ex_idx] && ex.deletable_if_unused {
+                        stats.deleted += 1;
+                        deletes.push(ex_idx);
+                        if ex.region != region {
+                            extra_removed_ids.insert(ex.chunk_id.clone());
+                        }
+                    }
+                }
+
+                // 完全 0 变更：0 SQL 写直接短路返回！
+                if stats.offset_only_updated == 0 && stats.upserted == 0 && stats.deleted == 0 {
+                    return Ok((None, stats, Vec::new(), None, HashSet::new()));
+                }
+
+                // Step 1: 删除所有多余旧行，释放 chunk_id 主键空间
+                if !deletes.is_empty() {
+                    let mut del_stmt = self
+                        .conn
+                        .prepare_cached("DELETE FROM note_chunks WHERE chunk_id = ?1")?;
+                    for ex_idx in &deletes {
+                        del_stmt.execute(params![existing[*ex_idx].chunk_id])?;
+                    }
+                }
+
+                // Step 2: 对需要变更 chunk_id 的 OffsetOnly 行先改名为临时 ID，彻底消除重排 PRIMARY KEY 冲突
+                let mut temp_ids: Vec<(usize, String)> = Vec::new();
+                if !offset_updates.is_empty() {
+                    let mut rename_stmt = self
+                        .conn
+                        .prepare_cached("UPDATE note_chunks SET chunk_id = ?2 WHERE chunk_id = ?1")?;
+                    for (seq_n, &(item_idx, ex_idx)) in offset_updates.iter().enumerate() {
+                        let old_id = &existing[ex_idx].chunk_id;
+                        let new_id = &active_items[item_idx].chunk_id;
+                        if old_id != new_id {
+                            let tmp_id = format!("__mote_tmp__{note_id}__{seq_n}__{old_id}");
+                            rename_stmt.execute(params![old_id, tmp_id])?;
+                            temp_ids.push((item_idx, tmp_id));
+                        }
+                    }
+                }
+
+                // Step 3: 轻量 UPDATE 元数据列（绝不碰 vector / dims BLOB）
+                if !offset_updates.is_empty() {
+                    let temp_map: HashMap<usize, &str> = temp_ids
+                        .iter()
+                        .map(|(item_idx, tmp)| (*item_idx, tmp.as_str()))
+                        .collect();
+                    let mut upd_same_id = self.conn.prepare_cached(
+                        "UPDATE note_chunks
+                         SET region = ?2, source_kind = ?3, seq = ?4, heading_path = ?5,
+                             parent_idx = ?6, parent_start = ?7, parent_end = ?8,
+                             child_start = ?9, child_end = ?10, updated_at = ?11
+                         WHERE chunk_id = ?1",
+                    )?;
+                    let mut upd_new_id = self.conn.prepare_cached(
+                        "UPDATE note_chunks
+                         SET chunk_id = ?2, region = ?3, source_kind = ?4, seq = ?5,
+                             heading_path = ?6, parent_idx = ?7, parent_start = ?8,
+                             parent_end = ?9, child_start = ?10, child_end = ?11, updated_at = ?12
+                         WHERE chunk_id = ?1",
+                    )?;
+                    for &(item_idx, _) in &offset_updates {
+                        let item = &active_items[item_idx];
+                        if let Some(&tmp_id) = temp_map.get(&item_idx) {
+                            upd_new_id.execute(params![
+                                tmp_id,
+                                item.chunk_id,
+                                region,
+                                item.source_kind,
+                                item.seq as i64,
+                                item.heading_path,
+                                item.parent_idx as i64,
+                                item.parent_start as i64,
+                                item.parent_end as i64,
+                                item.child_start as i64,
+                                item.child_end as i64,
+                                updated_at,
+                            ])?;
+                        } else {
+                            upd_same_id.execute(params![
+                                item.chunk_id,
+                                region,
+                                item.source_kind,
+                                item.seq as i64,
+                                item.heading_path,
+                                item.parent_idx as i64,
+                                item.parent_start as i64,
+                                item.parent_end as i64,
+                                item.child_start as i64,
+                                item.child_end as i64,
+                                updated_at,
+                            ])?;
+                        }
+                    }
+                }
+
+                // Step 4: 写入真正新增/变更的子块与新向量 BLOB
+                if !upserts.is_empty() {
+                    let mut ins = self.conn.prepare_cached(
+                        "INSERT OR REPLACE INTO note_chunks (
+                            chunk_id, note_id, region, source_kind, seq, heading_path,
+                            parent_idx, parent_start, parent_end, child_start, child_end,
+                            text_hash, model_id, dims, vector, updated_at
+                        ) VALUES (
+                            ?1, ?2, ?3, ?4, ?5, ?6,
+                            ?7, ?8, ?9, ?10, ?11,
+                            ?12, ?13, ?14, ?15, ?16
+                        )",
+                    )?;
+                    for &item_idx in &upserts {
+                        let item = &active_items[item_idx];
+                        let blob = encode_vector_le(&item.vector);
+                        ins.execute(params![
+                            item.chunk_id,
+                            note_id,
+                            region,
+                            item.source_kind,
+                            item.seq as i64,
+                            item.heading_path,
+                            item.parent_idx as i64,
+                            item.parent_start as i64,
+                            item.parent_end as i64,
+                            item.child_start as i64,
+                            item.child_end as i64,
+                            item.text_hash,
+                            model_id,
+                            item.vector.len() as i64,
+                            blob,
+                            updated_at,
+                        ])?;
+                    }
+                }
+
+                // 准备内存 ChunkVectorCache 的分区增量条目（仅当某复用项调用方传空 vec 时按需读回 DB BLOB）
+                let mut cache_items: Vec<(ChunkMetaRow, Vec<f32>)> =
+                    Vec::with_capacity(active_items.len());
+                let mut vec_fetch_stmt: Option<rusqlite::CachedStatement<'_>> = None;
+                for (i, plan) in plans.iter().enumerate() {
+                    if plan.is_none() {
+                        continue;
+                    }
+                    let item = &active_items[i];
+                    let vec = if !item.vector.is_empty() {
+                        item.vector.clone()
+                    } else {
+                        let stmt = match vec_fetch_stmt.as_mut() {
+                            Some(s) => s,
+                            None => {
+                                vec_fetch_stmt = Some(self.conn.prepare_cached(
+                                    "SELECT vector FROM note_chunks WHERE chunk_id = ?1",
+                                )?);
+                                vec_fetch_stmt.as_mut().unwrap()
+                            }
+                        };
+                        let blob_opt: Option<Vec<u8>> = stmt
+                            .query_row(params![item.chunk_id], |r| r.get(0))
+                            .optional()?;
+                        let Some(blob) = blob_opt else {
+                            continue;
+                        };
+                        decode_vector_le(&blob)
+                    };
+                    if vec.is_empty() {
+                        continue;
+                    }
+                    cache_items.push((
+                        ChunkMetaRow {
+                            chunk_id: item.chunk_id.clone(),
+                            note_id: note_id.to_string(),
+                            region: region.to_string(),
+                            source_kind: item.source_kind.clone(),
+                            seq: item.seq,
+                            heading_path: item.heading_path.clone(),
+                            parent_idx: item.parent_idx,
+                            parent_start: item.parent_start,
+                            parent_end: item.parent_end,
+                            child_start: item.child_start,
+                            child_end: item.child_end,
+                        },
+                        vec,
+                    ));
+                }
+
+                let rev = self.bump_db_rev()?;
+                self.record_vec_changelog(rev, note_id, "C")?;
+                Ok((
+                    Some(rev),
+                    stats,
+                    cache_items,
+                    legacy_sk_for_cache,
+                    extra_removed_ids,
+                ))
+            })?;
+
+        if let Some(rev) = rev_opt {
+            // 同步推进整篇缓存 db_rev（无需重载整篇矩阵）
+            {
+                let mut doc_guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+                if doc_guard.loaded && (doc_guard.db_rev + 1 == rev || doc_guard.db_rev == rev) {
+                    doc_guard.db_rev = rev;
+                }
+            }
+            // 增量更新内存 ChunkVectorCache：只替换该 (note_id, region)，绝不触碰其他 region
+            {
+                let mut guard = self
+                    .chunk_vector_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.loaded && guard.model_id == model_id {
+                    let rev_contiguous = guard.db_rev + 1 == rev || guard.db_rev == rev;
+                    guard.replace_note_region(
+                        note_id,
+                        region,
+                        legacy_sk_for_cache,
+                        if extra_removed_ids.is_empty() {
+                            None
+                        } else {
+                            Some(&extra_removed_ids)
+                        },
+                        cache_items,
+                    );
+                    if guard.loaded && rev_contiguous {
+                        guard.db_rev = rev;
+                    }
+                }
+            }
+        }
+
+        Ok(stats)
+    }
+
+    /// 删除单篇笔记指定 `region` 的子块向量与对应 `note_region_fingerprints`，
+    /// 并仅从内存 `ChunkVectorCache` 中移除该分区条目（绝不触碰其他分区）。
+    pub fn delete_note_chunks_for_region(&self, note_id: &str, region: &str) -> Result<()> {
+        let (rev_opt, legacy_sk_for_cache) = self.run_in_immediate_tx(|| {
+            let (deleted, legacy_sk): (usize, Option<&'static str>) = if region == "transcript" {
+                let d = self
+                    .conn
+                    .prepare_cached(
+                        "DELETE FROM note_chunks
+                         WHERE note_id = ?1
+                           AND (region = 'transcript' OR (region = '' AND source_kind = 'transcript'))",
+                    )?
+                    .execute(params![note_id])?;
+                (d, Some("transcript"))
+            } else if region == "notes" {
+                let d = self
+                    .conn
+                    .prepare_cached(
+                        "DELETE FROM note_chunks
+                         WHERE note_id = ?1
+                           AND (region = 'notes' OR (region = '' AND source_kind = 'body'))",
+                    )?
+                    .execute(params![note_id])?;
+                (d, Some("body"))
+            } else {
+                let d = self
+                    .conn
+                    .prepare_cached(
+                        "DELETE FROM note_chunks WHERE note_id = ?1 AND region = ?2",
+                    )?
+                    .execute(params![note_id, region])?;
+                (d, None)
+            };
+
+            self.conn
+                .prepare_cached(
+                    "DELETE FROM note_region_fingerprints WHERE note_id = ?1 AND region = ?2",
+                )?
+                .execute(params![note_id, region])?;
+
+            if deleted > 0 {
+                let rev = self.bump_db_rev()?;
+                self.record_vec_changelog(rev, note_id, "C")?;
+                Ok((Some(rev), legacy_sk))
+            } else {
+                Ok((None, legacy_sk))
+            }
+        })?;
+
+        if let Some(rev) = rev_opt {
+            {
+                let mut doc_guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+                if doc_guard.loaded && (doc_guard.db_rev + 1 == rev || doc_guard.db_rev == rev) {
+                    doc_guard.db_rev = rev;
+                }
+            }
+            {
+                let mut guard = self
+                    .chunk_vector_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.loaded {
+                    let rev_contiguous = guard.db_rev + 1 == rev || guard.db_rev == rev;
+                    guard.remove_note_region(note_id, region, legacy_sk_for_cache, None);
+                    if rev_contiguous {
+                        guard.db_rev = rev;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 读取单篇笔记指定 `(region, model_id)` 的已落盘内容指纹
+    pub fn get_region_fingerprint(
+        &self,
+        note_id: &str,
+        region: &str,
+        model_id: &str,
+    ) -> Result<Option<String>> {
+        let hash: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT content_hash
+                 FROM note_region_fingerprints
+                 WHERE note_id = ?1 AND region = ?2 AND model_id = ?3",
+            )?
+            .query_row(params![note_id, region, model_id], |r| r.get(0))
+            .optional()?;
+        Ok(hash)
+    }
+
+    /// 写入或更新单篇笔记指定 `(region, model_id)` 的内容指纹
+    pub fn upsert_region_fingerprint(
+        &self,
+        note_id: &str,
+        region: &str,
+        model_id: &str,
+        content_hash: &str,
+    ) -> Result<()> {
+        let updated_at = Local::now().to_rfc3339();
+        self.conn
+            .prepare_cached(
+                "INSERT INTO note_region_fingerprints (note_id, region, model_id, content_hash, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(note_id, region, model_id) DO UPDATE SET
+                     content_hash = excluded.content_hash,
+                     updated_at = excluded.updated_at",
+            )?
+            .execute(params![note_id, region, model_id, content_hash, updated_at])?;
+        Ok(())
+    }
+
+    /// 删除单篇笔记的全部区域指纹记录
+    pub fn delete_note_region_fingerprints(&self, note_id: &str) -> Result<()> {
+        self.conn
+            .prepare_cached("DELETE FROM note_region_fingerprints WHERE note_id = ?1")?
+            .execute(params![note_id])?;
+        Ok(())
+    }
+
+    /// 读取单篇笔记当前 `model_id` 的整篇向量有效输入哈希（用于 `embed_hash` 短路零推理跳过）；
+    /// 老库未写入 `embed_hash`（空串）或模型不匹配时返回 `Ok(None)`。
+    pub fn get_note_embedding_hash(
+        &self,
+        note_id: &str,
+        model_id: &str,
+    ) -> Result<Option<String>> {
+        let hash: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT embed_hash FROM note_embeddings WHERE note_id = ?1 AND model_id = ?2",
+            )?
+            .query_row(params![note_id, model_id], |r| r.get(0))
+            .optional()?;
+        Ok(hash.filter(|h| !h.is_empty()))
+    }
+
+    /// 写入单篇笔记整篇向量并记录 `embed_hash`，同时增量同步常驻 `VectorMatrixCache`
+    pub fn upsert_note_embedding_with_hash(
+        &self,
+        note_id: &str,
+        model_id: &str,
+        vector: &[f32],
+        embed_hash: &str,
+    ) -> Result<()> {
+        if vector.is_empty() {
+            return Ok(());
+        }
+        let blob = encode_vector_le(vector);
+        let updated_str = Local::now().to_rfc3339();
+
+        let (rev, meta_info) = self.run_in_immediate_tx(|| {
+            let meta_row: Option<(String, i64, i64, u8, NoteKind, i64, i64, String)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT topics_json, topics_locked, in_trash,
+                            has_image, has_code, has_todo, has_link, has_audio,
+                            note_kind,
+                            created_at_ms, updated_at_ms, tags_json
+                     FROM notes_meta WHERE id = ?1",
+                )?
+                .query_row(params![note_id], |r| {
+                    let flags = pack_note_flags(
+                        r.get::<_, i64>(3)? != 0,
+                        r.get::<_, i64>(4)? != 0,
+                        r.get::<_, i64>(5)? != 0,
+                        r.get::<_, i64>(6)? != 0,
+                        r.get::<_, i64>(7)? != 0,
+                    );
+                    let note_kind_str: String = r.get(8)?;
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        flags,
+                        NoteKind::from_str_lossy(&note_kind_str),
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                    ))
+                })
+                .optional()?;
+
+            let Some((
+                topics_json,
+                locked,
+                in_trash,
+                flags,
+                note_kind,
+                created_at_ms,
+                updated_at_ms,
+                tags_json,
+            )) = meta_row
+            else {
+                let rev = self.current_db_rev();
+                return Ok((rev, None));
+            };
+            if in_trash != 0 {
+                let rev = self.current_db_rev();
+                return Ok((
+                    rev,
+                    Some((
+                        topics_json,
+                        locked != 0,
+                        true,
+                        flags,
+                        note_kind,
+                        created_at_ms,
+                        updated_at_ms,
+                        tags_json,
+                    )),
+                ));
+            }
+
+            self.conn
+                .prepare_cached(
+                    "
+                    INSERT INTO note_embeddings (note_id, model_id, dims, vector, embed_hash, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    ON CONFLICT(note_id) DO UPDATE SET
+                        model_id = excluded.model_id,
+                        dims = excluded.dims,
+                        vector = excluded.vector,
+                        embed_hash = excluded.embed_hash,
+                        updated_at = excluded.updated_at
+                    ",
+                )?
+                .execute(params![
+                    note_id,
+                    model_id,
+                    vector.len() as i64,
+                    blob,
+                    embed_hash,
+                    updated_str
+                ])?;
+            let rev = self.bump_db_rev()?;
+            self.record_vec_changelog(rev, note_id, "U")?;
+            Ok((
+                rev,
+                Some((
+                    topics_json,
+                    locked != 0,
+                    false,
+                    flags,
+                    note_kind,
+                    created_at_ms,
+                    updated_at_ms,
+                    tags_json,
+                )),
+            ))
+        })?;
+
+        if let Some((
+            topics_json,
+            locked,
+            in_trash,
+            flags,
+            note_kind,
+            created_at_ms,
+            updated_at_ms,
+            tags_json,
+        )) = meta_info
+        {
+            if !in_trash {
+                let topics: Vec<String> = serde_json::from_str(&topics_json).unwrap_or_default();
+                let tags_lc: Vec<String> = serde_json::from_str::<Vec<String>>(&tags_json)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| t.to_lowercase())
+                    .collect();
+                {
+                    let mut guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+                    if guard.loaded && guard.model_id == model_id {
+                        guard.upsert_row_full(
+                            note_id,
+                            vector,
+                            topics,
+                            locked,
+                            flags,
+                            note_kind,
+                            created_at_ms,
+                            updated_at_ms,
+                            tags_lc,
+                        );
+                        if rev >= guard.db_rev {
+                            guard.db_rev = rev;
+                        }
+                    }
+                }
+                // 仅写入整篇向量不触碰 note_chunks，若子块缓存连续则推进 db_rev 避免无谓回表
+                {
+                    let mut cguard = self
+                        .chunk_vector_cache
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if cguard.loaded && (cguard.db_rev + 1 == rev || cguard.db_rev == rev) {
+                        cguard.db_rev = rev;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 列出仍存在老库未标注子块（`text_hash = '' OR region = ''`）的活跃笔记 `note_id`（按最近更新优先）
+    pub fn list_notes_with_legacy_chunks(
+        &self,
+        model_id: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id
+             FROM notes_meta m
+             WHERE m.in_trash = 0
+               AND EXISTS (
+                   SELECT 1 FROM note_chunks c
+                   WHERE c.note_id = m.id
+                     AND c.model_id = ?1
+                     AND (c.text_hash = '' OR c.region = '')
+               )
+             ORDER BY m.updated_at_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![model_id, limit as i64], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 原始加载单篇笔记当前 `model_id` 下的全部 `note_chunks` 行（供老库零推理预热使用）
+    pub fn load_all_note_chunks_raw(
+        &self,
+        note_id: &str,
+        model_id: &str,
+    ) -> Result<Vec<ExistingChunkRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT chunk_id, region, source_kind, parent_idx, seq,
+                    parent_start, parent_end, child_start, child_end,
+                    heading_path, text_hash, vector
+             FROM note_chunks
+             WHERE note_id = ?1 AND model_id = ?2
+             ORDER BY region ASC, seq ASC, chunk_id ASC",
+        )?;
+        let rows = stmt.query_map(params![note_id, model_id], |r| {
+            Ok(ExistingChunkRow {
+                chunk_id: r.get(0)?,
+                region: r.get(1)?,
+                source_kind: r.get(2)?,
+                parent_idx: r.get(3)?,
+                child_idx: r.get(4)?,
+                parent_start: r.get(5)?,
+                parent_end: r.get(6)?,
+                child_start: r.get(7)?,
+                child_end: r.get(8)?,
+                heading_path: r.get(9)?,
+                text_hash: r.get(10)?,
+                vector_bytes: r.get(11)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 事务原地更新老库子块的 `(chunk_id, region, text_hash)` 元数据：
+    /// 绝不触碰向量 BLOB，并同步原地更新常驻 `ChunkVectorCache` 中对应的 `region`。
+    pub fn update_legacy_chunk_metadata(
+        &self,
+        updates: &[(String, String, String)],
+    ) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let (updated_count, rev_opt) = self.run_in_immediate_tx(|| {
+            let mut note_stmt = self
+                .conn
+                .prepare_cached("SELECT note_id FROM note_chunks WHERE chunk_id = ?1")?;
+            let mut upd_stmt = self.conn.prepare_cached(
+                "UPDATE note_chunks SET region = ?2, text_hash = ?3 WHERE chunk_id = ?1",
+            )?;
+            let mut total = 0usize;
+            let mut touched_notes: HashSet<String> = HashSet::new();
+            for (chunk_id, region, text_hash) in updates {
+                if let Some(nid) = note_stmt
+                    .query_row(params![chunk_id], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    let changed = upd_stmt.execute(params![chunk_id, region, text_hash])?;
+                    if changed > 0 {
+                        total += changed;
+                        touched_notes.insert(nid);
+                    }
+                }
+            }
+            if total > 0 {
+                let rev = self.bump_db_rev()?;
+                if touched_notes.len() <= 32 {
+                    for nid in &touched_notes {
+                        self.record_vec_changelog(rev, nid, "C")?;
+                    }
+                } else {
+                    self.record_vec_changelog(rev, "", "R")?;
+                }
+                Ok((total, Some(rev)))
+            } else {
+                Ok((0, None))
+            }
+        })?;
+
+        if let Some(rev) = rev_opt {
+            {
+                let mut doc_guard = self.vector_cache.write().unwrap_or_else(|e| e.into_inner());
+                if doc_guard.loaded && (doc_guard.db_rev + 1 == rev || doc_guard.db_rev == rev) {
+                    doc_guard.db_rev = rev;
+                }
+            }
+            {
+                let region_map: HashMap<&str, &str> = updates
+                    .iter()
+                    .map(|(cid, reg, _)| (cid.as_str(), reg.as_str()))
+                    .collect();
+                let mut cguard = self
+                    .chunk_vector_cache
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cguard.loaded {
+                    let rev_contiguous = cguard.db_rev + 1 == rev || cguard.db_rev == rev;
+                    cguard.update_chunk_regions(&region_map);
+                    if rev_contiguous {
+                        cguard.db_rev = rev;
+                    }
+                }
+            }
+        }
+        Ok(updated_count)
+    }
+
     /// 原子替换单篇笔记在 `note_chunks` 中的所有长文子块向量，并增量同步常驻 `ChunkVectorCache`
     pub fn replace_note_chunks(
         &self,
@@ -2340,16 +3669,19 @@ impl IndexDb {
             self.conn
                 .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?
                 .execute(params![note_id])?;
+            self.conn
+                .prepare_cached("DELETE FROM note_region_fingerprints WHERE note_id = ?1")?
+                .execute(params![note_id])?;
             if in_trash == 0 && !chunks.is_empty() {
                 let mut ins = self.conn.prepare_cached(
                     "INSERT INTO note_chunks (
-                        chunk_id, note_id, source_kind, seq, heading_path,
+                        chunk_id, note_id, region, source_kind, seq, heading_path,
                         parent_idx, parent_start, parent_end, child_start, child_end,
-                        model_id, dims, vector, updated_at
+                        text_hash, model_id, dims, vector, updated_at
                     ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5,
-                        ?6, ?7, ?8, ?9, ?10,
-                        ?11, ?12, ?13, ?14
+                        ?1, ?2, ?3, ?4, ?5, ?6,
+                        ?7, ?8, ?9, ?10, ?11,
+                        ?12, ?13, ?14, ?15, ?16
                     )",
                 )?;
                 for item in chunks {
@@ -2360,6 +3692,7 @@ impl IndexDb {
                     ins.execute(params![
                         item.chunk_id,
                         note_id,
+                        item.region,
                         item.source_kind,
                         item.seq as i64,
                         item.heading_path,
@@ -2368,6 +3701,7 @@ impl IndexDb {
                         item.parent_end as i64,
                         item.child_start as i64,
                         item.child_end as i64,
+                        item.text_hash,
                         model_id,
                         item.vector.len() as i64,
                         blob,
@@ -2403,6 +3737,7 @@ impl IndexDb {
                             ChunkMetaRow {
                                 chunk_id: c.chunk_id.clone(),
                                 note_id: note_id.to_string(),
+                                region: c.region.clone(),
                                 source_kind: c.source_kind.clone(),
                                 seq: c.seq,
                                 heading_path: c.heading_path.clone(),
@@ -2425,12 +3760,15 @@ impl IndexDb {
         Ok(())
     }
 
-    /// 删除单篇笔记的全部子块向量并增量同步常驻 `ChunkVectorCache`
+    /// 删除单篇笔记的全部子块向量与区域指纹，并增量同步常驻 `ChunkVectorCache`
     pub fn delete_note_chunks(&self, note_id: &str) -> Result<()> {
         let rev_opt = self.run_in_immediate_tx(|| {
             let deleted = self
                 .conn
                 .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?
+                .execute(params![note_id])?;
+            self.conn
+                .prepare_cached("DELETE FROM note_region_fingerprints WHERE note_id = ?1")?
                 .execute(params![note_id])?;
             if deleted > 0 {
                 let rev = self.bump_db_rev()?;
@@ -2571,6 +3909,7 @@ impl IndexDb {
                 ChunkSearchHit {
                     chunk_id: m.chunk_id.clone(),
                     note_id: m.note_id.clone(),
+                    region: m.region.clone(),
                     source_kind: m.source_kind.clone(),
                     seq: m.seq,
                     heading_path: m.heading_path.clone(),
@@ -2604,6 +3943,7 @@ impl IndexDb {
         let rev = self.run_in_immediate_tx(|| {
             self.conn.execute_batch(
                 "
+                DELETE FROM note_region_fingerprints;
                 DELETE FROM note_chunks;
                 DELETE FROM note_embeddings;
                 DELETE FROM note_topics;
@@ -2798,24 +4138,11 @@ impl IndexDb {
                     END
                 ",
             )?;
-            let existed_info: Option<(i64, String, String)> = self
+            let existed_rowid: Option<i64> = self
                 .conn
-                .prepare_cached("SELECT rowid, body_raw, transcript_text FROM notes_meta WHERE id = ?1")?
-                .query_row(params![meta.id], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    ))
-                })
+                .prepare_cached("SELECT rowid FROM notes_meta WHERE id = ?1")?
+                .query_row(params![meta.id], |r| r.get(0))
                 .optional()?;
-            let existed_rowid = existed_info.as_ref().map(|(r, _, _)| *r);
-            let content_changed = match existed_info.as_ref() {
-                Some((_, old_body, old_transcript)) => {
-                    old_body != body || old_transcript != transcript_text
-                }
-                None => false,
-            };
 
             stmt_meta.execute(params![
                 meta.id,
@@ -2938,12 +4265,13 @@ impl IndexDb {
                     self.conn
                         .prepare_cached(
                             "
-                            INSERT INTO note_embeddings (note_id, model_id, dims, vector, updated_at)
-                            VALUES (?1, ?2, ?3, ?4, ?5)
+                            INSERT INTO note_embeddings (note_id, model_id, dims, vector, embed_hash, updated_at)
+                            VALUES (?1, ?2, ?3, ?4, '', ?5)
                             ON CONFLICT(note_id) DO UPDATE SET
                                 model_id = excluded.model_id,
                                 dims = excluded.dims,
                                 vector = excluded.vector,
+                                embed_hash = '',
                                 updated_at = excluded.updated_at
                             ",
                         )?
@@ -2966,13 +4294,17 @@ impl IndexDb {
                     .execute(params![meta.id])?;
             }
 
-            // 仅当进回收站，或非 skip_embedding 路径下正文/逐字稿确实变化或无有效向量时清理陈旧子块；
-            // 纯元数据更新（persist_active_note_metadata_only -> skip_embedding=true）绝不删除或重算 note_chunks！
+            // 仅当进回收站或正文与逐字稿均明确清零时清理 note_chunks 与指纹；
+            // 常规活跃笔记编辑（无论 skip_embedding 是 true 还是 false）绝不盲目清空既有子块缓存，
+            // 子块生命周期由分区增量 sync_region_chunks_diff 维护。
             let should_drop_chunks =
-                in_trash || (!skip_embedding && (content_changed || computed_vec.is_none()));
+                in_trash || (body.trim().is_empty() && transcript_text.trim().is_empty());
             if should_drop_chunks {
                 self.conn
                     .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?
+                    .execute(params![meta.id])?;
+                self.conn
+                    .prepare_cached("DELETE FROM note_region_fingerprints WHERE note_id = ?1")?
                     .execute(params![meta.id])?;
             }
 
@@ -3124,12 +4456,13 @@ impl IndexDb {
             self.conn
                 .prepare_cached(
                     "
-                    INSERT INTO note_embeddings (note_id, model_id, dims, vector, updated_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5)
+                    INSERT INTO note_embeddings (note_id, model_id, dims, vector, embed_hash, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, '', ?5)
                     ON CONFLICT(note_id) DO UPDATE SET
                         model_id = excluded.model_id,
                         dims = excluded.dims,
                         vector = excluded.vector,
+                        embed_hash = '',
                         updated_at = excluded.updated_at
                     ",
                 )?
@@ -3214,6 +4547,7 @@ impl IndexDb {
                         content_hash: item.content_hash,
                         in_trash: true,
                         embedding: item.embedding,
+                        embed_hash: String::new(),
                         title_tok: String::new(),
                         summary_tok: String::new(),
                         topics_tok: String::new(),
@@ -3233,6 +4567,7 @@ impl IndexDb {
                         content_hash: item.content_hash,
                         in_trash: false,
                         embedding: item.embedding,
+                        embed_hash: String::new(),
                         title_tok: tokenize_for_index(&item.meta.title),
                         summary_tok: tokenize_for_index(&item.meta.summary),
                         topics_tok: tokenize_for_index(&item.meta.topics.join(" ")),
@@ -3337,13 +4672,17 @@ impl IndexDb {
         let mut stmt_del_chunks = self
             .conn
             .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?;
+        let mut stmt_del_fps = self
+            .conn
+            .prepare_cached("DELETE FROM note_region_fingerprints WHERE note_id = ?1")?;
         let mut stmt_ins_emb = self.conn.prepare_cached(
-            "INSERT INTO note_embeddings (note_id, model_id, dims, vector, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO note_embeddings (note_id, model_id, dims, vector, embed_hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(note_id) DO UPDATE SET
                 model_id = excluded.model_id,
                 dims = excluded.dims,
                 vector = excluded.vector,
+                embed_hash = excluded.embed_hash,
                 updated_at = excluded.updated_at",
         )?;
 
@@ -3462,6 +4801,7 @@ impl IndexDb {
                             model_id,
                             vec.len() as i64,
                             blob,
+                            item.embed_hash,
                             updated_at,
                         ])?;
                     }
@@ -3469,6 +4809,7 @@ impl IndexDb {
             } else if !skip_delete_existing {
                 stmt_del_emb.execute(params![meta.id])?;
                 stmt_del_chunks.execute(params![meta.id])?;
+                stmt_del_fps.execute(params![meta.id])?;
             }
         }
         Ok(())
@@ -3574,6 +4915,7 @@ impl IndexDb {
         let rev = self.run_in_immediate_tx(|| {
             self.conn.execute_batch(
                 "
+                DELETE FROM note_region_fingerprints;
                 DELETE FROM note_chunks;
                 DELETE FROM note_embeddings;
                 DELETE FROM note_topics;
@@ -3871,6 +5213,9 @@ impl IndexDb {
                     .prepare_cached("DELETE FROM notes_trigram WHERE rowid = ?1")?
                     .execute(params![rowid])?;
             }
+            self.conn
+                .prepare_cached("DELETE FROM note_region_fingerprints WHERE note_id = ?1")?
+                .execute(params![id])?;
             self.conn
                 .prepare_cached("DELETE FROM note_chunks WHERE note_id = ?1")?
                 .execute(params![id])?;
@@ -5264,7 +6609,7 @@ impl IndexDb {
                 let mut kept = 0usize;
                 let top_chunk_sim = note_chunks.first().map(|c| c.sim).unwrap_or(0.0);
                 for ch in note_chunks {
-                    let pkey = (ch.source_kind.clone(), ch.parent_idx);
+                    let pkey = (ch.effective_region().to_string(), ch.parent_idx);
                     if !seen_parents.insert(pkey) {
                         continue;
                     }
@@ -7970,6 +9315,7 @@ mod chunk_tests {
         let chunk_vec = emb.embed_document(tail_keyword);
         let item = ChunkInsertItem {
             chunk_id: "n-long#c0".to_string(),
+            region: "notes".to_string(),
             source_kind: "body".to_string(),
             seq: 0,
             heading_path: "尾章：分布式一致性协议".to_string(),
@@ -7978,6 +9324,7 @@ mod chunk_tests {
             parent_end: tail_end_chars,
             child_start: tail_start_chars,
             child_end: tail_end_chars,
+            text_hash: String::new(),
             vector: chunk_vec,
         };
         db.replace_note_chunks(
@@ -8065,6 +9412,7 @@ mod chunk_tests {
             emb.model_id(),
             &[ChunkInsertItem {
                 chunk_id: "n-tail#c_tail".to_string(),
+                region: "notes".to_string(),
                 source_kind: "body".to_string(),
                 seq: 0,
                 heading_path: "附录".to_string(),
@@ -8073,6 +9421,7 @@ mod chunk_tests {
                 parent_end: tail_end,
                 child_start: tail_start,
                 child_end: tail_end,
+                text_hash: String::new(),
                 vector: emb.embed_document(tail),
             }],
             &m1.updated_at.to_rfc3339(),
@@ -8120,6 +9469,7 @@ mod chunk_tests {
             emb.model_id(),
             &[ChunkInsertItem {
                 chunk_id: "n-meeting#t0".to_string(),
+                region: "transcript".to_string(),
                 source_kind: "transcript".to_string(),
                 seq: 0,
                 heading_path: String::new(),
@@ -8128,6 +9478,7 @@ mod chunk_tests {
                 parent_end: t_end,
                 child_start: t_start,
                 child_end: t_end,
+                text_hash: String::new(),
                 vector: emb.embed_document("结算网关迁移到新加坡节点"),
             }],
             &m2.updated_at.to_rfc3339(),
@@ -8171,6 +9522,7 @@ mod chunk_tests {
         let chunks = vec![
             ChunkInsertItem {
                 chunk_id: "n-pg-long#p0-c0".into(),
+                region: "notes".into(),
                 source_kind: "body".into(),
                 seq: 0,
                 heading_path: "一、B-Tree 索引".into(),
@@ -8179,10 +9531,12 @@ mod chunk_tests {
                 parent_end: 200,
                 child_start: 0,
                 child_end: 100,
+                text_hash: String::new(),
                 vector: v.clone(),
             },
             ChunkInsertItem {
                 chunk_id: "n-pg-long#p0-c1".into(),
+                region: "notes".into(),
                 source_kind: "body".into(),
                 seq: 1,
                 heading_path: "一、B-Tree 索引".into(),
@@ -8191,10 +9545,12 @@ mod chunk_tests {
                 parent_end: 200,
                 child_start: 80,
                 child_end: 200,
+                text_hash: String::new(),
                 vector: v.clone(),
             },
             ChunkInsertItem {
                 chunk_id: "n-pg-long#p1-c0".into(),
+                region: "notes".into(),
                 source_kind: "body".into(),
                 seq: 2,
                 heading_path: "二、GIN 倒排索引".into(),
@@ -8203,10 +9559,12 @@ mod chunk_tests {
                 parent_end: 400,
                 child_start: 200,
                 child_end: 320,
+                text_hash: String::new(),
                 vector: v.clone(),
             },
             ChunkInsertItem {
                 chunk_id: "n-pg-long#p2-c0".into(),
+                region: "notes".into(),
                 source_kind: "body".into(),
                 seq: 3,
                 heading_path: "三、执行计划".into(),
@@ -8215,6 +9573,7 @@ mod chunk_tests {
                 parent_end: 600,
                 child_start: 400,
                 child_end: 520,
+                text_hash: String::new(),
                 vector: v,
             },
         ];
@@ -8265,5 +9624,816 @@ mod chunk_tests {
         // 短笔记作为整篇候选返回（chunk = None）
         assert_eq!(short_cands.len(), 1);
         assert!(short_cands[0].chunk.is_none());
+    }
+
+    #[test]
+    fn schema_migration_adds_region_embed_hash_and_fingerprints_idempotently() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+
+        // 构造老库（无 note_chunks.region、无 note_chunks.text_hash、无 note_embeddings.embed_hash、无 note_region_fingerprints）
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE notes_meta (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    title_source TEXT NOT NULL DEFAULT 'auto',
+                    summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    deleted_at TEXT,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    topics_json TEXT NOT NULL DEFAULT '[]',
+                    topics_locked INTEGER NOT NULL DEFAULT 0,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    has_image INTEGER NOT NULL DEFAULT 0,
+                    has_code INTEGER NOT NULL DEFAULT 0,
+                    has_todo INTEGER NOT NULL DEFAULT 0,
+                    has_link INTEGER NOT NULL DEFAULT 0,
+                    body_raw TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    in_trash INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE note_embeddings (
+                    note_id TEXT PRIMARY KEY,
+                    model_id TEXT NOT NULL,
+                    dims INTEGER NOT NULL,
+                    vector BLOB NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE note_chunks (
+                    chunk_id TEXT PRIMARY KEY,
+                    note_id TEXT NOT NULL,
+                    source_kind TEXT NOT NULL DEFAULT 'body',
+                    seq INTEGER NOT NULL DEFAULT 0,
+                    heading_path TEXT NOT NULL DEFAULT '',
+                    parent_idx INTEGER NOT NULL DEFAULT 0,
+                    parent_start INTEGER NOT NULL DEFAULT 0,
+                    parent_end INTEGER NOT NULL DEFAULT 0,
+                    child_start INTEGER NOT NULL DEFAULT 0,
+                    child_end INTEGER NOT NULL DEFAULT 0,
+                    model_id TEXT NOT NULL,
+                    dims INTEGER NOT NULL,
+                    vector BLOB NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                ",
+            )
+            .unwrap();
+        }
+
+        // 连续两次打开验证幂等迁移
+        let db1 = IndexDb::open(&db_path).unwrap();
+        drop(db1);
+        let db2 = IndexDb::open(&db_path).unwrap();
+
+        let nc_cols: HashSet<String> = db2
+            .conn
+            .prepare("PRAGMA table_info(note_chunks)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(nc_cols.contains("region"));
+        assert!(nc_cols.contains("text_hash"));
+
+        let ne_cols: HashSet<String> = db2
+            .conn
+            .prepare("PRAGMA table_info(note_embeddings)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .filter_map(|r| r.ok())
+            .collect();
+        assert!(ne_cols.contains("embed_hash"));
+
+        let idx_exists: i64 = db2
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_note_chunks_note_region'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx_exists, 1);
+
+        let fp_exists: i64 = db2
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='note_region_fingerprints'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fp_exists, 1);
+    }
+
+    #[test]
+    fn sync_region_chunks_diff_isolates_regions_and_handles_three_states() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        let db = IndexDb::open(&db_path).unwrap();
+        let emb = LocalLexicalEmbedder::default();
+        let model_id = emb.model_id();
+
+        let meta = make_meta("n-region", "三区会议笔记", vec!["研发"]);
+        db.upsert_note_with_transcript(
+            &meta,
+            "纪要与手记正文内容".repeat(120).as_str(),
+            "逐字稿长文本内容".repeat(120).as_str(),
+            "h-reg-1",
+            false,
+            &emb,
+        )
+        .unwrap();
+
+        let v_sum0 = emb.embed_document("总结核心结论与排期里程碑");
+        let v_note0 = emb.embed_document("手记第一段架构选型分析");
+        let v_note1 = emb.embed_document("手记第二段数据库连接池调优");
+        let v_tr0 = emb.embed_document("逐字稿讨论新加坡节点灰度和回滚预案");
+
+        // 1. 分别同步 summary / notes / transcript 三个分区
+        let s_sum = db
+            .sync_region_chunks_diff(
+                "n-region",
+                "summary",
+                model_id,
+                &[ChunkInsertItem {
+                    chunk_id: "n-region#summary#0".into(),
+                    region: "summary".into(),
+                    source_kind: "body".into(),
+                    seq: 0,
+                    heading_path: "AI 纪要".into(),
+                    parent_idx: 0,
+                    parent_start: 0,
+                    parent_end: 100,
+                    child_start: 0,
+                    child_end: 100,
+                    text_hash: "h_sum_0".into(),
+                    vector: v_sum0.clone(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            s_sum,
+            RegionSyncStats {
+                unchanged: 0,
+                offset_only_updated: 0,
+                upserted: 1,
+                deleted: 0,
+            }
+        );
+
+        let s_notes = db
+            .sync_region_chunks_diff(
+                "n-region",
+                "notes",
+                model_id,
+                &[
+                    ChunkInsertItem {
+                        chunk_id: "n-region#notes#0".into(),
+                        region: "notes".into(),
+                        source_kind: "body".into(),
+                        seq: 0,
+                        heading_path: "手记".into(),
+                        parent_idx: 0,
+                        parent_start: 120,
+                        parent_end: 300,
+                        child_start: 120,
+                        child_end: 200,
+                        text_hash: "h_note_0".into(),
+                        vector: v_note0.clone(),
+                    },
+                    ChunkInsertItem {
+                        chunk_id: "n-region#notes#1".into(),
+                        region: "notes".into(),
+                        source_kind: "body".into(),
+                        seq: 1,
+                        heading_path: "手记".into(),
+                        parent_idx: 1,
+                        parent_start: 300,
+                        parent_end: 500,
+                        child_start: 300,
+                        child_end: 420,
+                        text_hash: "h_note_1".into(),
+                        vector: v_note1.clone(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(s_notes.upserted, 2);
+
+        let s_tr = db
+            .sync_region_chunks_diff(
+                "n-region",
+                "transcript",
+                model_id,
+                &[ChunkInsertItem {
+                    chunk_id: "n-region#transcript#0".into(),
+                    region: "transcript".into(),
+                    source_kind: "transcript".into(),
+                    seq: 0,
+                    heading_path: String::new(),
+                    parent_idx: 0,
+                    parent_start: 0,
+                    parent_end: 400,
+                    child_start: 0,
+                    child_end: 200,
+                    text_hash: "h_tr_0".into(),
+                    vector: v_tr0.clone(),
+                }],
+            )
+            .unwrap();
+        assert_eq!(s_tr.upserted, 1);
+
+        // 写入分区指纹
+        db.upsert_region_fingerprint("n-region", "summary", model_id, "fp_sum_1")
+            .unwrap();
+        db.upsert_region_fingerprint("n-region", "notes", model_id, "fp_notes_1")
+            .unwrap();
+        db.upsert_region_fingerprint("n-region", "transcript", model_id, "fp_tr_1")
+            .unwrap();
+        assert_eq!(
+            db.get_region_fingerprint("n-region", "transcript", model_id)
+                .unwrap()
+                .as_deref(),
+            Some("fp_tr_1")
+        );
+
+        // 预热 ChunkVectorCache
+        db.ensure_chunk_vector_cache_loaded(model_id).unwrap();
+        let rev_before_noop = db.current_db_rev();
+
+        // 2. 完全一致再次同步 notes -> 全部 unchanged，0 SQL 写，db_rev 不推进
+        let s_noop = db
+            .sync_region_chunks_diff(
+                "n-region",
+                "notes",
+                model_id,
+                &[
+                    ChunkInsertItem {
+                        chunk_id: "n-region#notes#0".into(),
+                        region: "notes".into(),
+                        source_kind: "body".into(),
+                        seq: 0,
+                        heading_path: "手记".into(),
+                        parent_idx: 0,
+                        parent_start: 120,
+                        parent_end: 300,
+                        child_start: 120,
+                        child_end: 200,
+                        text_hash: "h_note_0".into(),
+                        vector: v_note0.clone(),
+                    },
+                    ChunkInsertItem {
+                        chunk_id: "n-region#notes#1".into(),
+                        region: "notes".into(),
+                        source_kind: "body".into(),
+                        seq: 1,
+                        heading_path: "手记".into(),
+                        parent_idx: 1,
+                        parent_start: 300,
+                        parent_end: 500,
+                        child_start: 300,
+                        child_end: 420,
+                        text_hash: "h_note_1".into(),
+                        vector: v_note1.clone(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            s_noop,
+            RegionSyncStats {
+                unchanged: 2,
+                offset_only_updated: 0,
+                upserted: 0,
+                deleted: 0,
+            }
+        );
+        assert_eq!(db.current_db_rev(), rev_before_noop);
+
+        // 记录 transcript 原 updated_at，验证修改 notes 时 transcript 磁盘行纹丝不动
+        let tr_updated_before: String = db
+            .conn
+            .query_row(
+                "SELECT updated_at FROM note_chunks WHERE chunk_id = 'n-region#transcript#0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // 3. 在 notes 开头插入新块：触发 chunk_id 重排移位（0->1, 1->2）且复用旧向量（不撞 PRIMARY KEY！）
+        //    同时测试传空 vector 给 offset_only_updated 项，验证保留磁盘 BLOB 且内存缓存依然完整
+        let v_note_new = emb.embed_document("手记开头新插入的零号段落告警阈值");
+        let s_shift = db
+            .sync_region_chunks_diff(
+                "n-region",
+                "notes",
+                model_id,
+                &[
+                    ChunkInsertItem {
+                        chunk_id: "n-region#notes#0".into(),
+                        region: "notes".into(),
+                        source_kind: "body".into(),
+                        seq: 0,
+                        heading_path: "手记".into(),
+                        parent_idx: 0,
+                        parent_start: 120,
+                        parent_end: 200,
+                        child_start: 120,
+                        child_end: 200,
+                        text_hash: "h_note_new".into(),
+                        vector: v_note_new.clone(),
+                    },
+                    ChunkInsertItem {
+                        chunk_id: "n-region#notes#1".into(),
+                        region: "notes".into(),
+                        source_kind: "body".into(),
+                        seq: 1,
+                        heading_path: "手记".into(),
+                        parent_idx: 1,
+                        parent_start: 200,
+                        parent_end: 380,
+                        child_start: 200,
+                        child_end: 280,
+                        text_hash: "h_note_0".into(),
+                        vector: Vec::new(), // 故意留空，证明原地复用磁盘向量 BLOB
+                    },
+                    ChunkInsertItem {
+                        chunk_id: "n-region#notes#2".into(),
+                        region: "notes".into(),
+                        source_kind: "body".into(),
+                        seq: 2,
+                        heading_path: "手记".into(),
+                        parent_idx: 2,
+                        parent_start: 380,
+                        parent_end: 580,
+                        child_start: 380,
+                        child_end: 500,
+                        text_hash: "h_note_1".into(),
+                        vector: v_note1.clone(),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            s_shift,
+            RegionSyncStats {
+                unchanged: 0,
+                offset_only_updated: 2,
+                upserted: 1,
+                deleted: 0,
+            }
+        );
+
+        // 验证 transcript 和 summary 磁盘行完全未被触碰
+        let tr_updated_after: String = db
+            .conn
+            .query_row(
+                "SELECT updated_at FROM note_chunks WHERE chunk_id = 'n-region#transcript#0'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tr_updated_before, tr_updated_after);
+        assert_eq!(
+            db.load_note_chunks_for_region("n-region", "summary", model_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.load_note_chunks_for_region("n-region", "notes", model_id)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            db.load_note_chunks_for_region("n-region", "transcript", model_id)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 验证内存 ChunkVectorCache 增量一致性：summary(1) + notes(3) + transcript(1) = 5 行，且均可检索命中
+        {
+            let guard = db.chunk_vector_cache.read().unwrap();
+            assert_eq!(guard.metas.len(), 5);
+            assert_eq!(guard.note_to_rows.get("n-region").unwrap().len(), 5);
+        }
+        let q_new = emb.embed_query("零号段落告警阈值");
+        let hits_new = db
+            .search_chunks_semantic_filtered(&q_new, model_id, 0.1, None, 5)
+            .unwrap();
+        assert_eq!(hits_new[0].chunk_id, "n-region#notes#0");
+        assert_eq!(hits_new[0].region, "notes");
+
+        let q_reused = emb.embed_query("架构选型分析");
+        let hits_reused = db
+            .search_chunks_semantic_filtered(&q_reused, model_id, 0.1, None, 5)
+            .unwrap();
+        assert_eq!(hits_reused[0].chunk_id, "n-region#notes#1");
+
+        let q_tr = emb.embed_query("新加坡节点灰度回滚预案");
+        let hits_tr = db
+            .search_chunks_semantic_filtered(&q_tr, model_id, 0.1, None, 5)
+            .unwrap();
+        assert_eq!(hits_tr[0].chunk_id, "n-region#transcript#0");
+        assert_eq!(hits_tr[0].region, "transcript");
+
+        // 4. 删除 notes 分区：绝不触碰 summary 与 transcript，且清掉 notes 指纹
+        db.delete_note_chunks_for_region("n-region", "notes")
+            .unwrap();
+        assert!(db
+            .load_note_chunks_for_region("n-region", "notes", model_id)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_region_fingerprint("n-region", "notes", model_id)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.get_region_fingerprint("n-region", "transcript", model_id)
+                .unwrap()
+                .as_deref(),
+            Some("fp_tr_1")
+        );
+        {
+            let guard = db.chunk_vector_cache.read().unwrap();
+            assert_eq!(guard.metas.len(), 2); // summary(1) + transcript(1)
+        }
+        let hits_tr_after_del = db
+            .search_chunks_semantic_filtered(&q_tr, model_id, 0.1, None, 5)
+            .unwrap();
+        assert_eq!(hits_tr_after_del[0].chunk_id, "n-region#transcript#0");
+
+        // 跨进程只读连接也同步一致
+        let ro_db = IndexDb::open_read_only(&db_path, new_shared_vector_cache()).unwrap();
+        let ro_hits = ro_db
+            .search_chunks_semantic_filtered(&q_tr, model_id, 0.1, None, 5)
+            .unwrap();
+        assert_eq!(ro_hits.len(), 1);
+        assert_eq!(ro_hits[0].chunk_id, "n-region#transcript#0");
+    }
+
+    #[test]
+    fn search_for_ask_dedups_parents_by_effective_region_not_colliding_summary_and_notes() {
+        let dir = tempdir().unwrap();
+        let db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+        let emb = LocalLexicalEmbedder::default();
+        let model_id = emb.model_id();
+
+        let body = "分布式事务补偿机制与幂等设计细节。".repeat(80);
+        let meta = make_meta("n-dedup", "分布式事务笔记", vec!["后端"]);
+        db.upsert_note(&meta, &body, "h-dedup", false, &emb)
+            .unwrap();
+
+        let v = emb.embed_document("分布式事务补偿机制与幂等设计");
+        // summary#0 与 notes#0 均是 source_kind="body" 且 parent_idx=0，必须互不吞掉！
+        db.sync_region_chunks_diff(
+            "n-dedup",
+            "summary",
+            model_id,
+            &[ChunkInsertItem {
+                chunk_id: "n-dedup#summary#0".into(),
+                region: "summary".into(),
+                source_kind: "body".into(),
+                seq: 0,
+                heading_path: "AI 纪要".into(),
+                parent_idx: 0,
+                parent_start: 0,
+                parent_end: 150,
+                child_start: 0,
+                child_end: 150,
+                text_hash: "hs0".into(),
+                vector: v.clone(),
+            }],
+        )
+        .unwrap();
+        db.sync_region_chunks_diff(
+            "n-dedup",
+            "notes",
+            model_id,
+            &[ChunkInsertItem {
+                chunk_id: "n-dedup#notes#0".into(),
+                region: "notes".into(),
+                source_kind: "body".into(),
+                seq: 0,
+                heading_path: "我的手记".into(),
+                parent_idx: 0,
+                parent_start: 160,
+                parent_end: 360,
+                child_start: 160,
+                child_end: 360,
+                text_hash: "hn0".into(),
+                vector: v,
+            }],
+        )
+        .unwrap();
+
+        let cands = db
+            .search_for_ask(
+                "分布式事务 幂等",
+                "分布式事务补偿机制与幂等设计",
+                &SearchQuery::default(),
+                &emb,
+                None,
+                10,
+            )
+            .unwrap();
+
+        let note_cands: Vec<&AskRecallCandidate> =
+            cands.iter().filter(|c| c.note.id == "n-dedup").collect();
+        assert_eq!(
+            note_cands.len(),
+            2,
+            "summary#0 and notes#0 must not collide on parent_idx=0"
+        );
+        let regions: HashSet<&str> = note_cands
+            .iter()
+            .map(|c| c.chunk.as_ref().unwrap().region.as_str())
+            .collect();
+        assert!(regions.contains("summary"));
+        assert!(regions.contains("notes"));
+    }
+
+    #[test]
+    fn note_embedding_hash_roundtrip_and_upsert_preserves_chunks() {
+        let dir = tempdir().unwrap();
+        let db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+        let emb = LocalLexicalEmbedder::default();
+        let model_id = emb.model_id();
+
+        let body = "长文正文内容用于验证增量保留。".repeat(120);
+        let meta = make_meta("n-embhash", "整篇哈希笔记", vec!["工程"]);
+        db.upsert_note(&meta, &body, "h1", false, &emb).unwrap();
+
+        // 刚由 upsert_note 写入时无 embed_hash（返回 None）
+        assert!(db
+            .get_note_embedding_hash("n-embhash", model_id)
+            .unwrap()
+            .is_none());
+
+        // 写入带 embed_hash 的整篇向量
+        let v = emb.embed_document("整篇哈希笔记 分布式缓存策略");
+        db.upsert_note_embedding_with_hash("n-embhash", model_id, &v, "sha256-doc-prefix-v1")
+            .unwrap();
+        assert_eq!(
+            db.get_note_embedding_hash("n-embhash", model_id)
+                .unwrap()
+                .as_deref(),
+            Some("sha256-doc-prefix-v1")
+        );
+        assert!(db
+            .get_note_embedding_hash("n-embhash", "other-model")
+            .unwrap()
+            .is_none());
+
+        // 写入子块与指纹
+        db.sync_region_chunks_diff(
+            "n-embhash",
+            "notes",
+            model_id,
+            &[ChunkInsertItem {
+                chunk_id: "n-embhash#notes#0".into(),
+                region: "notes".into(),
+                source_kind: "body".into(),
+                seq: 0,
+                heading_path: String::new(),
+                parent_idx: 0,
+                parent_start: 0,
+                parent_end: 200,
+                child_start: 0,
+                child_end: 200,
+                text_hash: "hn0".into(),
+                vector: v.clone(),
+            }],
+        )
+        .unwrap();
+        db.upsert_region_fingerprint("n-embhash", "notes", model_id, "fp1")
+            .unwrap();
+
+        // skip_embedding = false 修改正文：绝不盲目清空既有 note_chunks！
+        let updated_body = format!("{}\n末尾新增 11 个字。", body);
+        let mut meta2 = meta.clone();
+        meta2.version = 2;
+        db.upsert_note_with_precomputed_vector(
+            &meta2,
+            &updated_body,
+            "",
+            "h2",
+            false,
+            &emb,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            db.load_note_chunks_for_region("n-embhash", "notes", model_id)
+                .unwrap()
+                .len(),
+            1,
+            "upsert_note_with_precomputed_vector(skip_embedding=false) must NOT drop existing note_chunks"
+        );
+        // 且覆盖了新向量但未传 embed_hash 时，旧 embed_hash 被清零防误短路
+        assert!(db
+            .get_note_embedding_hash("n-embhash", model_id)
+            .unwrap()
+            .is_none());
+
+        // 进回收站才清理 note_chunks 与指纹
+        db.upsert_note_with_precomputed_vector(
+            &meta2,
+            &updated_body,
+            "",
+            "h3",
+            true,
+            &emb,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(db
+            .load_note_chunks_for_region("n-embhash", "notes", model_id)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_region_fingerprint("n-embhash", "notes", model_id)
+            .unwrap()
+            .is_none());
+
+        // 批量预分词重索引（replace_all_pretokenized）写入 embed_hash 后应立即支持短路读取
+        db.replace_all_pretokenized(
+            &[PreTokenizedBatchItem {
+                meta: &meta2,
+                body: &updated_body,
+                transcript_text: "",
+                content_hash: "h4",
+                in_trash: false,
+                embedding: Some(&v),
+                embed_hash: "sha256-batch-reindex-v1".to_string(),
+                title_tok: String::new(),
+                summary_tok: String::new(),
+                topics_tok: String::new(),
+                tags_tok: String::new(),
+                body_tok: String::new(),
+            }],
+            model_id,
+        )
+        .unwrap();
+        assert_eq!(
+            db.get_note_embedding_hash("n-embhash", model_id)
+                .unwrap()
+                .as_deref(),
+            Some("sha256-batch-reindex-v1")
+        );
+    }
+
+    #[test]
+    fn legacy_chunk_metadata_warmup_updates_in_place_without_touching_vectors() {
+        let dir = tempdir().unwrap();
+        let db = IndexDb::open(&dir.path().join("index.db")).unwrap();
+        let emb = LocalLexicalEmbedder::default();
+        let model_id = emb.model_id();
+
+        let body = "老库长文正文内容。".repeat(120);
+        let transcript = "老库长逐字稿内容。".repeat(120);
+        let meta = make_meta("n-legacy", "老库笔记", vec!["工作"]);
+        db.upsert_note_with_transcript(&meta, &body, &transcript, "h-leg", false, &emb)
+            .unwrap();
+
+        let v_body = emb.embed_document("老库正文手记向量内容");
+        let v_tr = emb.embed_document("老库逐字稿向量内容");
+
+        // 插入老格式子块（region = '', text_hash = ''）
+        db.replace_note_chunks(
+            "n-legacy",
+            model_id,
+            &[
+                ChunkInsertItem {
+                    chunk_id: "n-legacy#c0".into(),
+                    region: String::new(),
+                    source_kind: "body".into(),
+                    seq: 0,
+                    heading_path: String::new(),
+                    parent_idx: 0,
+                    parent_start: 0,
+                    parent_end: 200,
+                    child_start: 0,
+                    child_end: 200,
+                    text_hash: String::new(),
+                    vector: v_body.clone(),
+                },
+                ChunkInsertItem {
+                    chunk_id: "n-legacy#t0".into(),
+                    region: String::new(),
+                    source_kind: "transcript".into(),
+                    seq: 1,
+                    heading_path: String::new(),
+                    parent_idx: 0,
+                    parent_start: 0,
+                    parent_end: 200,
+                    child_start: 0,
+                    child_end: 200,
+                    text_hash: String::new(),
+                    vector: v_tr.clone(),
+                },
+            ],
+            &meta.updated_at.to_rfc3339(),
+        )
+        .unwrap();
+
+        // 兼容读取：未预热前按 region 加载仍可拿到老行
+        let tr_legacy = db
+            .load_note_chunks_for_region("n-legacy", "transcript", model_id)
+            .unwrap();
+        assert_eq!(tr_legacy.len(), 1);
+        assert_eq!(tr_legacy[0].chunk_id, "n-legacy#t0");
+
+        let notes_legacy = db
+            .load_note_chunks_for_region("n-legacy", "notes", model_id)
+            .unwrap();
+        assert_eq!(notes_legacy.len(), 1);
+        assert_eq!(notes_legacy[0].chunk_id, "n-legacy#c0");
+
+        // 1. list_notes_with_legacy_chunks 识别到该老笔记
+        let legacy_notes = db.list_notes_with_legacy_chunks(model_id, 10).unwrap();
+        assert_eq!(legacy_notes, vec!["n-legacy".to_string()]);
+
+        // 2. load_all_note_chunks_raw 读取全部老行并记录原向量字节
+        let raw_before = db.load_all_note_chunks_raw("n-legacy", model_id).unwrap();
+        assert_eq!(raw_before.len(), 2);
+        let orig_body_blob = raw_before
+            .iter()
+            .find(|r| r.chunk_id == "n-legacy#c0")
+            .unwrap()
+            .vector_bytes
+            .clone();
+        let orig_tr_blob = raw_before
+            .iter()
+            .find(|r| r.chunk_id == "n-legacy#t0")
+            .unwrap()
+            .vector_bytes
+            .clone();
+
+        // 预热 ChunkVectorCache（此时两行 region 为空）
+        db.ensure_chunk_vector_cache_loaded(model_id).unwrap();
+
+        // 3. update_legacy_chunk_metadata 事务原地更新 region 与 text_hash，不碰向量 BLOB
+        let updated = db
+            .update_legacy_chunk_metadata(&[
+                (
+                    "n-legacy#c0".to_string(),
+                    "notes".to_string(),
+                    "hash_body_0".to_string(),
+                ),
+                (
+                    "n-legacy#t0".to_string(),
+                    "transcript".to_string(),
+                    "hash_tr_0".to_string(),
+                ),
+            ])
+            .unwrap();
+        assert_eq!(updated, 2);
+
+        // 预热完成后不再出现在 legacy 列表中
+        assert!(db
+            .list_notes_with_legacy_chunks(model_id, 10)
+            .unwrap()
+            .is_empty());
+
+        // 校验向量 BLOB 字节级完全一致，且 region/text_hash 已落盘
+        let raw_after = db.load_all_note_chunks_raw("n-legacy", model_id).unwrap();
+        let body_row = raw_after
+            .iter()
+            .find(|r| r.chunk_id == "n-legacy#c0")
+            .unwrap();
+        assert_eq!(body_row.region, "notes");
+        assert_eq!(body_row.text_hash, "hash_body_0");
+        assert_eq!(body_row.vector_bytes, orig_body_blob);
+
+        let tr_row = raw_after
+            .iter()
+            .find(|r| r.chunk_id == "n-legacy#t0")
+            .unwrap();
+        assert_eq!(tr_row.region, "transcript");
+        assert_eq!(tr_row.text_hash, "hash_tr_0");
+        assert_eq!(tr_row.vector_bytes, orig_tr_blob);
+
+        // 校验常驻 ChunkVectorCache 的 region 已同步原地更新
+        {
+            let guard = db.chunk_vector_cache.read().unwrap();
+            let reg_map: HashMap<&str, &str> = guard
+                .metas
+                .iter()
+                .map(|m| (m.chunk_id.as_str(), m.region.as_str()))
+                .collect();
+            assert_eq!(reg_map.get("n-legacy#c0"), Some(&"notes"));
+            assert_eq!(reg_map.get("n-legacy#t0"), Some(&"transcript"));
+        }
     }
 }

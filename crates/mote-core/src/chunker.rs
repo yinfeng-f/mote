@@ -2,36 +2,67 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::storage::sha256_hex;
+
 /// 触发父子分层切块的长笔记字符数阈值（正文字符数 + 逐字稿字符数严格大于该值才切块；短笔记零切块）
 pub const LONG_NOTE_CHUNK_THRESHOLD_CHARS: usize = 1200;
 
+/// 三区硬隔离分区常量：AI 摘要区（位于 `<!-- mote:summary:start --> ... <!-- mote:summary:end -->` 内）
+pub const REGION_SUMMARY: &str = "summary";
+/// 三区硬隔离分区常量：用户手记区（正文除去 AI 摘要区外的其余内容）
+pub const REGION_NOTES: &str = "notes";
+/// 三区硬隔离分区常量：会议录音逐字稿区
+pub const REGION_TRANSCRIPT: &str = "transcript";
+
+const SUMMARY_START_MARKER: &str = "<!-- mote:summary:start -->";
+const SUMMARY_END_MARKER: &str = "<!-- mote:summary:end -->";
+
+const PARENT_MIN_ANCHOR_CHARS: usize = 700;
 const PARENT_TARGET_CHARS: usize = 1200;
 const PARENT_MAX_CHARS: usize = 1500;
+const PARENT_ANCHOR_MODULUS: u64 = 4;
 const CHILD_TARGET_CHARS: usize = 420;
 const CHILD_MIN_BREAK_CHARS: usize = 300;
 const CHILD_MAX_CHARS: usize = 500;
 const CHILD_OVERLAP_CHARS: usize = 70;
+const SHORT_HEADING_MERGE_MAX_CHARS: usize = 60;
+const DOC_EMBED_TRANSCRIPT_EXCERPT_CHARS: usize = 1500;
 const CONTEXT_SLIDE_WINDOW_CHARS: usize = 300;
 const CONTEXT_SLIDE_STEP_CHARS: usize = 220;
 const SNIPPET_MAX_CHARS: usize = 160;
 
+/// 正文双区（AI 摘要 / 我的手记）结构与规范化指纹摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyRegionsSummary {
+    /// AI 摘要分区规范化内容的 SHA-256（为空时为空串）
+    pub summary_fingerprint: String,
+    /// 用户手记分区规范化内容的 SHA-256（为空时为空串）
+    pub notes_fingerprint: String,
+    /// AI 摘要分区是否包含非空实质内容
+    pub has_summary: bool,
+    /// 用户手记分区是否包含非空实质内容
+    pub has_notes: bool,
+}
+
 /// 长笔记父子分层切块描述（用于子块向量索引与父块回溯）。
 ///
 /// 所有 `parent_start`、`parent_end`、`child_start`、`child_end` 均为相对于对应源文本
-///（`source_kind == "body"` 时相对于 `body`，`source_kind == "transcript"` 时相对于 `transcript`）
+///（`source_kind == "body"` 时相对于完整 `body`，`source_kind == "transcript"` 时相对于完整 `transcript`）
 /// 的 **UTF-8 字符偏移 `[start, end)`**。
 /// 还原原文时统一使用 [`slice_chars`]，保证多字节中文/Emoji 零越界、零 panic。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteChunkSpec {
-    /// 稳定唯一的子块 ID，格式：`<note_id>#<source_kind>#<seq>`
+    /// 稳定唯一的分区局部子块 ID，格式：`<note_id>#<region>#<local_seq>`
     pub chunk_id: String,
-    /// 子块来源：`"body"` | `"transcript"`
+    /// 三区硬隔离分区：`"summary"` | `"notes"` | `"transcript"`
+    pub region: String,
+    /// 子块来源（严格保留兼容语义）：`"body"` | `"transcript"`
     pub source_kind: String,
-    /// 笔记内全局递增子块序号（0, 1, 2, ...）
+    /// 分区内局部递增子块序号（每个 `region` 内从 `0` 开始独立编号）
     pub seq: usize,
     /// 所属 Markdown 标题路径（如 `"架构评审 > 索引设计"`；无标题或逐字稿为空串）
     pub heading_path: String,
-    /// 笔记内全局唯一父块索引（跨正文与逐字稿连续递增，便于调用方按父块去重）
+    /// 分区内局部递增父块索引（每个 `region` 内从 `0` 开始独立编号）
     pub parent_idx: usize,
     /// 父块在源文本中的起始 UTF-8 字符偏移（含）
     pub parent_start: usize,
@@ -41,7 +72,7 @@ pub struct NoteChunkSpec {
     pub child_start: usize,
     /// 子块在源文本中的结束 UTF-8 字符偏移（不含）
     pub child_end: usize,
-    /// 用于向量编码的子块文本（前置 `[title | heading_path]` 上下文头，严禁拼入 topics）
+    /// 用于向量编码的子块文本（决策 A1 标题解耦：仅保留 `[heading_path]`，不拼入 `title` 与 `topics`）
     pub embed_text: String,
 }
 
@@ -161,10 +192,10 @@ struct LineSpan {
     end_with_nl: usize,
 }
 
-fn scan_lines(ci: &CharIndex<'_>) -> Vec<LineSpan> {
+fn scan_lines_in_range(ci: &CharIndex<'_>, start: usize, end: usize) -> Vec<LineSpan> {
     let mut lines = Vec::new();
-    let n = ci.len();
-    let mut i = 0usize;
+    let n = end.min(ci.len());
+    let mut i = start.min(n);
     while i < n {
         let line_start = i;
         while i < n && ci.chars[i] != '\n' {
@@ -189,6 +220,222 @@ fn scan_lines(ci: &CharIndex<'_>) -> Vec<LineSpan> {
     lines
 }
 
+fn scan_lines(ci: &CharIndex<'_>) -> Vec<LineSpan> {
+    scan_lines_in_range(ci, 0, ci.len())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FenceState {
+    ch: char,
+    len: usize,
+}
+
+/// CommonMark 围栏代码块状态机（严格对齐 `apps/desktop/src/lib/noteSections.ts`）：
+/// - 开始围栏：0~3 空格缩进 + 连续 ≥3 个 `` ` `` 或 `~`（反引号围栏 info string 中不能再含 `` ` ``）；
+/// - 结束围栏：0~3 空格缩进 + 连续 ≥起始长度的同字符 + 仅允许尾随空格/制表符。
+fn update_fence_state(line: &str, fence: Option<FenceState>) -> Option<FenceState> {
+    let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return fence;
+    }
+    let after_spaces = &line[leading_spaces..];
+    let first = match after_spaces.as_bytes().first().copied() {
+        Some(b'`') => '`',
+        Some(b'~') => '~',
+        _ => return fence,
+    };
+    let run_len = after_spaces
+        .bytes()
+        .take_while(|&b| b == first as u8)
+        .count();
+    if run_len < 3 {
+        return fence;
+    }
+    let rest = &after_spaces[run_len..];
+
+    match fence {
+        None => {
+            if first == '`' && rest.contains('`') {
+                return None;
+            }
+            Some(FenceState {
+                ch: first,
+                len: run_len,
+            })
+        }
+        Some(active) => {
+            if active.ch == first
+                && run_len >= active.len
+                && rest.bytes().all(|b| b == b' ' || b == b'\t')
+            {
+                None
+            } else {
+                Some(active)
+            }
+        }
+    }
+}
+
+#[inline]
+fn is_standalone_summary_marker(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed == SUMMARY_START_MARKER || trimmed == SUMMARY_END_MARKER
+}
+
+struct ParsedBodyRegions {
+    summary_spans: Vec<(usize, usize)>,
+    notes_spans: Vec<(usize, usize)>,
+    summary_norm: String,
+    notes_norm: String,
+}
+
+/// 收集指定行范围内的非标记连续字符区间与规范化文本（跳过代码块外独占一行的残留 summary 标记）。
+fn collect_region_slice_without_markers(
+    ci: &CharIndex<'_>,
+    lines: &[LineSpan],
+) -> (Vec<(usize, usize)>, String) {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut norm_lines: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut fence: Option<FenceState> = None;
+    let mut cur_start: Option<usize> = None;
+    let mut cur_end: usize = 0;
+
+    for line in lines {
+        let raw_line = ci.slice(line.start, line.end);
+        let next_fence = update_fence_state(raw_line, fence);
+        let in_or_toggle_fence = fence.is_some() || next_fence != fence;
+        fence = next_fence;
+
+        if !in_or_toggle_fence && is_standalone_summary_marker(raw_line) {
+            if let Some(cs) = cur_start.take() {
+                if let Some(trimmed) = ci.trim_span(cs, cur_end) {
+                    spans.push(trimmed);
+                }
+            }
+            continue;
+        }
+
+        if cur_start.is_none() {
+            cur_start = Some(line.start);
+        }
+        cur_end = line.end_with_nl;
+        norm_lines.push(raw_line);
+    }
+
+    if let Some(cs) = cur_start {
+        if let Some(trimmed) = ci.trim_span(cs, cur_end) {
+            spans.push(trimmed);
+        }
+    }
+
+    let joined = norm_lines.join("\n");
+    let edge_trimmed = joined.trim_matches('\n');
+    let norm = if edge_trimmed.trim().is_empty() {
+        String::new()
+    } else {
+        edge_trimmed.to_string()
+    };
+
+    (spans, norm)
+}
+
+/// 按与 `apps/desktop/src/lib/noteSections.ts` 完全对齐的规则拆分正文为 `summary` 与 `notes` 两区：
+/// - 跳过围栏代码块（`` ``` `` / `~~~`）内部内容；
+/// - 仅识别代码块外独占一行的成对 `<!-- mote:summary:start -->` 与 `<!-- mote:summary:end -->`；
+/// - 剥离注释标记行本身不进入任何分区区间与向量文本；
+/// - 无成对标记时保守退化为整篇 `notes`，绝不丢字。
+fn parse_body_regions(ci: &CharIndex<'_>) -> ParsedBodyRegions {
+    let lines = scan_lines(ci);
+    if lines.is_empty() {
+        return ParsedBodyRegions {
+            summary_spans: Vec::new(),
+            notes_spans: Vec::new(),
+            summary_norm: String::new(),
+            notes_norm: String::new(),
+        };
+    }
+
+    let mut fence: Option<FenceState> = None;
+    let mut start_line_idx: Option<usize> = None;
+    let mut end_line_idx: Option<usize> = None;
+
+    for (i, line) in lines.iter().enumerate() {
+        let raw_line = ci.slice(line.start, line.end);
+        let next_fence = update_fence_state(raw_line, fence);
+        if fence.is_some() || next_fence != fence {
+            fence = next_fence;
+            continue;
+        }
+        let trimmed = raw_line.trim();
+        if start_line_idx.is_none() {
+            if trimmed == SUMMARY_START_MARKER {
+                start_line_idx = Some(i);
+            }
+        } else if trimmed == SUMMARY_END_MARKER {
+            end_line_idx = Some(i);
+            break;
+        }
+    }
+
+    let (Some(start_idx), Some(end_idx)) = (start_line_idx, end_line_idx) else {
+        let (notes_spans, notes_norm) = collect_region_slice_without_markers(ci, &lines);
+        return ParsedBodyRegions {
+            summary_spans: Vec::new(),
+            notes_spans,
+            summary_norm: String::new(),
+            notes_norm: notes_norm.trim().to_string(),
+        };
+    };
+
+    let (summary_spans, summary_norm_raw) =
+        collect_region_slice_without_markers(ci, &lines[start_idx + 1..end_idx]);
+    let (before_spans, before_norm) =
+        collect_region_slice_without_markers(ci, &lines[..start_idx]);
+    let (after_spans, after_norm) =
+        collect_region_slice_without_markers(ci, &lines[end_idx + 1..]);
+
+    let mut notes_spans = before_spans;
+    notes_spans.extend(after_spans);
+
+    let notes_norm = match (before_norm.is_empty(), after_norm.is_empty()) {
+        (false, false) => format!("{}\n\n{}", before_norm.trim(), after_norm.trim()),
+        (false, true) => before_norm.trim().to_string(),
+        (true, false) => after_norm.trim().to_string(),
+        (true, true) => String::new(),
+    };
+
+    ParsedBodyRegions {
+        summary_spans,
+        notes_spans,
+        summary_norm: summary_norm_raw.trim().to_string(),
+        notes_norm,
+    }
+}
+
+/// 检视正文的 `summary` 与 `notes` 双区状态及规范化内容 SHA-256 指纹。
+///
+/// 某分区无实质内容时，对应 `has_*` 为 `false` 且指纹为空串 `""`。
+pub fn inspect_body_regions(body: &str) -> BodyRegionsSummary {
+    let ci = CharIndex::new(body);
+    let parsed = parse_body_regions(&ci);
+    let has_summary = !parsed.summary_norm.is_empty();
+    let has_notes = !parsed.notes_norm.is_empty();
+    BodyRegionsSummary {
+        summary_fingerprint: if has_summary {
+            sha256_hex(&parsed.summary_norm)
+        } else {
+            String::new()
+        },
+        notes_fingerprint: if has_notes {
+            sha256_hex(&parsed.notes_norm)
+        } else {
+            String::new()
+        },
+        has_summary,
+        has_notes,
+    }
+}
+
 /// 解析标准 Markdown ATX 标题（`#` ~ `######` 后跟空白），返回 `(level, heading_text)`
 fn parse_markdown_heading(line: &str) -> Option<(usize, String)> {
     let trimmed_start = line.trim_start_matches(' ');
@@ -211,17 +458,6 @@ fn parse_markdown_heading(line: &str) -> Option<(usize, String)> {
     Some((hashes, title.to_string()))
 }
 
-fn is_code_fence(line: &str) -> Option<char> {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("```") {
-        Some('`')
-    } else if trimmed.starts_with("~~~") {
-        Some('~')
-    } else {
-        None
-    }
-}
-
 #[derive(Debug, Clone)]
 struct SectionBlock {
     heading_path: String,
@@ -229,9 +465,14 @@ struct SectionBlock {
     end: usize,
 }
 
-/// 按 Markdown 标题切分正文为逻辑章节，代码块内的 `#` 不会被误判为标题
-fn split_markdown_sections(ci: &CharIndex<'_>) -> Vec<SectionBlock> {
-    let lines = scan_lines(ci);
+/// 在 `[range_start, range_end)` 区间内按 Markdown 标题切分为逻辑章节，
+/// 代码块内的 `#` 不会被误判为标题；所有输出偏移均相对于完整 `ci`。
+fn split_markdown_sections_in_range(
+    ci: &CharIndex<'_>,
+    range_start: usize,
+    range_end: usize,
+) -> Vec<SectionBlock> {
+    let lines = scan_lines_in_range(ci, range_start, range_end);
     if lines.is_empty() {
         return Vec::new();
     }
@@ -241,19 +482,15 @@ fn split_markdown_sections(ci: &CharIndex<'_>) -> Vec<SectionBlock> {
     let mut current_heading_path = String::new();
     let mut current_start: Option<usize> = None;
     let mut current_end: usize = 0;
-    let mut active_fence: Option<char> = None;
+    let mut active_fence: Option<FenceState> = None;
 
     for line in &lines {
         let raw_line = ci.slice(line.start, line.end);
-        if let Some(fence_ch) = is_code_fence(raw_line) {
-            if active_fence == Some(fence_ch) {
-                active_fence = None;
-            } else if active_fence.is_none() {
-                active_fence = Some(fence_ch);
-            }
-        }
+        let next_fence = update_fence_state(raw_line, active_fence);
+        let in_or_toggle_fence = active_fence.is_some() || next_fence != active_fence;
+        active_fence = next_fence;
 
-        if active_fence.is_none() {
+        if !in_or_toggle_fence {
             if let Some((level, heading_text)) = parse_markdown_heading(raw_line) {
                 if let Some(cs) = current_start {
                     if let Some((ts, te)) = ci.trim_span(cs, current_end) {
@@ -304,6 +541,11 @@ fn split_markdown_sections(ci: &CharIndex<'_>) -> Vec<SectionBlock> {
     }
 
     sections
+}
+
+/// 按 Markdown 标题切分完整正文为逻辑章节，代码块内的 `#` 不会被误判为标题
+fn split_markdown_sections(ci: &CharIndex<'_>) -> Vec<SectionBlock> {
+    split_markdown_sections_in_range(ci, 0, ci.len())
 }
 
 /// 在 `[start, end)` 区间内按空行切分自然段落（返回非空白 `[para_start, para_end)`）
@@ -456,7 +698,31 @@ fn find_natural_break(
     fallback
 }
 
-/// 将任意超长区间 `[start, end)` 按目标大小 `target` 与上限 `max_len` 切分为多个连续不重叠父块区间
+/// 轻量确定性段落内容哈希（FNV-1a 64-bit + SplitMix64 雪崩混合，跨平台/跨版本完全稳定），
+/// 用于无标题超长段流与逐字稿的 Content-Defined Chunking (CDC) 父块 Re-sync 锚点判定。
+#[inline]
+fn deterministic_paragraph_hash(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.trim().as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^ (h >> 31)
+}
+
+#[inline]
+fn is_parent_anchor_paragraph(text: &str) -> bool {
+    deterministic_paragraph_hash(text) % PARENT_ANCHOR_MODULUS == 0
+}
+
+/// 将任意区间 `[start, end)` 按抗漂移 CDC 规则切分为多个连续不重叠父块区间：
+/// - 在 `[700, 1500]` 字符窗口内遇到确定性段落内容 hash 锚点即切父块，超过 1500 强制切；
+/// - 切分决策仅依赖当前父块与当前段落内容，不依赖后文总长度，确保开头/中间插入后 1~2 个父块内自动 Re-sync，
+///   尾部追加时前面已有父块 100% 稳定。
 fn split_span_into_parent_ranges(
     ci: &CharIndex<'_>,
     start: usize,
@@ -466,11 +732,11 @@ fn split_span_into_parent_ranges(
     let Some((ts, te)) = ci.trim_span(start, end) else {
         return Vec::new();
     };
-    if te - ts <= PARENT_MAX_CHARS {
+    if te - ts <= PARENT_MIN_ANCHOR_CHARS {
         return vec![(ts, te)];
     }
 
-    // 先按空行或单行切分为原子段，再贪心聚合至 ~1200 字符（上限 1500）
+    // 先按空行或单行切分为原子段
     let units = if prefer_blank_lines {
         let paras = split_blank_line_paragraphs(ci, ts, te);
         if paras.len() > 1 {
@@ -526,17 +792,17 @@ fn split_span_into_parent_ranges(
                 cur_end = ue;
             }
             Some(cs) => {
-                let merged_len = ue.saturating_sub(cs);
                 let cur_len = cur_end.saturating_sub(cs);
-                if merged_len <= PARENT_MAX_CHARS
-                    && (cur_len < PARENT_TARGET_CHARS || merged_len <= PARENT_TARGET_CHARS + 180)
-                {
-                    cur_end = ue;
-                } else {
+                let merged_len = ue.saturating_sub(cs);
+                let hit_anchor = cur_len >= PARENT_MIN_ANCHOR_CHARS
+                    && is_parent_anchor_paragraph(ci.slice(us, ue));
+                if merged_len > PARENT_MAX_CHARS || hit_anchor {
                     if let Some(trimmed) = ci.trim_span(cs, cur_end) {
                         parents.push(trimmed);
                     }
                     cur_start = Some(us);
+                    cur_end = ue;
+                } else {
                     cur_end = ue;
                 }
             }
@@ -552,13 +818,13 @@ fn split_span_into_parent_ranges(
     parents
 }
 
-/// 在单个父块 `[parent_start, parent_end)` 内按句/段切分子块（~350~500 字符，相邻 overlap ~70 字符）
-fn split_parent_into_children(
+/// 仅对单个超长自然段（> `CHILD_MAX_CHARS` = 500 字）内部按句边界拆分，并保留段内 70 字 overlap。
+fn split_oversized_paragraph_with_overlap(
     ci: &CharIndex<'_>,
-    parent_start: usize,
-    parent_end: usize,
+    seg_start: usize,
+    seg_end: usize,
 ) -> Vec<(usize, usize)> {
-    let Some((ps, pe)) = ci.trim_span(parent_start, parent_end) else {
+    let Some((ps, pe)) = ci.trim_span(seg_start, seg_end) else {
         return Vec::new();
     };
     if pe - ps <= CHILD_MAX_CHARS {
@@ -605,7 +871,7 @@ fn split_parent_into_children(
             break;
         }
 
-        // 计算下一个子块的 overlap 起点，严格保证向前推进避免死循环
+        // 计算下一个子块的段内 overlap 起点，严格保证向前推进避免死循环
         let raw_next = end.saturating_sub(CHILD_OVERLAP_CHARS).max(cur + 1);
         let mut next = raw_next;
         // 避免从 ASCII 单词中间起切
@@ -631,29 +897,365 @@ fn split_parent_into_children(
     children
 }
 
-/// 构造用于向量编码的子块文本：前置 `[title | heading_path]` 上下文头，**严禁拼入 topics**
-fn format_chunk_embed_text(title: &str, heading_path: &str, child_text: &str) -> String {
-    let clean_title = title.trim();
+/// 在单个父块 `[parent_start, parent_end)` 内切分子块（抗漂移二级规则）：
+/// - 短自然段贪心聚合至 `<= CHILD_MAX_CHARS`（500 字）避免碎片爆炸；
+/// - 相邻独立自然段之间**严格不做跨段 70 字 overlap**；
+/// - 仅当单个超长自然段（> 500 字）内部拆分时保留 70 字 overlap。
+fn split_parent_into_children(
+    ci: &CharIndex<'_>,
+    parent_start: usize,
+    parent_end: usize,
+    prefer_blank_lines: bool,
+) -> Vec<(usize, usize)> {
+    let Some((ps, pe)) = ci.trim_span(parent_start, parent_end) else {
+        return Vec::new();
+    };
+    if pe - ps <= CHILD_MAX_CHARS {
+        return vec![(ps, pe)];
+    }
+
+    let units = if prefer_blank_lines {
+        let paras = split_blank_line_paragraphs(ci, ps, pe);
+        if paras.len() > 1 {
+            paras
+        } else {
+            let lines = split_non_empty_lines(ci, ps, pe);
+            if lines.len() > 1 {
+                lines
+            } else {
+                return split_oversized_paragraph_with_overlap(ci, ps, pe);
+            }
+        }
+    } else {
+        let lines = split_non_empty_lines(ci, ps, pe);
+        if lines.len() > 1 {
+            lines
+        } else {
+            return split_oversized_paragraph_with_overlap(ci, ps, pe);
+        }
+    };
+
+    let mut children: Vec<(usize, usize)> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_end: usize = 0;
+
+    for (us, ue) in units {
+        let unit_len = ue.saturating_sub(us);
+        if unit_len > CHILD_MAX_CHARS {
+            if let Some(cs) = cur_start.take() {
+                // 若此前仅累积了一行极短的 Markdown 章节标题，直接并入超长段首部，避免产出无语义的孤立标题碎片
+                if cur_end.saturating_sub(cs) <= SHORT_HEADING_MERGE_MAX_CHARS
+                    && parse_markdown_heading(ci.slice(cs, cur_end).trim()).is_some()
+                {
+                    children.extend(split_oversized_paragraph_with_overlap(ci, cs, ue));
+                    continue;
+                }
+                if let Some(trimmed) = ci.trim_span(cs, cur_end) {
+                    children.push(trimmed);
+                }
+            }
+            children.extend(split_oversized_paragraph_with_overlap(ci, us, ue));
+            continue;
+        }
+
+        match cur_start {
+            None => {
+                cur_start = Some(us);
+                cur_end = ue;
+            }
+            Some(cs) => {
+                let merged_len = ue.saturating_sub(cs);
+                if merged_len <= CHILD_MAX_CHARS {
+                    cur_end = ue;
+                } else {
+                    if let Some(trimmed) = ci.trim_span(cs, cur_end) {
+                        children.push(trimmed);
+                    }
+                    cur_start = Some(us);
+                    cur_end = ue;
+                }
+            }
+        }
+    }
+
+    if let Some(cs) = cur_start {
+        if let Some(trimmed) = ci.trim_span(cs, cur_end) {
+            children.push(trimmed);
+        }
+    }
+
+    children
+}
+
+/// 构造用于向量编码的子块文本（决策 A1 标题解耦）：
+/// - 统一不再拼入笔记 `title`（标题已由 FTS5 强加权与整篇向量覆盖），确保修改笔记标题时 0 子块失效；
+/// - 仅在 `heading_path` 非空时前置 `[heading_path]\n`，**严禁拼入 `topics`**。
+pub fn format_chunk_embed_text(heading_path: &str, child_text: &str) -> String {
     let clean_heading = heading_path.trim();
-    match (clean_title.is_empty(), clean_heading.is_empty()) {
-        (false, false) => format!("[{} | {}]\n{}", clean_title, clean_heading, child_text),
-        (false, true) => format!("[{}]\n{}", clean_title, child_text),
-        (true, false) => format!("[{}]\n{}", clean_heading, child_text),
-        (true, true) => child_text.to_string(),
+    if clean_heading.is_empty() {
+        child_text.to_string()
+    } else {
+        format!("[{}]\n{}", clean_heading, child_text)
     }
 }
 
-/// 对长笔记（正文 + 逐字稿总字符数 > [`LONG_NOTE_CHUNK_THRESHOLD_CHARS`]）执行父子分层切块。
+/// 计算整篇文档向量输入的有效前缀 SHA-256（决策 B1）：
+///
+/// 拼接规范与 `index::build_embed_text` / `vault.rs` 完全一致：
+/// - `title_part`：当 `title` 非空且未被 `body` 包含时取 `title`，否则取 `""`（占位自动标题由调用方传 `""`）；
+/// - `transcript_excerpt`：当 `transcript.trim()` 非空时至多取前 1500 个 UTF-8 字符；
+/// - 拼接格式：`"{title_part}\n{tags.join(\" \")}\n{body}\n{transcript_excerpt}"`，再与 `try_embed_document` 一致做 `trim()`；
+/// - 空文本返回 `""`；当 `max_effective_chars > 0` 时仅截取有效前 `max_effective_chars` 个 UTF-8 字符算 SHA-256，
+///   使超出模型上下文窗口的尾部修改实现 0 推理短路；`max_effective_chars == 0` 表示不截断。
+pub fn compute_doc_embed_input_hash(
+    title: &str,
+    tags: &[String],
+    body: &str,
+    transcript: &str,
+    max_effective_chars: usize,
+) -> String {
+    let title_part = if !title.is_empty() && !body.contains(title) {
+        title
+    } else {
+        ""
+    };
+    let tags_joined = tags.join(" ");
+    let transcript_has_content = !transcript.trim().is_empty();
+
+    // 流式等价于 `format!("{title_part}\n{tags_joined}\n{body}\n{transcript_excerpt}").trim()`
+    // 并截取前 `max_effective_chars` 个字符，避免大文档不必要的全量内存分配。
+    let mut effective = String::new();
+    let mut started = false;
+    let mut collected_chars = 0usize;
+    let mut reached_limit = false;
+    let mut has_non_ws_after_limit = false;
+
+    let mut feed_char = |ch: char| -> bool {
+        if !started {
+            if ch.is_whitespace() {
+                return true;
+            }
+            started = true;
+        }
+        if max_effective_chars > 0 && collected_chars >= max_effective_chars {
+            reached_limit = true;
+            if !ch.is_whitespace() {
+                has_non_ws_after_limit = true;
+                return false; // 确认截断点之后仍有实质内容，可立即早退
+            }
+            return true;
+        }
+        effective.push(ch);
+        collected_chars += 1;
+        true
+    };
+
+    'outer: {
+        for ch in title_part.chars() {
+            if !feed_char(ch) {
+                break 'outer;
+            }
+        }
+        if !feed_char('\n') {
+            break 'outer;
+        }
+        for ch in tags_joined.chars() {
+            if !feed_char(ch) {
+                break 'outer;
+            }
+        }
+        if !feed_char('\n') {
+            break 'outer;
+        }
+        for ch in body.chars() {
+            if !feed_char(ch) {
+                break 'outer;
+            }
+        }
+        if !feed_char('\n') {
+            break 'outer;
+        }
+        if transcript_has_content {
+            for ch in transcript.chars().take(DOC_EMBED_TRANSCRIPT_EXCERPT_CHARS) {
+                if !feed_char(ch) {
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    if !started {
+        return String::new();
+    }
+
+    let final_slice = if reached_limit && has_non_ws_after_limit {
+        effective.as_str()
+    } else {
+        effective.trim_end()
+    };
+    if final_slice.is_empty() {
+        return String::new();
+    }
+    sha256_hex(final_slice)
+}
+
+fn build_body_spans_chunks(
+    note_id: &str,
+    body_ci: &CharIndex<'_>,
+    region: &str,
+    spans: &[(usize, usize)],
+) -> Vec<NoteChunkSpec> {
+    let mut specs: Vec<NoteChunkSpec> = Vec::new();
+    let mut local_seq = 0usize;
+    let mut parent_idx = 0usize;
+
+    for &(span_start, span_end) in spans {
+        let sections = split_markdown_sections_in_range(body_ci, span_start, span_end);
+        for sec in sections {
+            let parent_ranges =
+                split_span_into_parent_ranges(body_ci, sec.start, sec.end, true);
+            for (p_start, p_end) in parent_ranges {
+                let child_ranges =
+                    split_parent_into_children(body_ci, p_start, p_end, true);
+                if child_ranges.is_empty() {
+                    continue;
+                }
+                let this_parent_idx = parent_idx;
+                let mut produced_in_parent = false;
+                for (c_start, c_end) in child_ranges {
+                    let child_text = body_ci.slice(c_start, c_end);
+                    if child_text.trim().is_empty() {
+                        continue;
+                    }
+                    produced_in_parent = true;
+                    let embed_text = format_chunk_embed_text(&sec.heading_path, child_text);
+                    specs.push(NoteChunkSpec {
+                        chunk_id: format!("{}#{}#{}", note_id, region, local_seq),
+                        region: region.to_string(),
+                        source_kind: "body".to_string(),
+                        seq: local_seq,
+                        heading_path: sec.heading_path.clone(),
+                        parent_idx: this_parent_idx,
+                        parent_start: p_start,
+                        parent_end: p_end,
+                        child_start: c_start,
+                        child_end: c_end,
+                        embed_text,
+                    });
+                    local_seq += 1;
+                }
+                if produced_in_parent {
+                    parent_idx += 1;
+                }
+            }
+        }
+    }
+
+    specs
+}
+
+fn build_transcript_ci_chunks(
+    note_id: &str,
+    transcript_ci: &CharIndex<'_>,
+) -> Vec<NoteChunkSpec> {
+    if transcript_ci.len() == 0 {
+        return Vec::new();
+    }
+
+    let mut specs: Vec<NoteChunkSpec> = Vec::new();
+    let mut local_seq = 0usize;
+    let mut parent_idx = 0usize;
+
+    let parent_ranges =
+        split_span_into_parent_ranges(transcript_ci, 0, transcript_ci.len(), false);
+    for (p_start, p_end) in parent_ranges {
+        let child_ranges =
+            split_parent_into_children(transcript_ci, p_start, p_end, false);
+        if child_ranges.is_empty() {
+            continue;
+        }
+        let this_parent_idx = parent_idx;
+        let mut produced_in_parent = false;
+        for (c_start, c_end) in child_ranges {
+            let child_text = transcript_ci.slice(c_start, c_end);
+            if child_text.trim().is_empty() {
+                continue;
+            }
+            produced_in_parent = true;
+            let embed_text = format_chunk_embed_text("", child_text);
+            specs.push(NoteChunkSpec {
+                chunk_id: format!("{}#{}#{}", note_id, REGION_TRANSCRIPT, local_seq),
+                region: REGION_TRANSCRIPT.to_string(),
+                source_kind: "transcript".to_string(),
+                seq: local_seq,
+                heading_path: String::new(),
+                parent_idx: this_parent_idx,
+                parent_start: p_start,
+                parent_end: p_end,
+                child_start: c_start,
+                child_end: c_end,
+                embed_text,
+            });
+            local_seq += 1;
+        }
+        if produced_in_parent {
+            parent_idx += 1;
+        }
+    }
+
+    specs
+}
+
+/// 单独对正文的单个分区（[`REGION_SUMMARY`] 或 [`REGION_NOTES`]）执行父子分层切块。
+///
+/// - 自动跳过围栏代码块内的伪标记并剥离注释标记行本身；
+/// - 返回的所有字符偏移始终相对于**完整 `body`**；
+/// - `seq` 与 `parent_idx` 在该分区内从 `0` 开始独立编号，`chunk_id` 为 `{note_id}#{region}#{local_seq}`；
+/// - `source_kind` 严格保持 `"body"`。
+pub fn build_body_region_chunks(
+    note_id: &str,
+    body: &str,
+    region: &str,
+) -> Vec<NoteChunkSpec> {
+    if region != REGION_SUMMARY && region != REGION_NOTES {
+        return Vec::new();
+    }
+    let body_ci = CharIndex::new(body);
+    if body_ci.len() == 0 {
+        return Vec::new();
+    }
+    let parsed = parse_body_regions(&body_ci);
+    let spans = if region == REGION_SUMMARY {
+        &parsed.summary_spans
+    } else {
+        &parsed.notes_spans
+    };
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    build_body_spans_chunks(note_id, &body_ci, region, spans)
+}
+
+/// 单独对逐字稿分区（[`REGION_TRANSCRIPT`]）执行父子分层切块。
+///
+/// - 返回的所有字符偏移始终相对于**完整 `transcript`**；
+/// - `seq` 与 `parent_idx` 从 `0` 开始独立编号，`chunk_id` 为 `{note_id}#transcript#{local_seq}`；
+/// - `source_kind` 严格保持 `"transcript"`。
+pub fn build_transcript_region_chunks(note_id: &str, transcript: &str) -> Vec<NoteChunkSpec> {
+    let transcript_ci = CharIndex::new(transcript);
+    build_transcript_ci_chunks(note_id, &transcript_ci)
+}
+
+/// 对长笔记（正文 + 逐字稿总字符数 > [`LONG_NOTE_CHUNK_THRESHOLD_CHARS`]）执行三区硬隔离父子分层切块。
 ///
 /// - 短笔记（总字符数 ≤ 1200）返回空 `Vec`，零子块、零冗余存储；
-/// - 正文按 Markdown 标题（`#`/`##`/`###`）切分父块（~1000~1500 字，超长节按空行二次切），
-///   逐字稿按换行/段落聚合成 ~1200 字父块；
-/// - 每个父块内按句/段切子块（~350~500 字，相邻 overlap ~70 字）；
-/// - `embed_text` 前置 `[title | heading_path]`，绝不拼入 topics；
-/// - 偏移字段均为精确 UTF-8 字符偏移，统一配合 [`slice_chars`] 使用。
+/// - `summary` / `notes` / `transcript` 三区硬隔离，各自独立从 `0` 编号 `seq` 与 `parent_idx`，
+///   `chunk_id` 统一为 `{note_id}#{region}#{local_seq}`；
+/// - 保留 `_title` 参数完全兼容既有调用方，但遵循决策 A1 不再将 `title` 拼入子块 `embed_text`；
+/// - 偏移字段均为相对于完整 `body` 或 `transcript` 的精确 UTF-8 字符偏移，统一配合 [`slice_chars`] 使用。
 pub fn build_parent_child_chunks(
     note_id: &str,
-    title: &str,
+    _title: &str,
     body: &str,
     transcript: &str,
 ) -> Vec<NoteChunkSpec> {
@@ -664,79 +1266,29 @@ pub fn build_parent_child_chunks(
     }
 
     let mut specs: Vec<NoteChunkSpec> = Vec::new();
-    let mut seq = 0usize;
-    let mut parent_idx = 0usize;
 
-    // 1. 正文父子切块（Markdown 标题优先 + 超长节空行二次切）
     if body_ci.len() > 0 {
-        let sections = split_markdown_sections(&body_ci);
-        for sec in sections {
-            let parent_ranges =
-                split_span_into_parent_ranges(&body_ci, sec.start, sec.end, true);
-            for (p_start, p_end) in parent_ranges {
-                let child_ranges = split_parent_into_children(&body_ci, p_start, p_end);
-                if child_ranges.is_empty() {
-                    continue;
-                }
-                let this_parent_idx = parent_idx;
-                parent_idx += 1;
-                for (c_start, c_end) in child_ranges {
-                    let child_text = body_ci.slice(c_start, c_end);
-                    if child_text.trim().is_empty() {
-                        continue;
-                    }
-                    let embed_text =
-                        format_chunk_embed_text(title, &sec.heading_path, child_text);
-                    specs.push(NoteChunkSpec {
-                        chunk_id: format!("{}#body#{}", note_id, seq),
-                        source_kind: "body".to_string(),
-                        seq,
-                        heading_path: sec.heading_path.clone(),
-                        parent_idx: this_parent_idx,
-                        parent_start: p_start,
-                        parent_end: p_end,
-                        child_start: c_start,
-                        child_end: c_end,
-                        embed_text,
-                    });
-                    seq += 1;
-                }
-            }
+        let parsed = parse_body_regions(&body_ci);
+        if !parsed.summary_spans.is_empty() {
+            specs.extend(build_body_spans_chunks(
+                note_id,
+                &body_ci,
+                REGION_SUMMARY,
+                &parsed.summary_spans,
+            ));
+        }
+        if !parsed.notes_spans.is_empty() {
+            specs.extend(build_body_spans_chunks(
+                note_id,
+                &body_ci,
+                REGION_NOTES,
+                &parsed.notes_spans,
+            ));
         }
     }
 
-    // 2. 逐字稿父子切块（按换行/段落聚合成 ~1200 字父块）
     if transcript_ci.len() > 0 {
-        let parent_ranges =
-            split_span_into_parent_ranges(&transcript_ci, 0, transcript_ci.len(), false);
-        for (p_start, p_end) in parent_ranges {
-            let child_ranges = split_parent_into_children(&transcript_ci, p_start, p_end);
-            if child_ranges.is_empty() {
-                continue;
-            }
-            let this_parent_idx = parent_idx;
-            parent_idx += 1;
-            for (c_start, c_end) in child_ranges {
-                let child_text = transcript_ci.slice(c_start, c_end);
-                if child_text.trim().is_empty() {
-                    continue;
-                }
-                let embed_text = format_chunk_embed_text(title, "", child_text);
-                specs.push(NoteChunkSpec {
-                    chunk_id: format!("{}#transcript#{}", note_id, seq),
-                    source_kind: "transcript".to_string(),
-                    seq,
-                    heading_path: String::new(),
-                    parent_idx: this_parent_idx,
-                    parent_start: p_start,
-                    parent_end: p_end,
-                    child_start: c_start,
-                    child_end: c_end,
-                    embed_text,
-                });
-                seq += 1;
-            }
-        }
+        specs.extend(build_transcript_ci_chunks(note_id, &transcript_ci));
     }
 
     specs
@@ -1339,6 +1891,10 @@ mod tests {
         assert!(!body_chunks.is_empty());
         assert!(!tr_chunks.is_empty());
 
+        // 无 summary 标记时正文全部归属 REGION_NOTES，逐字稿归属 REGION_TRANSCRIPT
+        assert!(body_chunks.iter().all(|c| c.region == REGION_NOTES));
+        assert!(tr_chunks.iter().all(|c| c.region == REGION_TRANSCRIPT));
+
         // 验证代码块里的 # 没被误判为标题
         assert!(body_chunks
             .iter()
@@ -1348,16 +1904,22 @@ mod tests {
             .iter()
             .any(|c| c.heading_path == "项目背景 > 数据库索引设计 > 向量缓存同步"));
 
-        // 验证正文与逐字稿父块索引无碰撞
-        let body_parents: HashSet<usize> = body_chunks.iter().map(|c| c.parent_idx).collect();
-        let tr_parents: HashSet<usize> = tr_chunks.iter().map(|c| c.parent_idx).collect();
-        assert!(body_parents.is_disjoint(&tr_parents));
+        // 验证各分区内 local_seq 与 parent_idx 各自从 0 开始独立递增
+        for (i, c) in body_chunks.iter().enumerate() {
+            assert_eq!(c.seq, i);
+            assert_eq!(c.chunk_id, format!("note-2026#{}#{}", REGION_NOTES, i));
+        }
+        assert_eq!(body_chunks[0].parent_idx, 0);
+        for (i, c) in tr_chunks.iter().enumerate() {
+            assert_eq!(c.seq, i);
+            assert_eq!(c.chunk_id, format!("note-2026#{}#{}", REGION_TRANSCRIPT, i));
+        }
+        assert_eq!(tr_chunks[0].parent_idx, 0);
 
-        // 逐条校验偏移不变式、slice_chars 精确还原与 embed_text 格式
+        // 逐条校验偏移不变式、slice_chars 精确还原与决策 A1 标题解耦后的 embed_text 格式
         let body_len = body.chars().count();
         let tr_len = transcript.chars().count();
-        for (i, c) in chunks.iter().enumerate() {
-            assert_eq!(c.seq, i);
+        for c in &chunks {
             let src = if c.source_kind == "body" {
                 &body
             } else {
@@ -1377,24 +1939,491 @@ mod tests {
             let child_slice = slice_chars(src, c.child_start, c.child_end);
             assert!(!child_slice.trim().is_empty());
             assert!(c.embed_text.contains(child_slice));
-            assert!(c.embed_text.starts_with("[Mote 架构评审"));
+            // 决策 A1：embed_text 绝不拼入笔记标题，仅在有 heading_path 时前置 [heading_path]
+            assert!(!c.embed_text.contains("Mote 架构评审"));
+            if c.heading_path.is_empty() {
+                assert_eq!(c.embed_text, child_slice);
+            } else {
+                assert_eq!(c.embed_text, format!("[{}]\n{}", c.heading_path, child_slice));
+            }
         }
 
-        // 验证同父块内相邻子块存在合理重叠
+        // sec1 含 >500 字超长自然段，验证超长自然段内部拆分保留合理 overlap
         let same_parent: Vec<&NoteChunkSpec> = body_chunks
             .iter()
             .copied()
             .filter(|c| c.parent_idx == body_chunks[0].parent_idx)
             .collect();
-        if same_parent.len() >= 2 {
-            assert!(same_parent[1].child_start < same_parent[0].child_end);
-            let overlap = same_parent[0].child_end - same_parent[1].child_start;
+        assert!(same_parent.len() >= 2);
+        assert!(same_parent[1].child_start < same_parent[0].child_end);
+        let overlap = same_parent[0].child_end - same_parent[1].child_start;
+        assert!(
+            (30..=120).contains(&overlap),
+            "unexpected intra-paragraph overlap: {}",
+            overlap
+        );
+    }
+
+    #[test]
+    fn three_regions_isolation_markers_code_fences_and_fingerprints() {
+        // 0. 仅代码块内存在成对伪标记时，绝不能误判为 summary
+        let fenced_only_body = format!(
+            "```markdown\n{}\n这是代码块示例\n{}\n```\n\n~~~md\n{}\n波浪线代码块示例\n{}\n~~~\n\n真实手记正文。",
+            SUMMARY_START_MARKER,
+            SUMMARY_END_MARKER,
+            SUMMARY_START_MARKER,
+            SUMMARY_END_MARKER
+        );
+        let fenced_info = inspect_body_regions(&fenced_only_body);
+        assert!(!fenced_info.has_summary);
+        assert!(fenced_info.summary_fingerprint.is_empty());
+        assert!(fenced_info.has_notes);
+        assert!(build_body_region_chunks("n-fence", &fenced_only_body, REGION_SUMMARY).is_empty());
+        assert!(!build_body_region_chunks("n-fence", &fenced_only_body, REGION_NOTES).is_empty());
+
+        let summary_content = "## 会议结论\n\n🚀 本次架构评审敲定了三区硬隔离方案，确保修改手记时不触发摘要和逐字稿重算。\n\n## 行动项\n\n- 完成 chunker 三区切分与偏移校验\n- 完成 index_db 分区局部 Diff 更新";
+        let notes_before = format!(
+            "会前准备：整理了核心痛点清单。\n\n```markdown\n{}\n前导代码块伪标记必须跳过\n{}\n```",
+            SUMMARY_START_MARKER, SUMMARY_END_MARKER
+        );
+        let notes_after = format!(
+            "## 我的手记\n\n这里记录原始思考与代码示例：\n\n```markdown\n{}\n这是代码块里的伪摘要，绝不能被识别为分区边界\n{}\n```\n\n~~~text\n{}\n波浪线围栏中的伪标记同样必须忽略\n{}\n~~~\n\n{}",
+            SUMMARY_START_MARKER,
+            SUMMARY_END_MARKER,
+            SUMMARY_START_MARKER,
+            SUMMARY_END_MARKER,
+            "后续手记补充：验证 Emoji 🧪🎉 与多字节中文在完整 body 中的精确字符偏移。".repeat(25)
+        );
+        let body = format!(
+            "{}\n\n{}\n{}\n{}\n\n{}",
+            notes_before, SUMMARY_START_MARKER, summary_content, SUMMARY_END_MARKER, notes_after
+        );
+        let transcript = (0..25)
+            .map(|i| format!("[00:{:02}:00] 参会者讨论第 {} 个模块的性能瓶颈与优化细节。", i, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // 1. 指纹检视与三区隔离稳定性
+        let info1 = inspect_body_regions(&body);
+        assert!(info1.has_summary);
+        assert!(info1.has_notes);
+        assert!(!info1.summary_fingerprint.is_empty());
+        assert!(!info1.notes_fingerprint.is_empty());
+
+        // 仅改手记末尾，summary_fingerprint 必须 100% 不变
+        let body_edited_notes = format!("{}\n\n追加了一行新的用户手记。", body);
+        let info2 = inspect_body_regions(&body_edited_notes);
+        assert_eq!(info1.summary_fingerprint, info2.summary_fingerprint);
+        assert_ne!(info1.notes_fingerprint, info2.notes_fingerprint);
+
+        // 仅改摘要内容，notes_fingerprint 必须 100% 不变
+        let body_edited_summary = body.replace("敲定了三区硬隔离方案", "正式落地了三区硬隔离与抗漂移切块方案");
+        let info3 = inspect_body_regions(&body_edited_summary);
+        assert_ne!(info1.summary_fingerprint, info3.summary_fingerprint);
+        assert_eq!(info1.notes_fingerprint, info3.notes_fingerprint);
+
+        // 2. 分区切块 API 与整篇切块结果完全一致
+        let sum_chunks = build_body_region_chunks("n-iso", &body, REGION_SUMMARY);
+        let notes_chunks = build_body_region_chunks("n-iso", &body, REGION_NOTES);
+        let tr_chunks = build_transcript_region_chunks("n-iso", &transcript);
+        let all_chunks = build_parent_child_chunks("n-iso", "任意标题", &body, &transcript);
+
+        assert!(!sum_chunks.is_empty());
+        assert!(!notes_chunks.is_empty());
+        assert!(!tr_chunks.is_empty());
+
+        let mut expected_all = Vec::new();
+        expected_all.extend(sum_chunks.clone());
+        expected_all.extend(notes_chunks.clone());
+        expected_all.extend(tr_chunks.clone());
+        assert_eq!(all_chunks, expected_all);
+
+        // 3. 校验各分区独立编号、source_kind 兼容、剥离注释标记及精确完整 body/transcript 偏移
+        let body_len = body.chars().count();
+        let tr_len = transcript.chars().count();
+
+        for (i, c) in sum_chunks.iter().enumerate() {
+            assert_eq!(c.region, REGION_SUMMARY);
+            assert_eq!(c.source_kind, "body");
+            assert_eq!(c.seq, i);
+            assert_eq!(c.chunk_id, format!("n-iso#summary#{}", i));
+            assert!(c.parent_end <= body_len);
+            let p_slice = slice_chars(&body, c.parent_start, c.parent_end);
+            let c_slice = slice_chars(&body, c.child_start, c.child_end);
+            assert!(!p_slice.contains(SUMMARY_START_MARKER));
+            assert!(!p_slice.contains(SUMMARY_END_MARKER));
+            assert!(!c.embed_text.contains(SUMMARY_START_MARKER));
+            assert!(!c.embed_text.contains(SUMMARY_END_MARKER));
+            assert!(!c_slice.contains("会前准备"));
+            assert!(!c_slice.contains("我的手记"));
+        }
+        assert_eq!(sum_chunks[0].parent_idx, 0);
+
+        for (i, c) in notes_chunks.iter().enumerate() {
+            assert_eq!(c.region, REGION_NOTES);
+            assert_eq!(c.source_kind, "body");
+            assert_eq!(c.seq, i);
+            assert_eq!(c.chunk_id, format!("n-iso#notes#{}", i));
+            assert!(c.parent_end <= body_len);
+            let p_slice = slice_chars(&body, c.parent_start, c.parent_end);
+            let c_slice = slice_chars(&body, c.child_start, c.child_end);
+            assert!(!p_slice.contains("敲定了三区硬隔离方案"));
+            assert!(!c_slice.contains("敲定了三区硬隔离方案"));
+            assert!(c.embed_text.contains(c_slice));
+        }
+        assert_eq!(notes_chunks[0].parent_idx, 0);
+        // before 与 after 两段手记均被完整覆盖，且代码块里的伪标记文本原样保留在 notes 中
+        let all_notes_text: String = notes_chunks
+            .iter()
+            .map(|c| slice_chars(&body, c.child_start, c.child_end))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_notes_text.contains("会前准备"));
+        assert!(all_notes_text.contains("这是代码块里的伪摘要"));
+        assert!(all_notes_text.contains("波浪线围栏中的伪标记"));
+
+        for (i, c) in tr_chunks.iter().enumerate() {
+            assert_eq!(c.region, REGION_TRANSCRIPT);
+            assert_eq!(c.source_kind, "transcript");
+            assert_eq!(c.seq, i);
+            assert_eq!(c.chunk_id, format!("n-iso#transcript#{}", i));
+            assert!(c.parent_end <= tr_len);
+            let c_slice = slice_chars(&transcript, c.child_start, c.child_end);
+            assert_eq!(c.embed_text, c_slice);
+        }
+        assert_eq!(tr_chunks[0].parent_idx, 0);
+    }
+
+    #[test]
+    fn orphan_summary_marker_falls_back_to_notes_without_dropping_content_or_leaking_marker() {
+        let body = format!(
+            "开篇第一段正文。\n\n{}\n\n后续正文内容不可丢失。",
+            SUMMARY_START_MARKER
+        );
+        let info = inspect_body_regions(&body);
+        assert!(!info.has_summary);
+        assert!(info.summary_fingerprint.is_empty());
+        assert!(info.has_notes);
+        assert!(!info.notes_fingerprint.is_empty());
+
+        let sum_chunks = build_body_region_chunks("n-orphan", &body, REGION_SUMMARY);
+        assert!(sum_chunks.is_empty());
+
+        let notes_chunks = build_body_region_chunks("n-orphan", &body, REGION_NOTES);
+        assert!(!notes_chunks.is_empty());
+        let joined: String = notes_chunks
+            .iter()
+            .map(|c| slice_chars(&body, c.child_start, c.child_end))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("开篇第一段正文"));
+        assert!(joined.contains("后续正文内容不可丢失"));
+        assert!(!joined.contains(SUMMARY_START_MARKER));
+    }
+
+    #[test]
+    fn title_change_invalidates_zero_chunks_under_decision_a1() {
+        let body = format!(
+            "{}\n## 摘要结论\n\n{}\n{}\n\n## 详细手记\n\n{}",
+            SUMMARY_START_MARKER,
+            "摘要要点记录了季度 OKR 目标、核心里程碑与风险预案。".repeat(20),
+            SUMMARY_END_MARKER,
+            "用户手记补充了研发排期细节与跨团队接口约定。".repeat(35)
+        );
+        let transcript = (0..20)
+            .map(|i| format!("[00:{:02}:00] 逐字稿讨论第 {} 项交付验收标准。", i, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let chunks_a = build_parent_child_chunks("n-a1", "原标题：周例会", &body, &transcript);
+        let chunks_b = build_parent_child_chunks("n-a1", "改名后：Q4 架构评审终稿", &body, &transcript);
+        assert!(!chunks_a.is_empty());
+        assert_eq!(chunks_a, chunks_b);
+        assert!(chunks_a
+            .iter()
+            .all(|c| !c.embed_text.contains("原标题") && !c.embed_text.contains("改名后")));
+    }
+
+    #[test]
+    fn only_oversized_single_paragraph_gets_overlap_while_distinct_paragraphs_have_zero_overlap() {
+        // 1. 多个独立自然段（每段 ~190 字），验证相邻子块之间严格无跨段 overlap
+        let distinct_paras = (0..12)
+            .map(|i| {
+                format!(
+                    "第 {:02} 个独立自然段：本段围绕子系统 {:02} 展开完整论述，记录其数据流向、缓存失效条件、容量评估指标、异常降级路径以及压测观测结果，确保语义自洽且长度控制在两百字以内，以便验证短段聚合时绝不产生跨段重叠。",
+                    i, i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let chunks_distinct = build_body_region_chunks("n-no-ov", &distinct_paras, REGION_NOTES);
+        assert!(
+            chunks_distinct.len() >= 4,
+            "expected >= 4 chunks, got {}",
+            chunks_distinct.len()
+        );
+        for pair in chunks_distinct.windows(2) {
             assert!(
-                (30..=120).contains(&overlap),
-                "unexpected overlap: {}",
-                overlap
+                pair[1].child_start >= pair[0].child_end,
+                "distinct paragraphs must NOT overlap: prev=({}, {}), next=({}, {})",
+                pair[0].child_start,
+                pair[0].child_end,
+                pair[1].child_start,
+                pair[1].child_end
             );
         }
+
+        // 2. 独立短段 + 单个 >500 字超长自然段 + 独立短段：
+        //    仅超长自然段内部拆分存在 ~70 字 overlap，与前后独立段之间 0 overlap
+        let short_before = "前置独立自然段：概述系统背景与本次改造的边界约束，共约六十余字用于验证不向后续超长自然段发生跨段重叠，保持清晰边界。".repeat(2);
+        let oversized = (0..22)
+            .map(|i| {
+                format!(
+                    "超长单段第{:02}句：这里连续阐述无换行的核心实现细节与内存布局优化方法，保证单段总长度显著超过五百字阈值。",
+                    i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(oversized.chars().count() > 800);
+        let short_after = "后置独立自然段：总结上线后的监控大盘指标与告警阈值，同样应与前方的超长自然段保持严格零重叠。".repeat(2);
+        let mixed = format!("{}\n\n{}\n\n{}", short_before, oversized, short_after);
+
+        let mixed_chunks = build_body_region_chunks("n-mixed-ov", &mixed, REGION_NOTES);
+        assert!(mixed_chunks.len() >= 4);
+
+        let over_start = short_before.chars().count() + 2;
+        let over_end = over_start + oversized.chars().count();
+
+        let mut intra_overlap_count = 0usize;
+        for pair in mixed_chunks.windows(2) {
+            let prev_in_over = pair[0].child_start >= over_start && pair[0].child_end <= over_end;
+            let next_in_over = pair[1].child_start >= over_start && pair[1].child_end <= over_end;
+            if prev_in_over && next_in_over {
+                assert!(
+                    pair[1].child_start < pair[0].child_end,
+                    "oversized paragraph internal split should keep overlap"
+                );
+                let ov = pair[0].child_end - pair[1].child_start;
+                assert!((30..=110).contains(&ov), "unexpected intra overlap: {}", ov);
+                intra_overlap_count += 1;
+            } else {
+                assert!(
+                    pair[1].child_start >= pair[0].child_end,
+                    "must NOT overlap across distinct paragraphs: prev=({}, {}), next=({}, {})",
+                    pair[0].child_start,
+                    pair[0].child_end,
+                    pair[1].child_start,
+                    pair[1].child_end
+                );
+            }
+        }
+        assert!(
+            intra_overlap_count >= 1,
+            "expected at least one intra-paragraph overlap inside oversized paragraph"
+        );
+    }
+
+    #[test]
+    fn resync_reuses_majority_of_hashes_after_head_or_middle_insertion() {
+        // 构造万字无标题超长自然段流（~11000 字，160 个独立自然段，约 12 个父块）
+        let paras: Vec<String> = (0..160)
+            .map(|i| {
+                format!(
+                    "段落编号 {:03}：围绕模块 M{:02} 梳理存储引擎读写路径、索引一致性校验策略与压测耗时基线数据，确保每段内容具备唯一语义指纹。",
+                    i,
+                    i * 7 + 3
+                )
+            })
+            .collect();
+        let orig_body = paras.join("\n\n");
+        let orig_chunks = build_body_region_chunks("n-resync", &orig_body, REGION_NOTES);
+        assert!(orig_chunks.len() >= 20);
+        let orig_hashes: HashSet<String> = orig_chunks
+            .iter()
+            .map(|c| sha256_hex(&c.embed_text))
+            .collect();
+
+        // 1. 开头插入一段新内容，验证 1-2 个父块内自动 Re-sync，后续大部分子块 text_hash 恢复命中
+        let inserted = "全新开篇插入段：临时补充一段两百字左右的背景说明，测试 Content-Defined Chunking 锚点在开头发生长度偏移后能否迅速重新同步后续父块边界并复用既有向量缓存。";
+        let head_edited = format!("{}\n\n{}", inserted, orig_body);
+        let head_chunks = build_body_region_chunks("n-resync", &head_edited, REGION_NOTES);
+        let head_reused = head_chunks
+            .iter()
+            .filter(|c| orig_hashes.contains(&sha256_hex(&c.embed_text)))
+            .count();
+        let head_reuse_ratio = head_reused as f64 / head_chunks.len() as f64;
+        assert!(
+            head_reuse_ratio >= 0.75,
+            "head insertion resync reuse ratio too low: {:.2} ({}/{})",
+            head_reuse_ratio,
+            head_reused,
+            head_chunks.len()
+        );
+
+        // 2. 中间（第 70 段处）插入一段新内容，前半段 100% 复用 + 后半段迅速 Re-sync
+        let mut mid_paras = paras.clone();
+        mid_paras.insert(
+            70,
+            "中间插入新段落：在正文中部新增会议补充纪要，验证前半部分 0 漂移且后半部分在 1~2 个父块内自动对齐。"
+                .to_string(),
+        );
+        let mid_edited = mid_paras.join("\n\n");
+        let mid_chunks = build_body_region_chunks("n-resync", &mid_edited, REGION_NOTES);
+        let mid_reused = mid_chunks
+            .iter()
+            .filter(|c| orig_hashes.contains(&sha256_hex(&c.embed_text)))
+            .count();
+        let mid_reuse_ratio = mid_reused as f64 / mid_chunks.len() as f64;
+        assert!(
+            mid_reuse_ratio >= 0.75,
+            "middle insertion resync reuse ratio too low: {:.2} ({}/{})",
+            mid_reuse_ratio,
+            mid_reused,
+            mid_chunks.len()
+        );
+
+        // 3. 逐字稿同样具备开头/中间插入高复用 Re-sync 能力（~8500 字，180 行）
+        let tr_lines: Vec<String> = (0..180)
+            .map(|i| {
+                format!(
+                    "[00:{:02}:{:02}] 发言人 {} 汇报第 {:03} 项需求交付状态、风险排查结论与下一阶段时间表。",
+                    i / 60,
+                    i % 60,
+                    i % 5,
+                    i
+                )
+            })
+            .collect();
+        let orig_tr = tr_lines.join("\n");
+        let orig_tr_chunks = build_transcript_region_chunks("n-resync", &orig_tr);
+        let orig_tr_hashes: HashSet<String> = orig_tr_chunks
+            .iter()
+            .map(|c| sha256_hex(&c.embed_text))
+            .collect();
+
+        let head_tr = format!(
+            "[00:00:00] 主持人补充开场白：本次录音为补录片段，用于检验逐字稿开头插入后的 Re-sync 复用率。\n{}",
+            orig_tr
+        );
+        let head_tr_chunks = build_transcript_region_chunks("n-resync", &head_tr);
+        let tr_reused = head_tr_chunks
+            .iter()
+            .filter(|c| orig_tr_hashes.contains(&sha256_hex(&c.embed_text)))
+            .count();
+        let tr_reuse_ratio = tr_reused as f64 / head_tr_chunks.len() as f64;
+        assert!(
+            tr_reuse_ratio >= 0.70,
+            "transcript head insertion resync reuse ratio too low: {:.2} ({}/{})",
+            tr_reuse_ratio,
+            tr_reused,
+            head_tr_chunks.len()
+        );
+
+        // 4. 一级硬防火墙：Markdown 标题隔离——修改第一章不影响后续任何章节的子块 text_hash
+        let sec1_v1 = format!("# 第一章 背景\n\n{}", "第一章原始内容，介绍背景。".repeat(30));
+        let sec1_v2 = format!("# 第一章 背景\n\n新增开头导语！\n\n{}", "第一章原始内容，介绍背景。".repeat(30));
+        let sec2 = format!("## 第二章 核心方案\n\n{}", "第二章独立方案内容，绝不应受第一章修改影响。".repeat(30));
+        let sec3 = format!("## 第三章 上线计划\n\n{}", "第三章里程碑与回滚方案说明。".repeat(30));
+
+        let md_v1 = format!("{}\n\n{}\n\n{}", sec1_v1, sec2, sec3);
+        let md_v2 = format!("{}\n\n{}\n\n{}", sec1_v2, sec2, sec3);
+        let c1 = build_body_region_chunks("n-fw", &md_v1, REGION_NOTES);
+        let c2 = build_body_region_chunks("n-fw", &md_v2, REGION_NOTES);
+
+        let sec23_v1: Vec<&str> = c1
+            .iter()
+            .filter(|c| c.heading_path.contains("第二章") || c.heading_path.contains("第三章"))
+            .map(|c| c.embed_text.as_str())
+            .collect();
+        let sec23_v2: Vec<&str> = c2
+            .iter()
+            .filter(|c| c.heading_path.contains("第二章") || c.heading_path.contains("第三章"))
+            .map(|c| c.embed_text.as_str())
+            .collect();
+        assert!(!sec23_v1.is_empty());
+        assert_eq!(sec23_v1, sec23_v2);
+    }
+
+    #[test]
+    fn compute_doc_embed_input_hash_matches_canonical_prefix_and_short_circuits_tail_edits() {
+        let naive_hash = |title: &str, tags: &[String], body: &str, transcript: &str, max_chars: usize| -> String {
+            let title_part = if !title.is_empty() && !body.contains(title) {
+                title
+            } else {
+                ""
+            };
+            let transcript_excerpt: String = if transcript.trim().is_empty() {
+                String::new()
+            } else {
+                transcript.chars().take(1500).collect()
+            };
+            let raw = format!(
+                "{}\n{}\n{}\n{}",
+                title_part,
+                tags.join(" "),
+                body,
+                transcript_excerpt
+            );
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return String::new();
+            }
+            let effective = if max_chars > 0 {
+                slice_chars(trimmed, 0, max_chars)
+            } else {
+                trimmed
+            };
+            sha256_hex(effective)
+        };
+
+        // 1. 空输入返回空串
+        assert_eq!(compute_doc_embed_input_hash("", &[], "   \n\t ", "  ", 1000), "");
+
+        // 2. 与朴素拼接+截断在多种边界下 100% 字节等价
+        let tags = vec!["rust".to_string(), "架构".to_string()];
+        let prefix = "🚀 顶部摘要核心内容：记录了季度研发规划与向量引擎升级细节。".repeat(45);
+        assert!(prefix.chars().count() > 1300);
+        let tail_v1 = "\n\n底部手记原始版本：待补充会后细节。";
+        let tail_v2 = "\n\n底部手记修改后版本：追加了 500 字全新跟进事项和 Todo 清单！";
+        let body_v1 = format!("{}{}", prefix, tail_v1);
+        let body_v2 = format!("{}{}", prefix, tail_v2);
+        let tr = "会议录音逐字稿片段内容。".repeat(180);
+
+        for &limit in &[0usize, 50, 500, 1200, 3000] {
+            assert_eq!(
+                compute_doc_embed_input_hash("架构评审", &tags, &body_v1, &tr, limit),
+                naive_hash("架构评审", &tags, &body_v1, &tr, limit),
+                "mismatch at limit={}",
+                limit
+            );
+            // title 已包含在 body 中时应与 build_embed_text 一样省略重复 title
+            assert_eq!(
+                compute_doc_embed_input_hash("顶部摘要核心内容", &tags, &body_v1, &tr, limit),
+                naive_hash("顶部摘要核心内容", &tags, &body_v1, &tr, limit),
+                "mismatch with contained title at limit={}",
+                limit
+            );
+            // 无标题无 tags + 尾部空白
+            assert_eq!(
+                compute_doc_embed_input_hash("", &[], "   短正文   \n  ", "   ", limit),
+                naive_hash("", &[], "   短正文   \n  ", "   ", limit),
+                "mismatch with whitespace body at limit={}",
+                limit
+            );
+        }
+
+        // 3. 决策 B1：窗口外尾部修改 0 变化（整篇向量短路），窗口内修改/改标题/改 tags 立即失效
+        let h_v1 = compute_doc_embed_input_hash("架构评审", &tags, &body_v1, &tr, 1200);
+        let h_v2 = compute_doc_embed_input_hash("架构评审", &tags, &body_v2, &tr, 1200);
+        assert!(!h_v1.is_empty());
+        assert_eq!(h_v1, h_v2, "tail edit beyond max_effective_chars must keep hash unchanged");
+
+        let h_title_changed = compute_doc_embed_input_hash("新标题", &tags, &body_v1, &tr, 1200);
+        assert_ne!(h_v1, h_title_changed);
+
+        let h_tags_changed = compute_doc_embed_input_hash("架构评审", &["新标签".into()], &body_v1, &tr, 1200);
+        assert_ne!(h_v1, h_tags_changed);
     }
 
     #[test]

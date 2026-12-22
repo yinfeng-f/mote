@@ -23,15 +23,19 @@ import {
 import { useMoteStore, type SettingsTabId } from "@/store/useMoteStore";
 import { useI18n, type TranslationKey } from "@/i18n";
 import type {
-  AsrHardwareCheck,
   AsrPreset,
   AsrPresetInfo,
   GlobalConfig,
 } from "@/types/mote";
 import {
   FieldGroup,
+  ModelHardwareBadges,
   SettingsSection,
   formatBytesMb,
+  formatHardwareCheckTooltip,
+  formatPeakMemoryShort,
+  getBlockedActionLabel,
+  shouldHideModelByHardware,
   type CommitConfigPatch,
 } from "./SettingsShared";
 
@@ -327,32 +331,22 @@ export function VoiceAsrTab({
   const isOfficialMirror = !trimmedMirror;
   const isCnMirror = trimmedMirror === "https://hf-mirror.com";
   const isCustomMirror = !isOfficialMirror && !isCnMirror;
-
-  const renderHardwareBadge = (check?: AsrHardwareCheck) => {
-    if (!check) return null;
-    if (check.level === "recommended") {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
-          <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-          <span>{t("settings.voice.tierRecommended")}</span>
-        </span>
-      );
-    }
-    if (check.level === "caution") {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
-          <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-          <span>{t("settings.voice.tierCaution")}</span>
-        </span>
-      );
-    }
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full bg-red-500/12 px-2 py-0.5 text-[10.5px] font-medium text-red-600 dark:text-red-400">
-        <span className="h-1.5 w-1.5 rounded-full bg-red-500" />
-        <span>{t("settings.voice.tierUnsupported")}</span>
-      </span>
-    );
-  };
+  const hideLightCard = shouldHideModelByHardware(
+    lightInfo?.hardware_check,
+    lightDownloaded,
+    activeAsrPreset === "sense-voice-small-int8",
+  );
+  const hideHighCard = shouldHideModelByHardware(
+    highInfo?.hardware_check,
+    highDownloaded,
+    activeAsrPreset === "fun-asr-nano-2512-int8",
+  );
+  const lightBlocked =
+    lightInfo?.hardware_check.level === "blocked" ||
+    lightInfo?.hardware_check.can_download === false;
+  const highBlocked =
+    highInfo?.hardware_check.level === "blocked" ||
+    highInfo?.hardware_check.can_download === false;
 
   return (
     <div className="space-y-6">
@@ -438,6 +432,7 @@ export function VoiceAsrTab({
       >
         <div className="space-y-2.5">
           {/* 档位一：本地轻量极速档 */}
+          {!hideLightCard && (
           <div
             role="button"
             tabIndex={0}
@@ -467,9 +462,13 @@ export function VoiceAsrTab({
                   <span className="font-medium text-[var(--mote-text)]">
                     {lightInfo?.display_name || "SenseVoice-Small (INT8)"}
                   </span>
-                  <span className="rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-accent)] ring-1 ring-[var(--mote-border)]">
-                    {lightInfo?.badge || t("settings.voice.lightBadgeFallback")}
+                  <span className="rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-text-secondary)] ring-1 ring-[var(--mote-border)]">
+                    {t("settings.voice.lightBadgeFallback")}
                   </span>
+                  <ModelHardwareBadges
+                    check={lightInfo?.hardware_check}
+                    hardware={hw}
+                  />
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--mote-text-muted)]">
                   <span>~{lightInfo?.approx_size_mb ?? 230}MB</span>
@@ -497,9 +496,15 @@ export function VoiceAsrTab({
                 {!lightDownloaded ? (
                   <button
                     type="button"
-                    disabled={
-                      asrDownloading ||
-                      lightInfo?.hardware_check.level === "blocked"
+                    disabled={asrDownloading || lightBlocked}
+                    title={
+                      lightBlocked && lightInfo?.hardware_check
+                        ? formatHardwareCheckTooltip(
+                            lightInfo.hardware_check,
+                            hw,
+                            t,
+                          )
+                        : undefined
                     }
                     onClick={() =>
                       void handleDownloadAsrPreset(
@@ -507,13 +512,15 @@ export function VoiceAsrTab({
                         lightInfo,
                       )
                     }
-                    className="flex items-center gap-1 rounded-lg bg-[var(--mote-accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-45"
+                    className="flex items-center gap-1 rounded-lg bg-[var(--mote-accent)] px-2.5 py-1 text-[11.5px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <Download className="h-3 w-3" />
                     <span>
                       {lightDownloading
                         ? t("settings.ai.downloading")
-                        : t("settings.voice.downloadOneClick")}
+                        : lightBlocked
+                          ? getBlockedActionLabel(lightInfo?.hardware_check, t)
+                          : t("settings.voice.downloadOneClick")}
                     </span>
                   </button>
                 ) : (
@@ -617,8 +624,10 @@ export function VoiceAsrTab({
               </div>
             )}
           </div>
+          )}
 
           {/* 档位二：本地高精度大模型档 */}
+          {!hideHighCard && (
           <div
             role="button"
             tabIndex={0}
@@ -648,10 +657,13 @@ export function VoiceAsrTab({
                   <span className="font-medium text-[var(--mote-text)]">
                     {highInfo?.display_name || "Fun-ASR-Nano-2512 (INT8)"}
                   </span>
-                  <span className="rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-accent)] ring-1 ring-[var(--mote-border)]">
-                    {highInfo?.badge || t("settings.voice.highBadgeFallback")}
+                  <span className="rounded-full bg-[var(--mote-paper)] px-2 py-0.5 text-[10.5px] text-[var(--mote-text-secondary)] ring-1 ring-[var(--mote-border)]">
+                    {t("settings.voice.highBadgeFallback")}
                   </span>
-                  {renderHardwareBadge(highInfo?.hardware_check)}
+                  <ModelHardwareBadges
+                    check={highInfo?.hardware_check}
+                    hardware={hw}
+                  />
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--mote-text-muted)]">
                   <span>~{highInfo?.approx_size_mb ?? 1020}MB</span>
@@ -679,14 +691,14 @@ export function VoiceAsrTab({
                 {!highDownloaded ? (
                   <button
                     type="button"
-                    disabled={
-                      asrDownloading ||
-                      highInfo?.hardware_check.level === "blocked" ||
-                      highInfo?.hardware_check.can_download === false
-                    }
+                    disabled={asrDownloading || highBlocked}
                     title={
-                      highInfo?.hardware_check.level === "blocked"
-                        ? highInfo.hardware_check.headline
+                      highBlocked && highInfo?.hardware_check
+                        ? formatHardwareCheckTooltip(
+                            highInfo.hardware_check,
+                            hw,
+                            t,
+                          )
                         : t("settings.voice.downloadAndTestTooltip")
                     }
                     onClick={() =>
@@ -701,8 +713,8 @@ export function VoiceAsrTab({
                     <span>
                       {highDownloading
                         ? t("settings.ai.downloading")
-                        : highInfo?.hardware_check.level === "blocked"
-                          ? t("settings.voice.unsupportedShort")
+                        : highBlocked
+                          ? getBlockedActionLabel(highInfo?.hardware_check, t)
                           : t("settings.voice.downloadAndTest")}
                     </span>
                   </button>
@@ -761,36 +773,19 @@ export function VoiceAsrTab({
               {highInfo?.description || t("settings.voice.highDescFallback")}
             </p>
 
-            {highInfo?.hardware_check && (
-              <div
-                className={`mt-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
-                  highInfo.hardware_check.level === "recommended"
-                    ? "border-emerald-500/20 bg-emerald-500/[0.04] text-[var(--mote-text-secondary)]"
-                    : highInfo.hardware_check.level === "caution"
-                      ? "border-amber-500/25 bg-amber-500/[0.06] text-amber-800 dark:text-amber-200"
-                      : "border-red-500/25 bg-red-500/[0.06] text-red-700 dark:text-red-300"
-                }`}
-              >
-                <div className="font-medium">
-                  {highInfo.hardware_check.headline}
-                </div>
-                {highInfo.hardware_check.reasons.length > 0 && (
-                  <ul className="mt-1 space-y-0.5 text-[10.5px] opacity-90">
-                    {highInfo.hardware_check.reasons.map((reason, idx) => (
-                      <li key={idx}>· {reason}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-
             {cautionConfirmPreset === "fun-asr-nano-2512-int8" && (
               <div
                 onClick={(e) => e.stopPropagation()}
                 className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/[0.09] px-3 py-2 text-[11.5px]"
               >
                 <span className="text-amber-800 dark:text-amber-200">
-                  {t("settings.voice.highCautionConfirm")}
+                  {highInfo?.hardware_check.estimated_peak_mb
+                    ? t("settings.model.cautionConfirmPrompt", {
+                        peak: formatPeakMemoryShort(
+                          highInfo.hardware_check.estimated_peak_mb,
+                        ),
+                      })
+                    : t("settings.voice.highCautionConfirm")}
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button
@@ -880,6 +875,7 @@ export function VoiceAsrTab({
               </div>
             )}
           </div>
+          )}
 
           {/* 档位三：第三方云端 ASR API */}
           <div

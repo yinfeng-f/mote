@@ -13,6 +13,9 @@ use crate::config::{models_cache_dir, EmbeddingPreset, GlobalConfig};
 use crate::embedder::l2_normalize;
 use crate::embedder::{Embedder, LocalLexicalEmbedder};
 use crate::error::{MoteError, Result};
+use crate::hardware::{
+    detect_system_hardware, evaluate_embedding_hardware, ModelHardwareCheck, SystemHardwareSummary,
+};
 use crate::llm::RemoteHttpEmbedder;
 
 #[cfg(feature = "local-onnx")]
@@ -51,6 +54,7 @@ pub struct LocalModelPresetInfo {
     pub downloaded: bool,
     pub local_size_bytes: Option<u64>,
     pub files: Vec<ModelFileSpec>,
+    pub hardware_check: ModelHardwareCheck,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +73,7 @@ pub struct ActiveEmbeddingStatus {
 pub struct ModelPresetsSnapshot {
     pub status: ActiveEmbeddingStatus,
     pub presets: Vec<LocalModelPresetInfo>,
+    pub hardware: SystemHardwareSummary,
     pub hf_endpoint: String,
     pub cache_dir: PathBuf,
 }
@@ -213,7 +218,26 @@ impl LocalModelManager {
         }
     }
 
+    /// 采集本机硬件摘要并评估指定 Embedding 档位的下载与运行建议
+    pub fn hardware_check_for_preset(
+        &self,
+        preset: &EmbeddingPreset,
+    ) -> (SystemHardwareSummary, ModelHardwareCheck) {
+        let hw = detect_system_hardware(&self.cache_dir);
+        let check = evaluate_embedding_hardware(preset, &hw);
+        (hw, check)
+    }
+
     pub fn preset_info(&self, preset: &EmbeddingPreset) -> LocalModelPresetInfo {
+        let hw = detect_system_hardware(&self.cache_dir);
+        self.preset_info_with_hardware(preset, &hw)
+    }
+
+    fn preset_info_with_hardware(
+        &self,
+        preset: &EmbeddingPreset,
+        hw: &SystemHardwareSummary,
+    ) -> LocalModelPresetInfo {
         let (id, display_name, repo_id, filename, dims, max_context_tokens, approx_size_mb, description) =
             match preset {
                 EmbeddingPreset::EmbeddingGemma300mQ4 => (
@@ -222,9 +246,9 @@ impl LocalModelManager {
                     "onnx-community/embeddinggemma-300m-ONNX",
                     "onnx/model_q4.onnx",
                     512,
-                    2048,
+                    1024,
                     220,
-                    "默认推荐：2048 长上下文覆盖 95% 笔记免切块，中英混写表现均衡，空闲 60s 自动卸载释放内存。",
+                    "默认均衡：1024 安全上下文兼顾精度与内存，长文由三区父子切块覆盖，空闲 60s 自动卸载释放内存。",
                 ),
                 EmbeddingPreset::BgeSmallZhV15Int8 => (
                     "bge-small-zh-v1.5-int8",
@@ -312,16 +336,22 @@ impl LocalModelManager {
             downloaded,
             local_size_bytes,
             files,
+            hardware_check: evaluate_embedding_hardware(preset, hw),
         }
     }
 
     /// 列出全部本地模型预设的完整元信息与当前本地缓存状态
     pub fn list_presets(&self) -> Vec<LocalModelPresetInfo> {
+        let hw = detect_system_hardware(&self.cache_dir);
+        self.list_presets_with_hardware(&hw)
+    }
+
+    fn list_presets_with_hardware(&self, hw: &SystemHardwareSummary) -> Vec<LocalModelPresetInfo> {
         vec![
-            self.preset_info(&EmbeddingPreset::EmbeddingGemma300mQ4),
-            self.preset_info(&EmbeddingPreset::BgeSmallZhV15Int8),
-            self.preset_info(&EmbeddingPreset::Qwen3Embedding06bQ4),
-            self.preset_info(&EmbeddingPreset::LexicalOnly),
+            self.preset_info_with_hardware(&EmbeddingPreset::EmbeddingGemma300mQ4, hw),
+            self.preset_info_with_hardware(&EmbeddingPreset::BgeSmallZhV15Int8, hw),
+            self.preset_info_with_hardware(&EmbeddingPreset::Qwen3Embedding06bQ4, hw),
+            self.preset_info_with_hardware(&EmbeddingPreset::LexicalOnly, hw),
         ]
     }
 
@@ -385,9 +415,11 @@ impl LocalModelManager {
     }
 
     pub fn snapshot(&self, cfg: &GlobalConfig) -> ModelPresetsSnapshot {
+        let hardware = detect_system_hardware(&self.cache_dir);
         ModelPresetsSnapshot {
             status: self.active_status(cfg),
-            presets: self.list_presets(),
+            presets: self.list_presets_with_hardware(&hardware),
+            hardware,
             hf_endpoint: self.effective_hf_endpoint(),
             cache_dir: self.cache_dir.clone(),
         }
@@ -654,6 +686,26 @@ pub struct OnnxLocalEmbedder {
 }
 
 #[cfg(feature = "local-onnx")]
+fn default_onnx_embed_threads() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2)
+        .max(1)
+}
+
+/// 按模型规模返回端侧安全的微批上限 `(max_items, max_padded_tokens)`：
+/// 避免 300M~0.6B Transformer 在大 Batch（如 20x500）下因 FP32 双向注意力与激活张量引发多 GB 内存尖峰。
+#[cfg_attr(not(feature = "local-onnx"), allow(dead_code))]
+fn batch_budget_for_preset(preset: &EmbeddingPreset) -> (usize, usize) {
+    match preset {
+        EmbeddingPreset::EmbeddingGemma300mQ4 => (4, 1536),
+        EmbeddingPreset::Qwen3Embedding06bQ4 => (2, 1024),
+        EmbeddingPreset::BgeSmallZhV15Int8 => (16, 4096),
+        EmbeddingPreset::LexicalOnly => (32, 8192),
+    }
+}
+
+#[cfg(feature = "local-onnx")]
 impl OnnxLocalEmbedder {
     pub fn load(preset: &EmbeddingPreset, model_dir: &Path) -> Result<Self> {
         let (model_id, onnx_name, external_data_name, target_dims, max_length, pooling, output_key) =
@@ -663,7 +715,7 @@ impl OnnxLocalEmbedder {
                     "model_q4.onnx",
                     Some("model_q4.onnx_data"),
                     512usize, // Matryoshka 无损截断至 512 维，省存储并提速
-                    2048usize,
+                    1024usize, // 长笔记（>1200 字）已由父子分层切块覆盖，整篇向量封顶 1024 避免 24 层 O(L^2) 注意力吃掉 3.5GB+
                     None,
                     Some(OutputKey::ByName("sentence_embedding")),
                 ),
@@ -681,7 +733,7 @@ impl OnnxLocalEmbedder {
                     "model_q4.onnx",
                     None,
                     1024usize,
-                    2048usize, // 端侧安全上限 2048 防长文峰值 OOM
+                    1024usize, // 端侧安全上限 1024 防 0.6B 长文峰值 OOM（长文由父子切块覆盖）
                     Some(Pooling::Mean),
                     None,
                 ),
@@ -717,8 +769,14 @@ impl OnnxLocalEmbedder {
         }
 
         let ort_env = crate::local_asr::shared_ort_environment()?;
+        // 显式禁用 ORT CPU Mem Arena（防止动态 shape 批推理时 Arena 只扩不缩把 200MB 模型撑爆至 10GB+），
+        // 并将推理线程限制在 <= 4 核（与 Reranker 对齐，消除全核 scratchpad 与后台抢占）。
+        let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
         let options = InitOptionsUserDefined::new()
             .with_max_length(max_length)
+            .with_intra_threads(default_onnx_embed_threads())
+            .with_execution_providers(vec![cpu_ep])
+            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
             .with_environment(ort_env);
         let engine = TextEmbedding::try_new_from_user_defined(user_model, options)
             .map_err(|e| MoteError::Llm(format!("初始化本地 ONNX 推理引擎失败: {}", e)))?;
@@ -840,97 +898,105 @@ impl Embedder for OnnxLocalEmbedder {
             return results;
         }
 
-        // 按估算长度升序排序 + token 预算动态分桶（Length-Sorted Dynamic Batching），
-        // 避免长短文本混排导致 Transformer O(L^2) 无效 Padding 浪费。
+        // 按估算长度升序排序 + 按模型规模收紧的动态微批分桶（Length-Sorted Dynamic Micro-Batching），
+        // 避免长短文本混排及超大 Batch 导致 Transformer O(L^2) 激活内存尖峰。
         valid.sort_unstable_by_key(|&(_, _, est)| est);
         let lengths: Vec<usize> = valid.iter().map(|&(_, _, est)| est).collect();
-        let ranges = plan_length_sorted_batches(&lengths, 32, 8192);
+        let (max_items, max_padded_tokens) = batch_budget_for_preset(&self.preset);
+        let ranges = plan_length_sorted_batches(&lengths, max_items, max_padded_tokens);
+        let batch_count = valid.len();
 
-        let Ok(mut engine) = self.engine.lock() else {
-            return results;
-        };
+        {
+            let Ok(mut engine) = self.engine.lock() else {
+                return results;
+            };
 
-        for (start, end) in ranges {
-            let slice = &valid[start..end];
-            let batch_size = slice.len();
-            let batch_inputs: Vec<String> = slice.iter().map(|(_, s, _)| s.clone()).collect();
+            for (start, end) in ranges {
+                let slice = &valid[start..end];
+                let batch_size = slice.len();
+                let batch_inputs: Vec<String> = slice.iter().map(|(_, s, _)| s.clone()).collect();
 
-            match engine.embed(batch_inputs, Some(batch_size)) {
-                Ok(vecs) if vecs.len() == batch_size => {
-                    for ((orig_idx, _, _), mut vec) in slice.iter().zip(vecs.into_iter()) {
-                        if vec.len() > self.target_dims {
-                            vec.truncate(self.target_dims);
-                        }
-                        l2_normalize(&mut vec);
-                        if crate::embedder::is_valid_vector(&vec) {
-                            results[*orig_idx] = Some(vec);
-                        }
-                    }
-                }
-                Ok(vecs) => {
-                    eprintln!(
-                        "[mote-core] ONNX 批推理返回条数不匹配 ({}): expected {}, got {}",
-                        self.model_id,
-                        batch_size,
-                        vecs.len()
-                    );
-                    let mut consecutive_failures = 0usize;
-                    for (orig_idx, formatted, _) in slice {
-                        match engine.embed(vec![formatted.clone()], Some(1)) {
-                            Ok(mut out) if !out.is_empty() => {
-                                consecutive_failures = 0;
-                                let mut vec = out.swap_remove(0);
-                                if vec.len() > self.target_dims {
-                                    vec.truncate(self.target_dims);
-                                }
-                                l2_normalize(&mut vec);
-                                if crate::embedder::is_valid_vector(&vec) {
-                                    results[*orig_idx] = Some(vec);
-                                }
+                match engine.embed(batch_inputs, Some(batch_size)) {
+                    Ok(vecs) if vecs.len() == batch_size => {
+                        for ((orig_idx, _, _), mut vec) in slice.iter().zip(vecs.into_iter()) {
+                            if vec.len() > self.target_dims {
+                                vec.truncate(self.target_dims);
                             }
-                            _ => {
-                                consecutive_failures += 1;
-                                if consecutive_failures >= 2 {
-                                    break;
-                                }
+                            l2_normalize(&mut vec);
+                            if crate::embedder::is_valid_vector(&vec) {
+                                results[*orig_idx] = Some(vec);
                             }
                         }
                     }
-                }
-                Err(err) => {
-                    eprintln!(
-                        "[mote-core] ONNX 批推理异常 ({}): {}，尝试单条降级",
-                        self.model_id, err
-                    );
-                    let mut consecutive_failures = 0usize;
-                    for (orig_idx, formatted, _) in slice {
-                        match engine.embed(vec![formatted.clone()], Some(1)) {
-                            Ok(mut out) if !out.is_empty() => {
-                                consecutive_failures = 0;
-                                let mut vec = out.swap_remove(0);
-                                if vec.len() > self.target_dims {
-                                    vec.truncate(self.target_dims);
+                    Ok(vecs) => {
+                        eprintln!(
+                            "[mote-core] ONNX 批推理返回条数不匹配 ({}): expected {}, got {}",
+                            self.model_id,
+                            batch_size,
+                            vecs.len()
+                        );
+                        let mut consecutive_failures = 0usize;
+                        for (orig_idx, formatted, _) in slice {
+                            match engine.embed(vec![formatted.clone()], Some(1)) {
+                                Ok(mut out) if !out.is_empty() => {
+                                    consecutive_failures = 0;
+                                    let mut vec = out.swap_remove(0);
+                                    if vec.len() > self.target_dims {
+                                        vec.truncate(self.target_dims);
+                                    }
+                                    l2_normalize(&mut vec);
+                                    if crate::embedder::is_valid_vector(&vec) {
+                                        results[*orig_idx] = Some(vec);
+                                    }
                                 }
-                                l2_normalize(&mut vec);
-                                if crate::embedder::is_valid_vector(&vec) {
-                                    results[*orig_idx] = Some(vec);
-                                }
-                            }
-                            Err(single_err) => {
-                                eprintln!(
-                                    "[mote-core] ONNX 单条降级推理失败 ({}): {}",
-                                    self.model_id, single_err
-                                );
-                                consecutive_failures += 1;
-                                if consecutive_failures >= 2 {
-                                    break;
+                                _ => {
+                                    consecutive_failures += 1;
+                                    if consecutive_failures >= 2 {
+                                        break;
+                                    }
                                 }
                             }
-                            _ => {}
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[mote-core] ONNX 批推理异常 ({}): {}，尝试单条降级",
+                            self.model_id, err
+                        );
+                        let mut consecutive_failures = 0usize;
+                        for (orig_idx, formatted, _) in slice {
+                            match engine.embed(vec![formatted.clone()], Some(1)) {
+                                Ok(mut out) if !out.is_empty() => {
+                                    consecutive_failures = 0;
+                                    let mut vec = out.swap_remove(0);
+                                    if vec.len() > self.target_dims {
+                                        vec.truncate(self.target_dims);
+                                    }
+                                    l2_normalize(&mut vec);
+                                    if crate::embedder::is_valid_vector(&vec) {
+                                        results[*orig_idx] = Some(vec);
+                                    }
+                                }
+                                Err(single_err) => {
+                                    eprintln!(
+                                        "[mote-core] ONNX 单条降级推理失败 ({}): {}",
+                                        self.model_id, single_err
+                                    );
+                                    consecutive_failures += 1;
+                                    if consecutive_failures >= 2 {
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
             }
+        }
+
+        if batch_count >= 4 {
+            crate::storage::release_unused_heap_memory();
         }
 
         results
@@ -1256,7 +1322,7 @@ mod tests {
         let presets = manager.list_presets();
         assert_eq!(presets.len(), 4);
         assert_eq!(presets[0].preset, EmbeddingPreset::EmbeddingGemma300mQ4);
-        assert_eq!(presets[0].max_context_tokens, 2048);
+        assert_eq!(presets[0].max_context_tokens, 1024);
         assert_eq!(presets[0].approx_size_mb, 220);
         assert!(presets[0].download_url.starts_with("https://hf-mirror.com/"));
         assert!(!presets[0].downloaded);
@@ -1415,5 +1481,22 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         let _ = emb.unload_if_idle();
         assert!(!emb.is_loaded());
+    }
+
+    #[test]
+    fn batch_budget_for_preset_caps_large_transformer_models() {
+        let (gemma_items, gemma_tokens) =
+            batch_budget_for_preset(&EmbeddingPreset::EmbeddingGemma300mQ4);
+        assert!(gemma_items <= 4);
+        assert!(gemma_tokens <= 1536);
+
+        let (qwen_items, qwen_tokens) =
+            batch_budget_for_preset(&EmbeddingPreset::Qwen3Embedding06bQ4);
+        assert!(qwen_items <= 2);
+        assert!(qwen_tokens <= 1024);
+
+        let (bge_items, bge_tokens) = batch_budget_for_preset(&EmbeddingPreset::BgeSmallZhV15Int8);
+        assert!(bge_items <= 16);
+        assert!(bge_tokens <= 4096);
     }
 }

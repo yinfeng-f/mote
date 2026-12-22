@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{models_cache_dir, AsrPreset, GlobalConfig};
 use crate::error::{MoteError, Result};
+pub use crate::hardware::{
+    detect_system_hardware, evaluate_asr_hardware, AsrHardwareCheck, ModelHardwareCheck,
+    SystemHardwareSummary,
+};
 use crate::local_embed::{ModelFileSpec, DEFAULT_HF_ENDPOINT, DEFAULT_IDLE_UNLOAD_TIMEOUT};
 use crate::model::{AudioTrack, TranscriptSegment};
 
@@ -123,26 +127,6 @@ pub struct AsrDownloadProgress {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemHardwareSummary {
-    pub arch: String,
-    pub cpu_brand: String,
-    pub physical_cores: u32,
-    pub total_memory_gb: f64,
-    pub available_memory_gb: f64,
-    pub disk_free_gb: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AsrHardwareCheck {
-    /// "recommended" | "caution" | "blocked"
-    pub level: String,
-    pub can_download: bool,
-    pub requires_confirmation: bool,
-    pub headline: String,
-    pub reasons: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AsrPresetInfo {
     pub preset: AsrPreset,
     pub display_name: String,
@@ -188,375 +172,12 @@ pub struct AsrConnectionTestResult {
     pub message: String,
 }
 
-/// 采集当前设备的 CPU 架构、核心数、物理内存与模型目录可用磁盘空间（macOS 走原生 sysctl / statvfs / vm_stat）
-pub fn detect_system_hardware(disk_check_path: &Path) -> SystemHardwareSummary {
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64".to_string(),
-        other => other.to_string(),
-    };
-
-    let (cpu_brand, physical_cores, total_memory_gb, available_memory_gb) =
-        detect_cpu_and_memory();
-    let disk_free_gb = detect_disk_free_gb(disk_check_path);
-
-    SystemHardwareSummary {
-        arch,
-        cpu_brand,
-        physical_cores,
-        total_memory_gb: round_2(total_memory_gb),
-        available_memory_gb: round_2(available_memory_gb),
-        disk_free_gb: round_2(disk_free_gb),
-    }
-}
-
-fn round_2(v: f64) -> f64 {
-    if !v.is_finite() || v < 0.0 {
-        0.0
-    } else {
-        (v * 100.0).round() / 100.0
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn sysctl_string(name: &str) -> Option<String> {
-    use std::ffi::CString;
-    let c_name = CString::new(name).ok()?;
-    let mut size: libc::size_t = 0;
-    let ret = unsafe {
-        libc::sysctlbyname(
-            c_name.as_ptr(),
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if ret != 0 || size == 0 {
-        return None;
-    }
-    let mut buf = vec![0u8; size];
-    let ret2 = unsafe {
-        libc::sysctlbyname(
-            c_name.as_ptr(),
-            buf.as_mut_ptr() as *mut libc::c_void,
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if ret2 != 0 {
-        return None;
-    }
-    while buf.last() == Some(&0) {
-        buf.pop();
-    }
-    String::from_utf8(buf).ok().map(|s| s.trim().to_string())
-}
-
-#[cfg(target_os = "macos")]
-fn sysctl_u64(name: &str) -> Option<u64> {
-    use std::ffi::CString;
-    let c_name = CString::new(name).ok()?;
-    let mut val: u64 = 0;
-    let mut size: libc::size_t = std::mem::size_of::<u64>();
-    let ret = unsafe {
-        libc::sysctlbyname(
-            c_name.as_ptr(),
-            &mut val as *mut u64 as *mut libc::c_void,
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if ret == 0 {
-        Some(val)
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn sysctl_u32(name: &str) -> Option<u32> {
-    use std::ffi::CString;
-    let c_name = CString::new(name).ok()?;
-    let mut val: u32 = 0;
-    let mut size: libc::size_t = std::mem::size_of::<u32>();
-    let ret = unsafe {
-        libc::sysctlbyname(
-            c_name.as_ptr(),
-            &mut val as *mut u32 as *mut libc::c_void,
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if ret == 0 {
-        Some(val)
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn detect_macos_available_memory_gb(total_gb: f64) -> f64 {
-    let output = std::process::Command::new("/usr/bin/vm_stat").output();
-    let Ok(out) = output else {
-        return (total_gb * 0.5).max(0.0);
-    };
-    if !out.status.success() {
-        return (total_gb * 0.5).max(0.0);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut page_size: u64 = sysctl_u64("hw.pagesize").unwrap_or(16384);
-    let mut reclaimable_pages: u64 = 0;
-
-    for line in text.lines() {
-        if let Some(pos) = line.find("page size of ") {
-            let rest = &line[pos + "page size of ".len()..];
-            if let Some(num_str) = rest.split_whitespace().next() {
-                if let Ok(ps) = num_str.parse::<u64>() {
-                    if ps > 0 {
-                        page_size = ps;
-                    }
-                }
-            }
-            continue;
-        }
-        let trimmed = line.trim();
-        let is_avail_bucket = trimmed.starts_with("Pages free:")
-            || trimmed.starts_with("Pages inactive:")
-            || trimmed.starts_with("Pages speculative:")
-            || trimmed.starts_with("Pages purgeable:");
-        if is_avail_bucket {
-            if let Some((_, rhs)) = trimmed.split_once(':') {
-                let digits = rhs.trim().trim_end_matches('.');
-                if let Ok(pages) = digits.parse::<u64>() {
-                    reclaimable_pages = reclaimable_pages.saturating_add(pages);
-                }
-            }
-        }
-    }
-
-    if reclaimable_pages == 0 {
-        return (total_gb * 0.5).max(0.0);
-    }
-    let avail_bytes = (reclaimable_pages as f64) * (page_size as f64);
-    (avail_bytes / (1024.0 * 1024.0 * 1024.0)).min(total_gb)
-}
-
-#[cfg(target_os = "macos")]
-fn detect_cpu_and_memory() -> (String, u32, f64, f64) {
-    let cpu_brand = sysctl_string("machdep.cpu.brand_string")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if std::env::consts::ARCH == "aarch64" {
-                "Apple Silicon".to_string()
-            } else {
-                "macOS CPU".to_string()
-            }
-        });
-    let physical_cores = sysctl_u32("hw.physicalcpu")
-        .filter(|&c| c > 0)
-        .unwrap_or_else(|| {
-            thread::available_parallelism()
-                .map(|n| n.get() as u32)
-                .unwrap_or(4)
-        });
-    let total_bytes = sysctl_u64("hw.memsize").unwrap_or(0);
-    let total_gb = (total_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-    let avail_gb = detect_macos_available_memory_gb(total_gb);
-    (cpu_brand, physical_cores, total_gb, avail_gb)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn detect_cpu_and_memory() -> (String, u32, f64, f64) {
-    let cores = thread::available_parallelism()
-        .map(|n| n.get() as u32)
-        .unwrap_or(4);
-    let mut total_gb = 16.0;
-    let mut avail_gb = 8.0;
-    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
-        for line in meminfo.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok())
-                {
-                    total_gb = kb / (1024.0 * 1024.0);
-                }
-            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok())
-                {
-                    avail_gb = kb / (1024.0 * 1024.0);
-                }
-            }
-        }
-    }
-    (std::env::consts::ARCH.to_string(), cores, total_gb, avail_gb)
-}
-
-#[cfg(unix)]
-fn detect_disk_free_gb(path: &Path) -> f64 {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let mut target = path.to_path_buf();
-    while !target.exists() {
-        if let Some(parent) = target.parent() {
-            if parent == target {
-                break;
-            }
-            target = parent.to_path_buf();
-        } else {
-            break;
-        }
-    }
-    if !target.exists() {
-        target = PathBuf::from("/");
-    }
-
-    let Ok(c_path) = CString::new(target.as_os_str().as_bytes()) else {
-        return 0.0;
-    };
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let ret = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-    if ret != 0 {
-        return 0.0;
-    }
-    let block_size = if stat.f_frsize > 0 {
-        stat.f_frsize as u128
-    } else {
-        stat.f_bsize as u128
-    };
-    let avail_bytes = (stat.f_bavail as u128).saturating_mul(block_size);
-    (avail_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
-}
-
-#[cfg(not(unix))]
-fn detect_disk_free_gb(_path: &Path) -> f64 {
-    100.0
-}
-
-/// 按目标 ASR 档位评估本机硬件是否推荐、谨慎或阻断下载
+/// 按目标 ASR 档位评估本机硬件是否推荐、谨慎或阻断下载（委托统一硬件评估模块 `crate::hardware::evaluate_asr_hardware`）
 pub fn evaluate_hardware_for_preset(
     preset: AsrPreset,
     hw: &SystemHardwareSummary,
 ) -> AsrHardwareCheck {
-    match preset {
-        AsrPreset::FunAsrNano2512Int8 => {
-            let mut block_reasons = Vec::new();
-            if hw.disk_free_gb < 2.5 {
-                block_reasons.push(format!(
-                    "模型目录可用磁盘仅 {:.2} GB，下载与解压至少需要 2.50 GB",
-                    hw.disk_free_gb
-                ));
-            }
-            if hw.total_memory_gb < 8.0 {
-                block_reasons.push(format!(
-                    "系统物理内存为 {:.1} GB，低于高精度模型 8 GB 最低要求",
-                    hw.total_memory_gb
-                ));
-            }
-            if !block_reasons.is_empty() {
-                return AsrHardwareCheck {
-                    level: "blocked".to_string(),
-                    can_download: false,
-                    requires_confirmation: false,
-                    headline: "当前设备配置不足，无法下载本地高精度模型".to_string(),
-                    reasons: block_reasons,
-                };
-            }
-
-            if hw.arch == "arm64" && hw.total_memory_gb >= 15.5 && hw.disk_free_gb >= 2.5 {
-                let mut reasons = vec![
-                    format!(
-                        "{}（{} 核 arm64）支持高速本地推理",
-                        hw.cpu_brand, hw.physical_cores
-                    ),
-                    format!(
-                        "总内存 {:.0} GB（当前可用约 {:.1} GB），模型目录剩余 {:.1} GB",
-                        hw.total_memory_gb, hw.available_memory_gb, hw.disk_free_gb
-                    ),
-                ];
-                if hw.available_memory_gb > 0.0 && hw.available_memory_gb < 2.5 {
-                    reasons.push(
-                        "当前系统剩余可用内存偏紧，推理时建议关闭部分占内存应用以获更稳速度"
-                            .to_string(),
-                    );
-                }
-                return AsrHardwareCheck {
-                    level: "recommended".to_string(),
-                    can_download: true,
-                    requires_confirmation: false,
-                    headline: "推荐运行：芯片与内存均满足本地高精度模型要求".to_string(),
-                    reasons,
-                };
-            }
-
-            let mut caution_reasons = Vec::new();
-            if hw.arch != "arm64" {
-                caution_reasons.push(format!(
-                    "当前为 {} 架构（非 Apple Silicon），大模型推理耗时与风扇负载会高于 M 系列芯片",
-                    hw.arch
-                ));
-            }
-            if hw.total_memory_gb < 15.5 {
-                caution_reasons.push(format!(
-                    "系统总内存为 {:.1} GB（推荐 ≥ 16 GB），运行约 1 GB 语音大模型时内存压力较高",
-                    hw.total_memory_gb
-                ));
-            }
-            if caution_reasons.is_empty() {
-                caution_reasons.push("可继续下载安装，建议下载完成后执行一次冷启动自检".to_string());
-            }
-            AsrHardwareCheck {
-                level: "caution".to_string(),
-                can_download: true,
-                requires_confirmation: true,
-                headline: "谨慎运行：可以安装，但推理耗时或内存占用较高".to_string(),
-                reasons: caution_reasons,
-            }
-        }
-        AsrPreset::SenseVoiceSmallInt8 => {
-            if hw.disk_free_gb < 0.6 {
-                AsrHardwareCheck {
-                    level: "blocked".to_string(),
-                    can_download: false,
-                    requires_confirmation: false,
-                    headline: "磁盘空间不足，无法下载本地轻量模型".to_string(),
-                    reasons: vec![format!(
-                        "模型目录剩余磁盘 {:.2} GB，至少需要 0.60 GB",
-                        hw.disk_free_gb
-                    )],
-                }
-            } else {
-                AsrHardwareCheck {
-                    level: "recommended".to_string(),
-                    can_download: true,
-                    requires_confirmation: false,
-                    headline: "推荐运行：极速轻量离线模型适配几乎全部设备".to_string(),
-                    reasons: vec![format!(
-                        "总内存 {:.0} GB，模型目录剩余 {:.1} GB（需约 230 MB）",
-                        hw.total_memory_gb, hw.disk_free_gb
-                    )],
-                }
-            }
-        }
-        AsrPreset::RemoteApi => AsrHardwareCheck {
-            level: "recommended".to_string(),
-            can_download: false,
-            requires_confirmation: false,
-            headline: "无需下载本地大模型，直接使用第三方云端转写 API".to_string(),
-            reasons: vec![
-                "零本地权重占用，适合轻薄设备或追求云端顶级精度的场景".to_string(),
-            ],
-        },
-        AsrPreset::Disabled => AsrHardwareCheck {
-            level: "recommended".to_string(),
-            can_download: false,
-            requires_confirmation: false,
-            headline: "语音转写已关闭".to_string(),
-            reasons: Vec::new(),
-        },
-    }
+    evaluate_asr_hardware(preset, hw)
 }
 
 /// 待下载的单个模型文件描述符（含仓库 ID）
@@ -4721,7 +4342,7 @@ mod tests {
         assert!(c3.can_download);
         assert!(!c3.requires_confirmation);
 
-        // 4. arm64 8GB -> FunASR-Nano caution
+        // 4. arm64 8GB -> FunASR-Nano blocked(memory)（修复旧版 8GB 误放行）
         let arm_8g = SystemHardwareSummary {
             arch: "arm64".into(),
             cpu_brand: "Apple M2".into(),
@@ -4731,11 +4352,25 @@ mod tests {
             disk_free_gb: 40.0,
         };
         let c4 = evaluate_hardware_for_preset(AsrPreset::FunAsrNano2512Int8, &arm_8g);
-        assert_eq!(c4.level, "caution");
-        assert!(c4.can_download);
-        assert!(c4.requires_confirmation);
+        assert_eq!(c4.level, "blocked");
+        assert_eq!(c4.block_reason, "memory");
+        assert!(!c4.can_download);
+        assert!(!c4.requires_confirmation);
 
-        // 5. x86_64 32GB -> FunASR-Nano caution
+        // 5. x86_64 16GB -> FunASR-Nano caution；x86_64 32GB -> recommended
+        let x86_16g = SystemHardwareSummary {
+            arch: "x86_64".into(),
+            cpu_brand: "Intel Core i7".into(),
+            physical_cores: 8,
+            total_memory_gb: 16.0,
+            available_memory_gb: 8.0,
+            disk_free_gb: 80.0,
+        };
+        let c5_16 = evaluate_hardware_for_preset(AsrPreset::FunAsrNano2512Int8, &x86_16g);
+        assert_eq!(c5_16.level, "caution");
+        assert!(c5_16.can_download);
+        assert!(c5_16.requires_confirmation);
+
         let x86_32g = SystemHardwareSummary {
             arch: "x86_64".into(),
             cpu_brand: "Intel Core i9".into(),
@@ -4745,9 +4380,9 @@ mod tests {
             disk_free_gb: 80.0,
         };
         let c5 = evaluate_hardware_for_preset(AsrPreset::FunAsrNano2512Int8, &x86_32g);
-        assert_eq!(c5.level, "caution");
+        assert_eq!(c5.level, "recommended");
         assert!(c5.can_download);
-        assert!(c5.requires_confirmation);
+        assert!(!c5.requires_confirmation);
 
         // 6. SenseVoice: <0.6GB blocked，否则 recommended
         let sv_block = SystemHardwareSummary {

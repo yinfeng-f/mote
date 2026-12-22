@@ -388,6 +388,7 @@ export interface LocalModelPresetInfo {
   downloaded: boolean;
   local_size_bytes?: number | null;
   files: ModelFileSpec[];
+  hardware_check: ModelHardwareCheck;
 }
 
 export interface ActiveEmbeddingStatus {
@@ -402,6 +403,7 @@ export interface ActiveEmbeddingStatus {
 export interface ModelPresetsSnapshot {
   status: ActiveEmbeddingStatus;
   presets: LocalModelPresetInfo[];
+  hardware: SystemHardwareSummary;
   hf_endpoint: string;
   cache_dir: string;
 }
@@ -434,6 +436,7 @@ export interface RerankerPresetInfo {
   downloaded: boolean;
   local_size_bytes?: number | null;
   files?: ModelFileSpec[];
+  hardware_check: ModelHardwareCheck;
 }
 
 export interface ActiveRerankerStatus {
@@ -447,6 +450,7 @@ export interface ActiveRerankerStatus {
 export interface RerankerPresetsSnapshot {
   status: ActiveRerankerStatus;
   presets: RerankerPresetInfo[];
+  hardware: SystemHardwareSummary;
   hf_endpoint: string;
   cache_dir: string;
 }
@@ -592,15 +596,22 @@ export interface SystemHardwareSummary {
   disk_free_gb: number;
 }
 
-export type AsrHardwareCheckLevel = "recommended" | "caution" | "blocked";
+export type ModelHardwareCheckLevel = "recommended" | "caution" | "blocked";
+export type ModelHardwareBlockReason = "ok" | "memory" | "disk" | "arch";
 
-export interface AsrHardwareCheck {
-  level: AsrHardwareCheckLevel;
+export interface ModelHardwareCheck {
+  level: ModelHardwareCheckLevel;
+  block_reason: ModelHardwareBlockReason;
   can_download: boolean;
   requires_confirmation: boolean;
+  estimated_peak_mb: number;
+  is_default_pick: boolean;
   headline: string;
   reasons: string[];
 }
+
+export type AsrHardwareCheckLevel = ModelHardwareCheckLevel;
+export type AsrHardwareCheck = ModelHardwareCheck;
 
 export interface AsrPresetInfo {
   preset: AsrPreset;
