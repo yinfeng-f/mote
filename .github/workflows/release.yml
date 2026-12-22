@@ -1,12 +1,15 @@
 name: Release Mote
 
 on:
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
     inputs:
       draft:
-        description: "创建为草稿 Release（建议 true，核对附件后再点 Publish）"
+        description: "创建为草稿 Release（手动触发时可选；推送 v* tag 触发时直接正式发布）"
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -29,6 +32,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify tag matches app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VER=$(node -p "require('./apps/desktop/package.json').version")
+          if [ "${GITHUB_REF_NAME}" != "v${VER}" ]; then
+            echo "tag ${GITHUB_REF_NAME} 与应用版本 v${VER} 不一致"; exit 1
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -111,7 +122,7 @@ jobs:
             - 请在发布前补充本次更新亮点。
 
             > **首次安装提示（未公证构建）**：若 macOS 提示“无法验证开发者”，请前往「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端运行 `xattr -cr /Applications/Mote.app`。放行一次后，后续版本可直接在 Mote「设置 → 关于与更新」内一键升级。
-          releaseDraft: ${{ inputs.draft }}
+          releaseDraft: ${{ inputs.draft == true }}
           prerelease: false
           includeUpdaterJson: true
           args: ${{ matrix.args }}

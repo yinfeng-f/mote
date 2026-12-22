@@ -50,48 +50,27 @@ cargo test -p mote-core config
 cd apps/desktop/src-tauri && cargo test --lib && cd ../../..
 ```
 
-## 4. 标准发版流程（双路径）
+## 4. 标准发版流程（仅 GitHub Actions 云端打包，禁止本机打包）
 
-### 路径 A：本机一键编译签名发版（推荐，0 排队，约 2~3 分钟）
-适用于本机为 Apple Silicon Mac、或 GitHub Actions macOS runner 排队拥堵时：
-
-```bash
-# 1. 升版本号并提交推送代码
-node scripts/bump-version.mjs 0.1.1
-git add -A
-git commit -m "chore: release v0.1.1"
-git push origin main
-
-# 2. 本机编译、Minisign 签名、生成 latest.json 并上传为 GitHub Release 草稿
-node scripts/release-local.mjs --notes "本次更新摘要"
-
-# 如确认无需草稿审核，可加 --publish 直接正式发布：
-# node scripts/release-local.mjs --publish --notes "本次更新摘要"
-```
-
-脚本会自动产出并上传以下 **4 个标准附件**（无空格命名，与 `latest.json` URL 严格对应）：
-- `Mote_<ver>_aarch64.dmg`（首次安装包）
-- `Mote_<ver>_aarch64.app.tar.gz`（Tauri 应用内自动更新包）
-- `Mote_<ver>_aarch64.app.tar.gz.sig`（Minisign 签名）
-- `latest.json`（含 `version`、`notes`、`pub_date` 与 `platforms["darwin-aarch64"]`）
-
-### 路径 B：GitHub Actions 手动云端发版（备选）
-当需要云端构建（或未来配置了 Apple Developer ID 云端公证 Secrets）时：
+发版一律由 GitHub Actions 打包、签名并发布，**不再在本机编译或上传产物**（`release-local.mjs` 已移除）：
 
 ```bash
 node scripts/bump-version.mjs 0.1.1
 git add -A
 git commit -m "chore: release v0.1.1"
 git push origin main
+git tag v0.1.1 && git push origin v0.1.1   # 推送 tag 即触发 Release Mote 工作流
 ```
-随后在 GitHub Actions 页面手动运行工作流 **Release Mote**（`workflow_dispatch`，支持勾选是否创建草稿 Release）；云端会自动跑完类型检查与单元测试，仅在配置了对应 Secret 时注入 Apple 公证环境变量，编译签名并创建 Release。
 
-> ℹ️ 日常每次 `push main` 或 PR 会自动触发纯验证工作流 `.github/workflows/ci.yml`：先在秒级分配的 `ubuntu-latest` 上校验版本号、前端 typecheck/build 与 `mote-core` 全部单测；仅当 PR、手动触发或改动触及 `src-tauri` / Swift 桥接 / macOS 原生模块时才按需触发 `macos-15` 原生验证，避免高峰期 macOS 免费机池排队超时误报，绝不修改 Release；不再监听 `v*` tag，避免与路径 A 本机发版冲突。
-> ⚠️ 若 GitHub macOS arm64 托管机池出现容量不足导致任务排队超时被取消，直接改走 **路径 A** 即可，产物格式完全一致。
+- 工作流 `.github/workflows/release.yml`（**Release Mote**）监听 `v*` tag：先校验 tag 与应用版本一致、跑类型检查与单测，再由 `tauri-action` 编译、Minisign 签名并**直接正式发布** Release。
+- 产物：`.dmg`、`.app.tar.gz`、`.app.tar.gz.sig`、`latest.json`。
+- 也可在 Actions 页手动运行 **Release Mote**（`workflow_dispatch`），可勾选创建草稿。
+- 签名依赖 Secret `TAURI_SIGNING_PRIVATE_KEY`；未配置 Apple Secrets 时为未公证构建。
+- 日常 `push main` / PR 仅触发验证工作流 `ci.yml`，不会修改 Release。
 
 ## 5. 发布收口与验证
 
-1. 打开 `https://github.com/yinfeng-f/mote/releases`，确认目标草稿的 4 个附件齐全且 Release Notes 准确，点击 **Publish release**。
+1. 打开 `https://github.com/yinfeng-f/mote/releases`，确认目标 Release 的 4 个附件齐全且 Release Notes 准确，（若为草稿则点击 **Publish release**）。
 2. 确认公开端点已生效：
    ```bash
    curl -fsSL https://github.com/yinfeng-f/mote/releases/latest/download/latest.json

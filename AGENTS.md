@@ -6,7 +6,7 @@
 - `crates/mote-core`：共享内核（Markdown + YAML Frontmatter、原子写盘、SQLite WAL + FTS5、本地/云端 Embedding、离线 ASR、配置）
 - `crates/mote-cli`：原生 `mote` CLI 与 `mote mcp serve`
 - `apps/desktop`：Tauri v2 桌面端（前端 `src/` + Rust 壳层 `src-tauri/` + Swift 音频桥 `src-tauri/swift/`）
-- `scripts/`：版本同步（`bump-version.mjs`）与本机一键发版（`release-local.mjs`）
+- `scripts/`：版本同步（`bump-version.mjs`）（发版由 GitHub Actions 云端完成）
 
 ## 产品北极星（所有归类、检索、AI 相关设计必须遵守）
 - **核心灵魂是「写」与「搜」**：一切产品交互与底层引擎优化必须服务于「零负担写下」与「高召回找回」，不把整理、分类或目录维护做成用户负担。
