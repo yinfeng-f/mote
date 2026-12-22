@@ -86,7 +86,7 @@ git push origin main
 ```
 随后在 GitHub Actions 页面手动运行工作流 **Release Mote**（`workflow_dispatch`，支持勾选是否创建草稿 Release）；云端会自动跑完类型检查与单元测试，仅在配置了对应 Secret 时注入 Apple 公证环境变量，编译签名并创建 Release。
 
-> ℹ️ 日常每次 `push main` 或 PR 会自动触发纯验证工作流 `.github/workflows/ci.yml`（干净 macOS 环境下校验版本号、前端 typecheck/build 与 Rust + Swift 全部单元测试，绝不修改 Release）；不再监听 `v*` tag，避免与路径 A 本机发版冲突。
+> ℹ️ 日常每次 `push main` 或 PR 会自动触发纯验证工作流 `.github/workflows/ci.yml`：先在秒级分配的 `ubuntu-latest` 上校验版本号、前端 typecheck/build 与 `mote-core` 全部单测；仅当 PR、手动触发或改动触及 `src-tauri` / Swift 桥接 / macOS 原生模块时才按需触发 `macos-15` 原生验证，避免高峰期 macOS 免费机池排队超时误报，绝不修改 Release；不再监听 `v*` tag，避免与路径 A 本机发版冲突。
 > ⚠️ 若 GitHub macOS arm64 托管机池出现容量不足导致任务排队超时被取消，直接改走 **路径 A** 即可，产物格式完全一致。
 
 ## 5. 发布收口与验证

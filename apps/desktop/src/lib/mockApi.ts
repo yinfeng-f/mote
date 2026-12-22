@@ -876,16 +876,30 @@ export const mockApi = {
     let nextTitle = current.meta.title;
     let nextTitleSource = current.meta.title_source;
 
+    const isEmptyOrPlaceholderTitle = (title: string): boolean => {
+      const trimmed = title.trim();
+      return (
+        trimmed.length === 0 ||
+        trimmed === "无标题笔记" ||
+        trimmed === "无标题" ||
+        trimmed === "图片笔记" ||
+        trimmed === "代码片段"
+      );
+    };
+
     if (input.title !== undefined && input.title !== null) {
       const trimmed = input.title.trim();
       if (trimmed.length > 0) {
         nextTitle = trimmed;
         nextTitleSource = "user";
       } else {
-        nextTitle = features.autoTitle;
+        nextTitle = "无标题笔记";
         nextTitleSource = "auto";
       }
-    } else if (current.meta.title_source === "auto") {
+    } else if (
+      current.meta.title_source === "auto" &&
+      isEmptyOrPlaceholderTitle(current.meta.title)
+    ) {
       nextTitle = features.autoTitle;
     }
 

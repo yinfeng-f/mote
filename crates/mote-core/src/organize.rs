@@ -114,6 +114,12 @@ pub fn analyze_body(body: &str) -> BodyAnalysis {
     }
 }
 
+/// 判断标题是否为空或系统默认占位标题（空串 / 无标题笔记 / 无标题 / 图片笔记 / 代码片段）
+pub fn is_empty_or_placeholder_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    trimmed.is_empty() || matches!(trimmed, "无标题笔记" | "无标题" | "图片笔记" | "代码片段")
+}
+
 /// 剥离行首 Markdown 标题前缀（1~6 个 `#` 加空白），保留标题正文中内嵌的 `#tag`
 fn strip_heading_prefix_for_tags(line: &str) -> &str {
     let trimmed_start = line.trim_start();

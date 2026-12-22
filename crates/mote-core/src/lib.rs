@@ -3569,4 +3569,107 @@ has_link: false
             .expect("legacy multi-stream healthy note must be proposed for single-stream convergence");
         assert_eq!(ch_multi.new_topics.len(), 1);
     }
+
+    #[test]
+    fn auto_title_only_extracts_when_empty_and_never_overwrites_existing() {
+        let dir = tempdir().unwrap();
+        let vault = Vault::init(dir.path()).unwrap();
+
+        // 1. 新建空白笔记 -> 默认占位标题「无标题笔记」
+        let blank = vault
+            .create_note(CreateNoteInput {
+                body: "".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(blank.meta.title, "无标题笔记");
+        assert_eq!(blank.meta.title_source, TitleSource::Auto);
+
+        // 2. 首次写入正文 -> 标题为空占位，自动提炼一次
+        let first_edit = vault
+            .update_note_content(
+                &blank.meta.id,
+                "第一版核心标题\n\n这里是第一段正文内容".into(),
+                None,
+                Some(blank.meta.version),
+            )
+            .unwrap();
+        assert_eq!(first_edit.meta.title, "第一版核心标题");
+        assert_eq!(first_edit.meta.title_source, TitleSource::Auto);
+
+        // 3. 再次修改正文首行 -> 已有非空标题，不得再自动覆盖
+        let second_edit = vault
+            .update_note_content(
+                &blank.meta.id,
+                "修改后的正文首行\n\n补充更多细节内容".into(),
+                None,
+                Some(first_edit.meta.version),
+            )
+            .unwrap();
+        assert_eq!(second_edit.meta.title, "第一版核心标题");
+        assert_eq!(second_edit.meta.title_source, TitleSource::Auto);
+
+        // 4. organize_note 传入自动标题 -> 已有非空标题，同样不得覆盖
+        let after_org = vault
+            .organize_note(
+                &blank.meta.id,
+                OrganizeNoteInput {
+                    title: Some("二次自动整理标题".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(after_org.meta.title, "第一版核心标题");
+
+        // 5. ai_organize_note（无 LLM 降级路径）-> 已有非空标题，同样不得覆盖
+        let cfg_local = GlobalConfig::default();
+        let after_ai = vault.ai_organize_note(&blank.meta.id, &cfg_local).unwrap();
+        assert_eq!(after_ai.meta.title, "第一版核心标题");
+
+        // 6. 用户主动清空标题 -> 恢复为空占位，不再弹回正文首行
+        let cleared = vault
+            .update_note_content(
+                &blank.meta.id,
+                after_ai.body.clone(),
+                Some("   ".into()),
+                Some(after_ai.meta.version),
+            )
+            .unwrap();
+        assert_eq!(cleared.meta.title, "无标题笔记");
+        assert_eq!(cleared.meta.title_source, TitleSource::Auto);
+
+        // 7. 清空后再整理 -> 标题为空占位，允许重新自动提炼一次；之后再次整理不再覆盖
+        let re_extracted = vault
+            .organize_note(
+                &blank.meta.id,
+                OrganizeNoteInput {
+                    title: Some("清空后重新提炼的标题".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(re_extracted.meta.title, "清空后重新提炼的标题");
+        let re_org_again = vault
+            .organize_note(
+                &blank.meta.id,
+                OrganizeNoteInput {
+                    title: Some("第三次不应生效的标题".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(re_org_again.meta.title, "清空后重新提炼的标题");
+
+        // 8. 用户手动修改标题 -> 始终生效并标记为 User
+        let manual = vault
+            .update_note_content(
+                &blank.meta.id,
+                re_org_again.body.clone(),
+                Some("用户手写标题".into()),
+                Some(re_org_again.meta.version),
+            )
+            .unwrap();
+        assert_eq!(manual.meta.title, "用户手写标题");
+        assert_eq!(manual.meta.title_source, TitleSource::User);
+    }
 }

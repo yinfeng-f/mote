@@ -56,11 +56,11 @@ use crate::model::{
 use crate::organize::{
     analyze_body, apply_keyword_rules, canonical_topic_key, contains_term_smart,
     extract_stream_core_entity, infer_note_kind, infer_topics_with_cached_vectors_v2,
-    is_generic_topic_name, is_meaningful_topic_token, is_offline_compound_topic_name,
-    is_placeholder_topic, is_short_casual_note, load_taxonomy_store, normalize_topics,
-    record_user_correction, record_user_correction_with_removed, resolve_topic_alias,
-    save_taxonomy_store, strip_leading_sort_prefix, strip_non_semantic_markup, truncate_chars,
-    BodyAnalysis,
+    is_empty_or_placeholder_title, is_generic_topic_name, is_meaningful_topic_token,
+    is_offline_compound_topic_name, is_placeholder_topic, is_short_casual_note,
+    load_taxonomy_store, normalize_topics, record_user_correction,
+    record_user_correction_with_removed, resolve_topic_alias, save_taxonomy_store,
+    strip_leading_sort_prefix, strip_non_semantic_markup, truncate_chars, BodyAnalysis,
 };
 use crate::query_parser::{
     parse_natural_query as parse_natural_query_core, purify_question_for_fts, ParsedNaturalQuery,
@@ -1372,11 +1372,15 @@ impl Vault {
         let (next_title, next_title_source) = if let Some(t) = new_title {
             let trimmed = t.trim();
             if trimmed.is_empty() {
-                (analysis.auto_title.clone(), TitleSource::Auto)
+                // 用户主动清空标题：重置为默认空占位，不再立即弹回正文首行，允许后续按需提炼或手动填写
+                ("无标题笔记".to_string(), TitleSource::Auto)
             } else {
                 (trimmed.to_string(), TitleSource::User)
             }
-        } else if note.meta.title_source == TitleSource::Auto {
+        } else if note.meta.title_source == TitleSource::Auto
+            && is_empty_or_placeholder_title(&note.meta.title)
+        {
+            // 仅当标题为空或占位标题时才自动提炼一次，已有标题后不再随正文编辑反复覆盖
             (analysis.auto_title.clone(), TitleSource::Auto)
         } else {
             (note.meta.title.clone(), note.meta.title_source)
@@ -1621,7 +1625,10 @@ impl Vault {
 
         if let Some(title) = input.title {
             let trimmed = title.trim();
-            if !trimmed.is_empty() && note.meta.title_source != TitleSource::User {
+            if !trimmed.is_empty()
+                && note.meta.title_source != TitleSource::User
+                && is_empty_or_placeholder_title(&note.meta.title)
+            {
                 note.meta.title = trimmed.to_string();
             }
         }
@@ -1821,8 +1828,12 @@ impl Vault {
             && !final_forbidden.contains("随手记")
             && is_short_casual_note(&note.meta.title, &note.body);
 
+        let can_auto_fill_title = note.meta.title_source != TitleSource::User
+            && (is_empty_or_placeholder_title(&note.meta.title)
+                || note.meta.title.trim() == note.body.trim());
+
         if confirmed_fast_quick_note {
-            if note.meta.title_source != TitleSource::User {
+            if can_auto_fill_title {
                 note.meta.title = analysis.auto_title.clone();
             }
             note.meta.summary = analysis.auto_summary.clone();
@@ -1837,9 +1848,12 @@ impl Vault {
             }
             note.meta.tags = tags.into_iter().take(8).collect();
         } else if let Some(suggestion) = llm_suggestion {
-            if note.meta.title_source != TitleSource::User {
+            if can_auto_fill_title {
                 if let Some(title) = suggestion.title {
-                    note.meta.title = title;
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty() {
+                        note.meta.title = trimmed.to_string();
+                    }
                 }
             }
             if let Some(summary) = suggestion.summary {
@@ -1912,7 +1926,7 @@ impl Vault {
             }
         } else {
             // 未配置 LLM：克制降级到本地校准原型 + 确定性关键词规则，严禁用高频分词强造 1 篇垃圾流
-            if note.meta.title_source != TitleSource::User {
+            if can_auto_fill_title {
                 note.meta.title = analysis.auto_title.clone();
             }
             note.meta.summary = analysis.auto_summary.clone();
@@ -3553,8 +3567,10 @@ impl Vault {
             if source.meta.title_source == TitleSource::User && !source.meta.title.trim().is_empty() {
                 target.meta.title_source = TitleSource::User;
                 source.meta.title.clone()
-            } else {
+            } else if is_empty_or_placeholder_title(&target.meta.title) {
                 analysis.auto_title.clone()
+            } else {
+                target.meta.title.clone()
             }
         } else {
             target.meta.title.clone()
