@@ -8,6 +8,8 @@ import {
   SettingListCard,
   SettingRow,
   SettingsSection,
+  ToggleSwitch,
+  useFieldBlurCancel,
   type CommitConfigPatch,
 } from "./SettingsShared";
 import { ClassificationRulesSection } from "./ClassificationRulesSection";
@@ -20,6 +22,7 @@ interface VaultTabProps {
 
 export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
   const { t } = useI18n();
+  const { cancelAndBlur, handleBlur } = useFieldBlurCancel();
   const auditing = useMoteStore((s) => s.auditing);
   const startClassificationAudit = useMoteStore((s) => s.startClassificationAudit);
 
@@ -90,14 +93,18 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
               type="text"
               value={vaultPath}
               onChange={(e) => setVaultPath(e.target.value)}
-              onBlur={() => void commitVaultPath()}
+              onBlur={() =>
+                handleBlur("vaultPath", () => void commitVaultPath())
+              }
               onKeyDown={(e) => {
                 if (isImeComposing(e)) return;
                 if (e.key === "Enter") {
                   e.currentTarget.blur();
                 } else if (e.key === "Escape") {
-                  setVaultPath(config.vault_path);
-                  e.currentTarget.blur();
+                  e.preventDefault();
+                  cancelAndBlur("vaultPath", e.currentTarget, () =>
+                    setVaultPath(config.vault_path),
+                  );
                 }
               }}
               className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-3 py-1.5 font-mono text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
@@ -136,10 +143,19 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
                 max={365}
                 value={trashDays}
                 onChange={(e) => setTrashDays(e.target.value)}
-                onBlur={() => void commitTrashDays()}
+                onBlur={() =>
+                  handleBlur("trashDays", () => void commitTrashDays())
+                }
                 onKeyDown={(e) => {
                   if (isImeComposing(e)) return;
-                  if (e.key === "Enter") e.currentTarget.blur();
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelAndBlur("trashDays", e.currentTarget, () =>
+                      setTrashDays(String(config.trash_retention_days)),
+                    );
+                  }
                 }}
                 className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-9 text-right text-[12.5px] tabular-nums text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
               />
@@ -160,10 +176,19 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
                 max={180}
                 value={activeDays}
                 onChange={(e) => setActiveDays(e.target.value)}
-                onBlur={() => void commitActiveDays()}
+                onBlur={() =>
+                  handleBlur("activeDays", () => void commitActiveDays())
+                }
                 onKeyDown={(e) => {
                   if (isImeComposing(e)) return;
-                  if (e.key === "Enter") e.currentTarget.blur();
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    cancelAndBlur("activeDays", e.currentTarget, () =>
+                      setActiveDays(String(config.active_topic_days)),
+                    );
+                  }
                 }}
                 className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-9 text-right text-[12.5px] tabular-nums text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
               />
@@ -181,29 +206,14 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
             label={t("settings.ai.autoOrganizeTitle")}
             hint={t("settings.ai.autoOrganizeDesc")}
           >
-            <button
-              type="button"
-              role="switch"
-              aria-checked={config.auto_organize_enabled ?? true}
-              onClick={() =>
+            <ToggleSwitch
+              checked={config.auto_organize_enabled ?? true}
+              onChange={() =>
                 void commitPatch({
                   auto_organize_enabled: !(config.auto_organize_enabled ?? true),
                 })
               }
-              className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-                config.auto_organize_enabled ?? true
-                  ? "bg-[var(--mote-accent)]"
-                  : "bg-[var(--mote-border-strong)]"
-              }`}
-            >
-              <span
-                className={`block h-4 w-4 rounded-full bg-white shadow-xs transition-transform duration-150 ${
-                  config.auto_organize_enabled ?? true
-                    ? "translate-x-[18px]"
-                    : "translate-x-[2px]"
-                }`}
-              />
-            </button>
+            />
           </SettingRow>
 
           <SettingRow

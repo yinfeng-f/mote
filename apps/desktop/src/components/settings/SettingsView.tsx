@@ -16,7 +16,6 @@ import {
 import { GeneralTab } from "./GeneralTab";
 import { VaultTab } from "./VaultTab";
 import { AiModelsTab } from "./AiModelsTab";
-import { VoiceAsrTab } from "./VoiceAsrTab";
 import { TemplatesTab } from "./TemplatesTab";
 import { EcosystemTab } from "./EcosystemTab";
 import { AboutTab } from "./AboutTab";
@@ -31,7 +30,8 @@ export function SettingsView({
   canToggleSidebar,
 }: SettingsViewProps) {
   const { t } = useI18n();
-  const tab = useMoteStore((s) => s.settingsInitialTab);
+  const rawTab = useMoteStore((s) => s.settingsInitialTab);
+  const tab = rawTab === "voice" ? "ai" : rawTab;
   const setTab = useMoteStore((s) => s.setSettingsTab);
   const config = useMoteStore((s) => s.config);
   const updateState = useMoteStore((s) => s.updateState);
@@ -50,17 +50,18 @@ export function SettingsView({
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved">(
     "idle",
   );
-  const [editingTemplate, setEditingTemplate] = useState(false);
+  const [modalActive, setModalActive] = useState(false);
 
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
-
-  // 切换分类时回到内容顶部
-  useEffect(() => {
-    contentScrollRef.current?.scrollTo({ top: 0 });
-  }, [tab]);
-
+  const loadedRef = useRef({
+    eco: false,
+    modelStatus: false,
+    asrPresets: false,
+    templates: false,
+  });
   const mountedRef = useRef(true);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -68,32 +69,72 @@ export function SettingsView({
     };
   }, []);
 
-  const refreshModelStatus = useCallback(async () => {
+  // 切换分类时回到内容顶部
+  useEffect(() => {
+    contentScrollRef.current?.scrollTo({ top: 0 });
+  }, [tab]);
+
+  const refreshModelStatus = useCallback(async (): Promise<boolean> => {
     try {
       const snap = await moteApi.getModelStatus();
       if (mountedRef.current) setModelSnapshot(snap);
+      return true;
     } catch {
       if (mountedRef.current) setModelSnapshot(null);
+      return false;
     }
   }, []);
 
+  // 按 Tab 按需拉取数据，避免打开「通用 / 关于」时发起 4 路并发请求；失败时复位以允许切回重试
   useEffect(() => {
-    let active = true;
-    void moteApi
-      .getEcosystemStatus()
-      .then((res) => {
-        if (active) setEco(res);
-      })
-      .catch(() => {
-        if (active) setEco(null);
-      });
-    void refreshModelStatus();
-    void refreshAsrPresetsSnapshot();
-    void refreshTemplates();
-    return () => {
-      active = false;
-    };
-  }, [refreshModelStatus, refreshAsrPresetsSnapshot, refreshTemplates]);
+    const needsEco = tab === "vault" || tab === "ai" || tab === "ecosystem";
+    if (needsEco && !loadedRef.current.eco) {
+      loadedRef.current.eco = true;
+      void moteApi
+        .getEcosystemStatus()
+        .then((res) => {
+          if (mountedRef.current) setEco(res);
+        })
+        .catch(() => {
+          loadedRef.current.eco = false;
+          if (mountedRef.current) setEco(null);
+        });
+    }
+    if (tab === "ai") {
+      if (!loadedRef.current.modelStatus) {
+        loadedRef.current.modelStatus = true;
+        void refreshModelStatus()
+          .then((ok) => {
+            if (!ok) loadedRef.current.modelStatus = false;
+          })
+          .catch(() => {
+            loadedRef.current.modelStatus = false;
+          });
+      }
+      if (!loadedRef.current.asrPresets) {
+        loadedRef.current.asrPresets = true;
+        void refreshAsrPresetsSnapshot()
+          .then((snap) => {
+            if (!snap) loadedRef.current.asrPresets = false;
+          })
+          .catch(() => {
+            loadedRef.current.asrPresets = false;
+          });
+      }
+    }
+    if (tab === "templates" && !loadedRef.current.templates) {
+      loadedRef.current.templates = true;
+      void refreshTemplates()
+        .then(() => {
+          if (useMoteStore.getState().templates.length === 0) {
+            loadedRef.current.templates = false;
+          }
+        })
+        .catch(() => {
+          loadedRef.current.templates = false;
+        });
+    }
+  }, [tab, refreshModelStatus, refreshAsrPresetsSnapshot, refreshTemplates]);
 
   useEffect(() => {
     return () => {
@@ -101,12 +142,12 @@ export function SettingsView({
     };
   }, []);
 
-  // 按 Esc 返回笔记流（不在输入焦点、且未在编辑模板时）
+  // 按 Esc 返回笔记流（不在输入焦点且无弹窗打开时）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposing(e)) return;
       if (e.key !== "Escape") return;
-      if (editingTemplate) return;
+      if (modalActive) return;
       const target = e.target as HTMLElement | null;
       const inField =
         target &&
@@ -120,7 +161,7 @@ export function SettingsView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeSettings, editingTemplate]);
+  }, [closeSettings, modalActive]);
 
   const commitPatch: CommitConfigPatch = useCallback(
     async (patch: Partial<GlobalConfig>, opts?: { refreshModels?: boolean }) => {
@@ -137,7 +178,7 @@ export function SettingsView({
         setSaveState("saved");
         savedTimerRef.current = setTimeout(() => {
           setSaveState("idle");
-        }, 1800);
+        }, 1600);
         return true;
       } catch (err) {
         setSaveState("idle");
@@ -166,7 +207,7 @@ export function SettingsView({
       role="region"
       aria-label={t("settings.aria")}
     >
-      {/* 顶栏（与 TitleBar 等高 42px，保留窗口拖拽、红绿灯留白与面包屑） */}
+      {/* 顶栏（与 TitleBar 等高 42px，空闲态右侧留白、仅在保存中/已保存时轻浮现） */}
       <header
         data-tauri-drag-region
         className="relative z-20 flex h-[42px] shrink-0 select-none items-center justify-between gap-2 bg-[var(--mote-paper)] px-3"
@@ -203,7 +244,7 @@ export function SettingsView({
           </div>
         </div>
 
-        {/* 右侧：克制的自动保存反馈 */}
+        {/* 右侧：克制的自动保存反馈（空闲时留白） */}
         <div className="flex shrink-0 items-center gap-2 pr-1 text-[11.5px]">
           {saveState === "saving" ? (
             <span className="text-[var(--mote-text-muted)]">
@@ -214,15 +255,11 @@ export function SettingsView({
               <Check className="h-3 w-3" strokeWidth={2.2} />
               <span>{t("settings.autoSaved")}</span>
             </span>
-          ) : (
-            <span className="hidden text-[var(--mote-text-muted)]/80 sm:inline">
-              {t("settings.autoSaveHint")}
-            </span>
-          )}
+          ) : null}
         </div>
       </header>
 
-      {/* 无侧边栏兜底切换条（仅在侧边栏收起或窄屏隐藏时显示，宽屏有边栏时完全隐藏） */}
+      {/* 无侧边栏兜底切换条（仅在侧边栏收起或窄屏隐藏时显示） */}
       {!sidebarVisible && (
         <div className="mote-scroll flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--mote-border)] bg-[var(--mote-list)]/45 px-3 py-2">
           {SETTINGS_NAV_ITEMS.map(({ id, labelKey, icon: Icon }) => {
@@ -252,7 +289,7 @@ export function SettingsView({
         </div>
       )}
 
-      {/* 纯净全宽内容区（彻底消除双侧边栏） */}
+      {/* 纯净全宽内容区 */}
       <div
         ref={contentScrollRef}
         className="mote-scroll min-h-0 flex-1 overflow-y-auto"
@@ -273,14 +310,7 @@ export function SettingsView({
               modelSnapshot={modelSnapshot}
               onModelSnapshotChange={setModelSnapshot}
               commitPatch={commitPatch}
-            />
-          )}
-
-          {tab === "voice" && (
-            <VoiceAsrTab
-              config={config}
-              commitPatch={commitPatch}
-              onNavigateTab={setTab}
+              onModalOpenChange={setModalActive}
             />
           )}
 
@@ -289,7 +319,7 @@ export function SettingsView({
               config={config}
               commitPatch={commitPatch}
               onNavigateTab={setTab}
-              onEditingChange={setEditingTemplate}
+              onEditingChange={setModalActive}
             />
           )}
 

@@ -1,14 +1,9 @@
 import { useEffect, useState } from "react";
 import {
   ArrowRight,
-  Folder,
-  Layers,
   Lock,
-  Plus,
-  Shield,
   Sparkles,
   Tag,
-  Unlock,
   Zap,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
@@ -23,13 +18,6 @@ const GUIDE_SCENES: GuideSceneId[] = [
 ];
 
 const SCENE_AUTOPLAY_MS = 4600;
-
-export type RuleToggleVisualKind =
-  | "allowModifyManual"
-  | "treatImportedAsManual"
-  | "autoCreateStream"
-  | "splitMixed"
-  | "shortFallback";
 
 /**
  * 顶部分类工作原理互动小剧场（4 个轻快循环微场景替代大段文字列表）。
@@ -261,115 +249,6 @@ export function ClassificationHowItWorksStage() {
       <div className="border-t border-[var(--mote-border)]/60 bg-[var(--mote-surface)]/45 px-3.5 py-2 text-center text-[11.5px] text-[var(--mote-text-secondary)]">
         {sceneCaptions[activeScene]}
       </div>
-    </div>
-  );
-}
-
-/**
- * 开关左侧 60×38px 实时状态联动缩略微动画盒。
- * 拨动开关时通过 key 重置动画，直观呈现开启/关闭后的实际行为变化。
- */
-export function RuleToggleVisual({
-  kind,
-  active,
-}: {
-  kind: RuleToggleVisualKind;
-  active: boolean;
-}) {
-  const { t } = useI18n();
-
-  return (
-    <div
-      key={`${kind}-${active ? "on" : "off"}`}
-      aria-hidden="true"
-      className="relative flex h-[38px] w-[60px] shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[var(--mote-border)] bg-[var(--mote-paper)]"
-    >
-      {kind === "allowModifyManual" &&
-        (active ? (
-          <div className="relative flex h-full w-full items-center px-1.5">
-            <div className="anim-mini-suggest relative z-10 flex h-6 w-6 items-center justify-center rounded-md border border-amber-500/45 bg-amber-500/12 text-amber-600 dark:text-amber-400">
-              <Unlock className="h-3 w-3" strokeWidth={2} />
-            </div>
-            <div className="absolute right-2 h-6 w-6 rounded-md border border-dashed border-[var(--mote-border-strong)]" />
-          </div>
-        ) : (
-          <div className="relative flex h-full w-full items-center justify-center">
-            <span className="anim-mini-scan pointer-events-none absolute inset-y-0 left-0 w-3 bg-gradient-to-r from-transparent via-[var(--mote-accent-glow)] to-transparent" />
-            <div className="anim-mini-guard flex h-6 w-8 items-center justify-center rounded-md border border-emerald-500/40 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400">
-              <Lock className="h-3 w-3" strokeWidth={2} />
-            </div>
-          </div>
-        ))}
-
-      {kind === "treatImportedAsManual" &&
-        (active ? (
-          <div className="relative flex items-center justify-center">
-            <span className="anim-mini-scan pointer-events-none absolute inset-y-0 -left-5 w-3 bg-gradient-to-r from-transparent via-[var(--mote-accent-glow)] to-transparent" />
-            <div className="flex items-center gap-0.5 rounded-md border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-1 text-emerald-600 dark:text-emerald-400">
-              <Folder className="h-2.5 w-2.5" strokeWidth={2} />
-              <Shield className="h-2.5 w-2.5" strokeWidth={2} />
-            </div>
-          </div>
-        ) : (
-          <div className="relative flex h-full w-full items-center justify-between px-2">
-            <div className="flex h-5 w-6 items-center justify-center rounded border border-[var(--mote-border-strong)] bg-[var(--mote-surface)] text-[var(--mote-text-secondary)]">
-              <Folder className="h-2.5 w-2.5" />
-            </div>
-            <div className="anim-mini-suggest absolute left-2 h-2 w-2 rounded-full bg-amber-500/85" />
-            <div className="h-5 w-5 rounded border border-dashed border-amber-500/45" />
-          </div>
-        ))}
-
-      {kind === "autoCreateStream" &&
-        (active ? (
-          <div className="relative flex h-full w-full items-center justify-center">
-            <div className="anim-mini-pill-pop absolute flex h-6 w-12 items-center justify-end rounded-full border border-[var(--mote-accent)]/35 bg-[var(--mote-accent-soft)] pr-1">
-              <Plus className="h-2.5 w-2.5 text-[var(--mote-accent)]" strokeWidth={2.4} />
-            </div>
-            <span className="anim-mini-cluster-a h-2 w-2 rounded-sm bg-[var(--mote-accent)]/80" />
-            <span className="anim-mini-cluster-b ml-1 h-2 w-2 rounded-sm bg-[var(--mote-accent)]/55" />
-          </div>
-        ) : (
-          <div className="relative flex h-full w-full items-center justify-between px-2">
-            <span className="anim-mini-cluster-merge absolute right-4 h-2 w-2 rounded-sm bg-[var(--mote-text-secondary)]/70" />
-            <div className="ml-auto flex h-6 w-7 items-center justify-center rounded-full border border-[var(--mote-border-strong)] bg-[var(--mote-hover)]">
-              <Layers className="h-3 w-3 text-[var(--mote-text-muted)]" />
-            </div>
-          </div>
-        ))}
-
-      {kind === "splitMixed" &&
-        (active ? (
-          <div className="relative flex h-full w-full items-center justify-between px-2">
-            <div className="anim-mini-split-left flex h-6 w-5 items-center justify-center rounded-md border border-[var(--mote-accent)]/35 bg-[var(--mote-accent-soft)]">
-              <span className="h-1.5 w-1.5 rounded-full bg-[var(--mote-accent)]" />
-            </div>
-            <div className="anim-mini-split-right flex h-6 w-5 items-center justify-center rounded-md border border-emerald-500/35 bg-emerald-500/12">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-            </div>
-          </div>
-        ) : (
-          <div className="flex h-6 w-10 items-center justify-center gap-1 rounded-md border border-[var(--mote-border-strong)] bg-[var(--mote-hover)]/70">
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--mote-accent)]/80" />
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500/80" />
-            <span className="h-1.5 w-1.5 rounded-full bg-amber-500/80" />
-          </div>
-        ))}
-
-      {kind === "shortFallback" &&
-        (active ? (
-          <div className="relative flex h-full w-full items-center justify-center">
-            <div className="anim-mini-short-drop flex items-center gap-1 rounded-full border border-[var(--mote-accent)]/35 bg-[var(--mote-accent-soft)] px-1.5 py-0.5">
-              <span className="h-1 w-2.5 rounded-full bg-[var(--mote-accent)]" />
-            </div>
-          </div>
-        ) : (
-          <div className="relative flex h-full w-full items-center justify-center">
-            <span className="anim-mini-short-drop rounded border border-dashed border-[var(--mote-border-strong)] px-1.5 py-0.5 text-[8.5px] font-medium text-[var(--mote-text-muted)]">
-              {t("rules.scene.allBadge")}
-            </span>
-          </div>
-        ))}
     </div>
   );
 }

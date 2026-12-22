@@ -942,6 +942,21 @@ export const moteApi = {
     return (await getMockApi()).exportNoteToDocx(params);
   },
 
+  async testEmbeddingConnection(params: {
+    baseUrl: string;
+    apiKey?: string | null;
+    model: string;
+  }): Promise<LlmConnectionTestResult> {
+    if (isTauriEnv()) {
+      return invoke<LlmConnectionTestResult>("test_embedding_connection", {
+        baseUrl: params.baseUrl,
+        apiKey: params.apiKey ?? null,
+        model: params.model,
+      });
+    }
+    return (await getMockApi()).testEmbeddingConnection(params);
+  },
+
   async testLlmConnection(params: {
     baseUrl: string;
     apiKey?: string | null;

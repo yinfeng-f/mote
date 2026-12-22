@@ -22,6 +22,7 @@ import type {
   AudioPermissionStatus,
   ClassificationAuditProgress,
   ClassificationAuditReport,
+  EmbeddingPreset,
   GlobalConfig,
   ImportRecordingResult,
   LearnedPreference,
@@ -29,6 +30,8 @@ import type {
   RevisionSource,
   MeetingSummaryDeltaEvent,
   MeetingTemplate,
+  ModelDownloadProgress,
+  ModelPresetsSnapshot,
   Note,
   NoteKind,
   NoteSummary,
@@ -36,6 +39,9 @@ import type {
   RecordingLevelEvent,
   RecordingMeta,
   RecordingSegmentEvent,
+  RerankerDownloadProgress,
+  RerankerPreset,
+  RerankerPresetsSnapshot,
   RetranscribeProgressEvent,
   RelatedNotesResult,
   SaveTemplateInput,
@@ -137,6 +143,19 @@ export interface FocusDraftState {
   sessionId: string;
   topics: string[];
   topicsLocked: boolean;
+}
+
+export interface AutoSetupStep {
+  key: "embed" | "rerank" | "asr";
+  label: string;
+  status: "pending" | "downloading" | "done" | "failed";
+  pct: number;
+}
+
+export interface AutoSetupState {
+  running: boolean;
+  done: boolean;
+  steps: AutoSetupStep[];
 }
 
 export const EMPTY_LENS: StreamLens = {
@@ -512,6 +531,14 @@ interface MoteStoreState {
   asrDownloading: boolean;
   asrDownloadingPreset: AsrPreset | null;
   asrSmokeTestByPreset: Partial<Record<AsrPreset, AsrSmokeTestResult>>;
+  // Embedding / Rerank 本地模型快照、下载状态与一键推荐部署状态（跨 Tab 持久化）
+  embedPresetsSnapshot: ModelPresetsSnapshot | null;
+  rerankerPresetsSnapshot: RerankerPresetsSnapshot | null;
+  downloadingEmbed: EmbeddingPreset | null;
+  embedProgress: ModelDownloadProgress | null;
+  downloadingRerank: RerankerPreset | null;
+  rerankProgress: RerankerDownloadProgress | null;
+  autoSetup: AutoSetupState | null;
   retranscribingByRecording: Record<string, AsrPreset>;
   retranscribeProgressByRecording: Record<string, RetranscribeProgressState>;
   importingAudioByNote: Record<string, boolean>;
@@ -694,6 +721,29 @@ interface MoteStoreState {
   ) => Promise<AsrDownloadAndCheckResult | null>;
   deleteAsrPreset: (preset: AsrPreset) => Promise<AsrPresetsSnapshot | null>;
   smokeTestAsrPreset: (preset: AsrPreset) => Promise<AsrSmokeTestResult | null>;
+  // Embedding / Rerank 本地模型下载与推荐配置动作
+  setEmbedPresetsSnapshot: (snapshot: ModelPresetsSnapshot | null) => void;
+  refreshRerankerPresetsSnapshot: () => Promise<RerankerPresetsSnapshot | null>;
+  downloadEmbedPreset: (
+    preset: EmbeddingPreset,
+    opts?: { force?: boolean },
+  ) => Promise<ModelPresetsSnapshot | null>;
+  deleteEmbedPreset: (
+    preset: EmbeddingPreset,
+  ) => Promise<ModelPresetsSnapshot | null>;
+  downloadRerankerPreset: (
+    preset: RerankerPreset,
+    opts?: { force?: boolean },
+  ) => Promise<RerankerPresetsSnapshot | null>;
+  deleteRerankerPreset: (
+    preset: RerankerPreset,
+  ) => Promise<RerankerPresetsSnapshot | null>;
+  setAutoSetup: (
+    next:
+      | AutoSetupState
+      | null
+      | ((prev: AutoSetupState | null) => AutoSetupState | null),
+  ) => void;
   retranscribeRecording: (params: {
     noteId: string;
     recordingId: string;
@@ -1439,6 +1489,13 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   asrDownloading: false,
   asrDownloadingPreset: null,
   asrSmokeTestByPreset: {},
+  embedPresetsSnapshot: null,
+  rerankerPresetsSnapshot: null,
+  downloadingEmbed: null,
+  embedProgress: null,
+  downloadingRerank: null,
+  rerankProgress: null,
+  autoSetup: null,
   retranscribingByRecording: {},
   retranscribeProgressByRecording: {},
   importingAudioByNote: {},
@@ -1479,6 +1536,8 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     ensureListener<AsrDownloadProgress>(
       "asr-model-download-progress",
       (payload) => {
+        const curPreset = get().asrDownloadingPreset;
+        if (curPreset && payload.preset !== curPreset) return;
         set({
           asrDownloadProgress: payload,
           asrDownloading: payload.stage === "downloading",
@@ -1489,6 +1548,22 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           void get().refreshAsrPresetsSnapshot();
           void get().refreshAsrModelStatus();
         }
+      },
+    );
+    ensureListener<ModelDownloadProgress>(
+      "model-download-progress",
+      (payload) => {
+        const curPreset = get().downloadingEmbed;
+        if (!curPreset || payload.preset !== curPreset) return;
+        set({ embedProgress: payload });
+      },
+    );
+    ensureListener<RerankerDownloadProgress>(
+      "reranker-download-progress",
+      (payload) => {
+        const curPreset = get().downloadingRerank;
+        if (!curPreset || payload.preset !== curPreset) return;
+        set({ rerankProgress: payload });
       },
     );
     ensureListener<RecordingLevelEvent>("recording-level", (payload) => {
@@ -4867,34 +4942,36 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   },
 
   openSettings(tab = "general") {
+    const resolvedTab: SettingsTabId = tab === "voice" ? "ai" : tab;
     set((s) => {
       const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
         view: s.view,
         lens: s.lens,
         settingsOpen: true,
-        settingsTab: tab,
+        settingsTab: resolvedTab,
         focusNoteId: null,
       });
       return {
         settingsOpen: true,
-        settingsInitialTab: tab,
+        settingsInitialTab: resolvedTab,
         ...(navPatch ?? {}),
       };
     });
   },
 
   setSettingsTab(tab) {
+    const resolvedTab: SettingsTabId = tab === "voice" ? "ai" : tab;
     set((s) => {
       const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
         view: s.view,
         lens: s.lens,
         settingsOpen: true,
-        settingsTab: tab,
+        settingsTab: resolvedTab,
         focusNoteId: null,
       });
       return {
         settingsOpen: true,
-        settingsInitialTab: tab,
+        settingsInitialTab: resolvedTab,
         ...(navPatch ?? {}),
       };
     });
@@ -5199,7 +5276,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         total_files: Math.max(1, presetMeta?.files.length ?? 3),
         downloaded_bytes: 0,
         total_bytes: estBytes,
-        percent: 2,
+        percent: 0,
         message: translate("settings.ai.connectingSource"),
       },
     });
@@ -5284,6 +5361,155 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       get().showNotice(err instanceof Error ? err.message : String(err));
       return null;
     }
+  },
+
+  setEmbedPresetsSnapshot(snapshot) {
+    set({ embedPresetsSnapshot: snapshot });
+  },
+
+  async refreshRerankerPresetsSnapshot() {
+    try {
+      const snapshot = await moteApi.listRerankerPresets();
+      set({ rerankerPresetsSnapshot: snapshot });
+      return snapshot;
+    } catch {
+      return null;
+    }
+  },
+
+  async downloadEmbedPreset(preset, opts) {
+    if (get().downloadingEmbed) return null;
+    set({
+      downloadingEmbed: preset,
+      embedProgress: {
+        preset,
+        model_id: preset,
+        stage: "downloading",
+        file_name: translate("settings.ai.connectingRepo"),
+        file_index: 0,
+        total_files: 1,
+        downloaded_bytes: 0,
+        total_bytes: 1,
+        percent: 0,
+        message: translate("settings.ai.connectingSource"),
+      },
+    });
+    try {
+      const endpoint = (get().config?.hf_endpoint ?? "").trim() || null;
+      const updated = await moteApi.downloadModel(preset, endpoint, {
+        force: opts?.force ?? false,
+      });
+      const latestCfg = await moteApi.getConfig().catch(() => null);
+      set((s) => ({
+        embedPresetsSnapshot: updated,
+        config: latestCfg ?? s.config,
+        downloadingEmbed: null,
+        embedProgress: null,
+      }));
+      get().showNotice(translate("settings.ai.embedDownloadedNotice"));
+      return updated;
+    } catch (err) {
+      set({
+        downloadingEmbed: null,
+        embedProgress: null,
+      });
+      get().showNotice(
+        err instanceof Error
+          ? err.message
+          : typeof err === "string"
+            ? err
+            : translate("settings.ai.embedDownloadFailed"),
+      );
+      return null;
+    }
+  },
+
+  async deleteEmbedPreset(preset) {
+    if (get().downloadingEmbed) return null;
+    try {
+      const updated = await moteApi.deleteModel(preset);
+      set({ embedPresetsSnapshot: updated });
+      get().showNotice(translate("settings.ai.cacheCleared"));
+      return updated;
+    } catch (err) {
+      get().showNotice(
+        translate("settings.ai.clearCacheFailed", {
+          msg: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return null;
+    }
+  },
+
+  async downloadRerankerPreset(preset, opts) {
+    if (get().downloadingRerank) return null;
+    set({
+      downloadingRerank: preset,
+      rerankProgress: {
+        preset,
+        model_id: preset,
+        stage: "downloading",
+        file_name: translate("settings.ai.connectingRepo"),
+        file_index: 0,
+        total_files: 1,
+        downloaded_bytes: 0,
+        total_bytes: 1,
+        percent: 0,
+        message: translate("settings.ai.connectingSource"),
+      },
+    });
+    try {
+      const endpoint = (get().config?.hf_endpoint ?? "").trim() || null;
+      const updated = await moteApi.downloadRerankerPreset(preset, {
+        hfEndpoint: endpoint,
+        force: opts?.force ?? false,
+      });
+      const latestCfg = await moteApi.getConfig().catch(() => null);
+      set((s) => ({
+        rerankerPresetsSnapshot: updated,
+        config: latestCfg ?? s.config,
+        downloadingRerank: null,
+        rerankProgress: null,
+      }));
+      get().showNotice(translate("settings.ai.rerankDownloadedNotice"));
+      return updated;
+    } catch (err) {
+      set({
+        downloadingRerank: null,
+        rerankProgress: null,
+      });
+      get().showNotice(
+        err instanceof Error
+          ? err.message
+          : typeof err === "string"
+            ? err
+            : translate("settings.ai.rerankDownloadFailed"),
+      );
+      return null;
+    }
+  },
+
+  async deleteRerankerPreset(preset) {
+    if (get().downloadingRerank) return null;
+    try {
+      const updated = await moteApi.deleteRerankerPreset(preset);
+      set({ rerankerPresetsSnapshot: updated });
+      get().showNotice(translate("settings.ai.rerankCacheCleared"));
+      return updated;
+    } catch (err) {
+      get().showNotice(
+        translate("settings.ai.clearCacheFailed", {
+          msg: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return null;
+    }
+  },
+
+  setAutoSetup(next) {
+    set((s) => ({
+      autoSetup: typeof next === "function" ? next(s.autoSetup) : next,
+    }));
   },
 
   async smokeTestAsrPreset(preset) {

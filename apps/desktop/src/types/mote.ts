@@ -278,6 +278,18 @@ export interface LlmConnectionTestResult {
   message: string;
 }
 
+export type ApiProfileRole = "llm" | "embedding" | "rerank" | "asr";
+
+export interface ApiProfile {
+  id: string;
+  role: ApiProfileRole;
+  name: string;
+  provider_id?: string | null;
+  base_url: string;
+  api_key?: string | null;
+  model: string;
+}
+
 export interface GlobalConfig {
   vault_path: string;
   trash_retention_days: number;
@@ -316,6 +328,11 @@ export interface GlobalConfig {
   document_writing_style?: WritingStyle;
   auto_check_updates?: boolean;
   ignored_update_version?: string | null;
+  api_profiles?: ApiProfile[];
+  active_llm_profile_id?: string | null;
+  active_embedding_profile_id?: string | null;
+  active_rerank_profile_id?: string | null;
+  active_asr_profile_id?: string | null;
 }
 
 export interface AppStateDto {

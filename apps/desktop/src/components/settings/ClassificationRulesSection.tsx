@@ -1,11 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import {
-  ChevronDown,
-  ChevronRight,
-  Plus,
-  Shield,
-  Trash2,
-} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Plus, Shield, Trash2 } from "lucide-react";
 import { useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 import { isImeComposing } from "@/lib/ime";
@@ -16,86 +10,20 @@ import type {
   KeywordRuleMode,
 } from "@/types/mote";
 import {
+  DisclosureRow,
+  SegmentedControl,
   SettingListCard,
+  SettingRow,
   SettingsSection,
+  ToggleSwitch,
+  useFieldBlurCancel,
   type CommitConfigPatch,
 } from "./SettingsShared";
-import {
-  ClassificationHowItWorksStage,
-  RuleToggleVisual,
-  type RuleToggleVisualKind,
-} from "./ClassificationRuleVisuals";
-
-function VisualSettingRow({
-  visualKind,
-  visualActive,
-  label,
-  hint,
-  children,
-  stackOnSmall = false,
-}: {
-  visualKind: RuleToggleVisualKind;
-  visualActive: boolean;
-  label: string;
-  hint?: string;
-  children: ReactNode;
-  stackOnSmall?: boolean;
-}) {
-  return (
-    <div
-      className={`flex gap-3.5 px-4 py-3 ${
-        stackOnSmall
-          ? "flex-col sm:flex-row sm:items-center sm:justify-between"
-          : "items-center justify-between"
-      }`}
-    >
-      <div className="flex min-w-0 flex-1 items-center gap-3 pr-2">
-        <RuleToggleVisual kind={visualKind} active={visualActive} />
-        <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-medium text-[var(--mote-text)]">
-            {label}
-          </div>
-          {hint && (
-            <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
-              {hint}
-            </p>
-          )}
-        </div>
-      </div>
-      <div className="shrink-0">{children}</div>
-    </div>
-  );
-}
+import { ClassificationHowItWorksStage } from "./ClassificationRuleVisuals";
 
 interface ClassificationRulesSectionProps {
   config: GlobalConfig;
   commitPatch: CommitConfigPatch;
-}
-
-function ToggleSwitch({
-  checked,
-  onChange,
-}: {
-  checked: boolean;
-  onChange: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      onClick={onChange}
-      className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-        checked ? "bg-[var(--mote-accent)]" : "bg-[var(--mote-border-strong)]"
-      }`}
-    >
-      <span
-        className={`block h-4 w-4 rounded-full bg-white shadow-xs transition-transform duration-150 ${
-          checked ? "translate-x-[18px]" : "translate-x-[2px]"
-        }`}
-      />
-    </button>
-  );
 }
 
 export function ClassificationRulesSection({
@@ -103,6 +31,7 @@ export function ClassificationRulesSection({
   commitPatch,
 }: ClassificationRulesSectionProps) {
   const { t } = useI18n();
+  const { cancelAndBlur, handleBlur } = useFieldBlurCancel();
   const taxonomy = useMoteStore((s) => s.taxonomy);
   const refreshAll = useMoteStore((s) => s.refreshAll);
   const showNotice = useMoteStore((s) => s.showNotice);
@@ -113,6 +42,9 @@ export function ClassificationRulesSection({
   });
   const [loadingRules, setLoadingRules] = useState(true);
   const [savingRules, setSavingRules] = useState(false);
+
+  const [howItWorksOpen, setHowItWorksOpen] = useState(false);
+  const [fineRulesOpen, setFineRulesOpen] = useState(false);
 
   const [selectedStream, setSelectedStream] = useState("");
   const [descDraft, setDescDraft] = useState("");
@@ -125,7 +57,6 @@ export function ClassificationRulesSection({
   const [kwMode, setKwMode] = useState<KeywordRuleMode>("include");
   const [kwTopic, setKwTopic] = useState("");
 
-  const [showAdvancedPrompt, setShowAdvancedPrompt] = useState(false);
   const [customPrompt, setCustomPrompt] = useState(
     config.custom_classification_prompt ?? "",
   );
@@ -202,18 +133,24 @@ export function ClassificationRulesSection({
     }
   };
 
-  const handleSaveDesc = async () => {
+  // 自动保存瀑布流说明（与全站失焦/回车自动保存心智一致，无显式保存按钮）
+  const commitDesc = async () => {
     if (savingRules) return;
     const topic = selectedStream.trim();
     if (!topic) return;
-    const nextDescs = { ...rules.stream_descriptions };
     const cleanDesc = descDraft.trim();
+    const prevDesc = (rules.stream_descriptions[topic] ?? "").trim();
+    descDirtyRef.current = false;
+    if (cleanDesc === prevDesc) {
+      setDescDraft(prevDesc);
+      return;
+    }
+    const nextDescs = { ...rules.stream_descriptions };
     if (cleanDesc) {
       nextDescs[topic] = cleanDesc;
     } else {
       delete nextDescs[topic];
     }
-    descDirtyRef.current = false;
     await persistRules({ ...rules, stream_descriptions: nextDescs });
   };
 
@@ -296,20 +233,18 @@ export function ClassificationRulesSection({
     await commitPatch({ custom_classification_prompt: next });
   };
 
-  const shortMode = config.short_note_fallback_mode ?? "quick_notes";
+  const shortMode: "quick_notes" | "uncategorized" =
+    config.short_note_fallback_mode === "uncategorized"
+      ? "uncategorized"
+      : "quick_notes";
   const descEntries = Object.entries(rules.stream_descriptions);
 
   return (
     <SettingsSection title={t("rules.sectionTitle")}>
       <div className="space-y-4">
-        {/* 1. 工作原理互动小剧场（替代大段说明文字） */}
-        <ClassificationHowItWorksStage />
-
-        {/* 2. 核心行为开关（左侧实时微动画联动当前开/关状态） */}
+        {/* 1. 5 个核心归类行为开关（纯文字标准 SettingRow，回归极简列表风格） */}
         <SettingListCard>
-          <VisualSettingRow
-            visualKind="allowModifyManual"
-            visualActive={Boolean(config.audit_allow_modify_manual)}
+          <SettingRow
             label={t("rules.allowModifyManualTitle")}
             hint={
               config.audit_allow_modify_manual
@@ -325,11 +260,9 @@ export function ClassificationRulesSection({
                 })
               }
             />
-          </VisualSettingRow>
+          </SettingRow>
 
-          <VisualSettingRow
-            visualKind="treatImportedAsManual"
-            visualActive={Boolean(config.audit_treat_imported_as_manual)}
+          <SettingRow
             label={t("rules.treatImportedAsManualTitle")}
             hint={
               config.audit_treat_imported_as_manual
@@ -346,11 +279,9 @@ export function ClassificationRulesSection({
                 })
               }
             />
-          </VisualSettingRow>
+          </SettingRow>
 
-          <VisualSettingRow
-            visualKind="autoCreateStream"
-            visualActive={config.auto_create_stream_enabled ?? true}
+          <SettingRow
             label={t("rules.autoCreateStreamTitle")}
             hint={
               config.auto_create_stream_enabled ?? true
@@ -368,11 +299,9 @@ export function ClassificationRulesSection({
                 })
               }
             />
-          </VisualSettingRow>
+          </SettingRow>
 
-          <VisualSettingRow
-            visualKind="splitMixed"
-            visualActive={config.audit_split_mixed_streams ?? true}
+          <SettingRow
             label={t("rules.splitMixedTitle")}
             hint={
               config.audit_split_mixed_streams ?? true
@@ -390,11 +319,9 @@ export function ClassificationRulesSection({
                 })
               }
             />
-          </VisualSettingRow>
+          </SettingRow>
 
-          <VisualSettingRow
-            visualKind="shortFallback"
-            visualActive={shortMode !== "uncategorized"}
+          <SettingRow
             label={t("rules.shortFallbackTitle")}
             hint={
               shortMode !== "uncategorized"
@@ -403,263 +330,279 @@ export function ClassificationRulesSection({
             }
             stackOnSmall
           >
-            <div className="inline-flex rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] p-0.5 text-[11.5px]">
-              <button
-                type="button"
-                onClick={() =>
-                  void commitPatch({ short_note_fallback_mode: "quick_notes" })
-                }
-                className={`rounded-md px-2.5 py-1 transition-colors ${
-                  shortMode !== "uncategorized"
-                    ? "bg-[var(--mote-accent)] font-medium text-white"
-                    : "text-[var(--mote-text-secondary)] hover:text-[var(--mote-text)]"
-                }`}
-              >
-                {t("rules.shortFallbackQuickNotes")}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  void commitPatch({ short_note_fallback_mode: "uncategorized" })
-                }
-                className={`rounded-md px-2.5 py-1 transition-colors ${
-                  shortMode === "uncategorized"
-                    ? "bg-[var(--mote-accent)] font-medium text-white"
-                    : "text-[var(--mote-text-secondary)] hover:text-[var(--mote-text)]"
-                }`}
-              >
-                {t("rules.shortFallbackUncategorized")}
-              </button>
-            </div>
-          </VisualSettingRow>
+            <SegmentedControl<"quick_notes" | "uncategorized">
+              value={shortMode}
+              size="sm"
+              onChange={(val) =>
+                void commitPatch({ short_note_fallback_mode: val })
+              }
+              options={[
+                {
+                  id: "quick_notes",
+                  label: t("rules.shortFallbackQuickNotes"),
+                },
+                {
+                  id: "uncategorized",
+                  label: t("rules.shortFallbackUncategorized"),
+                },
+              ]}
+            />
+          </SettingRow>
         </SettingListCard>
 
-        {/* 3. 瀑布流说明 & 按流标记手动来源 */}
+        {/* 2. 可展开说明（互动小剧场） + 可展开高级精细规则 */}
         <SettingListCard>
-          <div className="space-y-3 px-4 py-3.5">
-            <div>
-              <div className="text-[13px] font-medium text-[var(--mote-text)]">
-                {t("rules.streamDescTitle")}
-              </div>
-              <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
-                {t("rules.streamDescHint")}
-              </p>
-            </div>
+          <DisclosureRow
+            title={t("rules.howItWorksTitle")}
+            summary={t("rules.howItWorksSummary")}
+            open={howItWorksOpen}
+            onToggle={() => setHowItWorksOpen((v) => !v)}
+          >
+            <ClassificationHowItWorksStage />
+          </DisclosureRow>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={selectedStream}
-                onChange={(e) => handleSelectStream(e.target.value)}
-                disabled={loadingRules || allStreamNames.length === 0}
-                className="min-w-[160px] flex-1 rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              >
-                {allStreamNames.length === 0 ? (
-                  <option value="">{t("rules.selectStreamPlaceholder")}</option>
-                ) : (
-                  allStreamNames.map((name) => (
-                    <option key={name} value={name}>
-                      #{name}
-                    </option>
-                  ))
-                )}
-              </select>
-
-              <button
-                type="button"
-                disabled={!selectedStream || markingManual}
-                onClick={() => void handleMarkStreamManual()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--mote-border-strong)] px-2.5 py-1.5 text-[11.5px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:opacity-50"
-              >
-                <Shield className="h-3.5 w-3.5 text-[var(--mote-accent)]" />
-                <span>{t("rules.markAsManual")}</span>
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                value={descDraft}
-                onChange={(e) => {
-                  descDirtyRef.current = true;
-                  setDescDraft(e.target.value);
-                }}
-                placeholder={t("rules.streamDescPlaceholder")}
-                disabled={!selectedStream}
-                onKeyDown={(e) => {
-                  if (isImeComposing(e)) return;
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void handleSaveDesc();
-                  }
-                }}
-                className="min-w-0 flex-1 rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-3 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              />
-              <button
-                type="button"
-                disabled={!selectedStream || savingRules}
-                onClick={() => void handleSaveDesc()}
-                className="shrink-0 rounded-lg bg-[var(--mote-accent)] px-3 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-              >
-                {t("rules.saveDesc")}
-              </button>
-            </div>
-
-            {descEntries.length > 0 && (
-              <div className="space-y-1.5 pt-1">
-                {descEntries.map(([topic, desc]) => (
-                  <div
-                    key={topic}
-                    className="flex items-start justify-between gap-2 rounded-lg border border-[var(--mote-border)] bg-[var(--mote-paper)]/50 px-2.5 py-1.5 text-[11.5px]"
-                  >
-                    <div className="min-w-0">
-                      <span className="font-medium text-[var(--mote-accent)]">
-                        #{topic}
-                      </span>
-                      <span className="ml-2 text-[var(--mote-text-secondary)]">
-                        {desc}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={savingRules}
-                      title={t("common.delete")}
-                      aria-label={`${t("common.delete")} #${topic}`}
-                      onClick={() => void handleRemoveDesc(topic)}
-                      className="shrink-0 rounded p-0.5 text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-rose-500 disabled:opacity-45"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
+          <DisclosureRow
+            title={t("rules.fineRulesTitle")}
+            summary={t("rules.fineRulesSummary")}
+            open={fineRulesOpen}
+            onToggle={() => setFineRulesOpen((v) => !v)}
+          >
+            <div className="space-y-5">
+              {/* 瀑布流说明 & 按流标记手动来源（失焦/回车自动保存，无显式保存按钮） */}
+              <div className="space-y-2.5">
+                <div>
+                  <div className="text-[12.5px] font-medium text-[var(--mote-text)]">
+                    {t("rules.streamDescTitle")}
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
+                    {t("rules.streamDescHint")}
+                  </p>
+                </div>
 
-          {/* 4. 确定性关键词规则 */}
-          <div className="space-y-3 px-4 py-3.5">
-            <div>
-              <div className="text-[13px] font-medium text-[var(--mote-text)]">
-                {t("rules.keywordRulesTitle")}
-              </div>
-              <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
-                {t("rules.keywordRulesHint")}
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <input
-                type="text"
-                value={kwInput}
-                onChange={(e) => setKwInput(e.target.value)}
-                placeholder={t("rules.keywordPlaceholder")}
-                className="min-w-[130px] flex-1 rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              />
-              <select
-                value={kwMode}
-                onChange={(e) => setKwMode(e.target.value as KeywordRuleMode)}
-                className="rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              >
-                <option value="include">{t("rules.modeInclude")}</option>
-                <option value="exclude">{t("rules.modeExclude")}</option>
-              </select>
-              <input
-                type="text"
-                list="mote-rule-stream-suggestions"
-                value={kwTopic}
-                onChange={(e) => setKwTopic(e.target.value)}
-                placeholder={t("rules.topicPlaceholder")}
-                onKeyDown={(e) => {
-                  if (isImeComposing(e)) return;
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void handleAddKeywordRule();
-                  }
-                }}
-                className="min-w-[130px] flex-1 rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              />
-              <datalist id="mote-rule-stream-suggestions">
-                {allStreamNames.map((n) => (
-                  <option key={n} value={n} />
-                ))}
-              </datalist>
-              <button
-                type="button"
-                disabled={!kwInput.trim() || !kwTopic.trim() || savingRules}
-                onClick={() => void handleAddKeywordRule()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--mote-accent)] px-2.5 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>{t("rules.addRule")}</span>
-              </button>
-            </div>
-
-            {rules.keyword_rules.length > 0 && (
-              <div className="space-y-1.5 pt-1">
-                {rules.keyword_rules.map((r) => (
-                  <div
-                    key={r.id}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-[var(--mote-border)] bg-[var(--mote-paper)]/50 px-2.5 py-1.5 text-[11.5px]"
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={selectedStream}
+                    onChange={(e) => handleSelectStream(e.target.value)}
+                    disabled={loadingRules || allStreamNames.length === 0}
+                    className="min-w-[160px] flex-1 rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
                   >
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="rounded bg-[var(--mote-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--mote-text)]">
-                        {r.keyword}
-                      </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
-                          r.mode === "include"
-                            ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                            : "bg-rose-500/10 text-rose-700 dark:text-rose-300"
-                        }`}
+                    {allStreamNames.length === 0 ? (
+                      <option value="">
+                        {t("rules.selectStreamPlaceholder")}
+                      </option>
+                    ) : (
+                      allStreamNames.map((name) => (
+                        <option key={name} value={name}>
+                          #{name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+
+                  <button
+                    type="button"
+                    disabled={!selectedStream || markingManual}
+                    onClick={() => void handleMarkStreamManual()}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[11.5px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:opacity-50"
+                  >
+                    <Shield className="h-3.5 w-3.5 text-[var(--mote-accent)]" />
+                    <span>{t("rules.markAsManual")}</span>
+                  </button>
+                </div>
+
+                <input
+                  type="text"
+                  value={descDraft}
+                  onChange={(e) => {
+                    descDirtyRef.current = true;
+                    setDescDraft(e.target.value);
+                  }}
+                  onBlur={() =>
+                    handleBlur("descDraft", () => void commitDesc())
+                  }
+                  placeholder={t("rules.streamDescPlaceholder")}
+                  disabled={!selectedStream || savingRules}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      e.currentTarget.blur();
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelAndBlur("descDraft", e.currentTarget, () => {
+                        descDirtyRef.current = false;
+                        setDescDraft(
+                          rules.stream_descriptions[selectedStream] ?? "",
+                        );
+                      });
+                    }
+                  }}
+                  className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-3 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                />
+
+                {descEntries.length > 0 && (
+                  <div className="space-y-1.5 pt-0.5">
+                    {descEntries.map(([topic, desc]) => (
+                      <div
+                        key={topic}
+                        className="flex items-start justify-between gap-2 rounded-lg border border-[var(--mote-border)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[11.5px]"
                       >
-                        {r.mode === "include"
-                          ? t("rules.modeInclude")
-                          : t("rules.modeExclude")}
-                      </span>
-                      <span className="font-medium text-[var(--mote-accent)]">
-                        #{r.topic}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={savingRules}
-                      title={t("common.delete")}
-                      aria-label={`${t("common.delete")} ${r.keyword}`}
-                      onClick={() => void handleDeleteKeywordRule(r.id)}
-                      className="shrink-0 rounded p-0.5 text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-rose-500 disabled:opacity-45"
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
+                        <div className="min-w-0">
+                          <span className="font-medium text-[var(--mote-accent)]">
+                            #{topic}
+                          </span>
+                          <span className="ml-2 text-[var(--mote-text-secondary)]">
+                            {desc}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={savingRules}
+                          title={t("common.delete")}
+                          aria-label={`${t("common.delete")} #${topic}`}
+                          onClick={() => void handleRemoveDesc(topic)}
+                          className="shrink-0 rounded p-0.5 text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-rose-500 disabled:opacity-45"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
                   </div>
-                ))}
+                )}
               </div>
-            )}
-          </div>
 
-          {/* 5. 高级自定义偏好指令（折叠区） */}
-          <div className="px-4 py-3">
-            <button
-              type="button"
-              onClick={() => setShowAdvancedPrompt((v) => !v)}
-              className="flex w-full items-center justify-between text-left text-[12px] font-medium text-[var(--mote-text-secondary)] hover:text-[var(--mote-text)]"
-            >
-              <span>{t("rules.advancedPromptTitle")}</span>
-              {showAdvancedPrompt ? (
-                <ChevronDown className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronRight className="h-3.5 w-3.5" />
-              )}
-            </button>
-            {showAdvancedPrompt && (
-              <textarea
-                rows={3}
-                value={customPrompt}
-                onChange={(e) => setCustomPrompt(e.target.value)}
-                onBlur={() => void commitCustomPrompt()}
-                placeholder={t("rules.advancedPromptPlaceholder")}
-                className="mt-2 w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-3 py-2 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              />
-            )}
-          </div>
+              {/* 确定性关键词规则 */}
+              <div className="space-y-2.5 border-t border-[var(--mote-border)] pt-4">
+                <div>
+                  <div className="text-[12.5px] font-medium text-[var(--mote-text)]">
+                    {t("rules.keywordRulesTitle")}
+                  </div>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
+                    {t("rules.keywordRulesHint")}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={kwInput}
+                    onChange={(e) => setKwInput(e.target.value)}
+                    placeholder={t("rules.keywordPlaceholder")}
+                    className="min-w-[130px] flex-1 rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                  />
+                  <select
+                    value={kwMode}
+                    onChange={(e) =>
+                      setKwMode(e.target.value as KeywordRuleMode)
+                    }
+                    className="rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                  >
+                    <option value="include">{t("rules.modeInclude")}</option>
+                    <option value="exclude">{t("rules.modeExclude")}</option>
+                  </select>
+                  <input
+                    type="text"
+                    list="mote-rule-stream-suggestions"
+                    value={kwTopic}
+                    onChange={(e) => setKwTopic(e.target.value)}
+                    placeholder={t("rules.topicPlaceholder")}
+                    onKeyDown={(e) => {
+                      if (isImeComposing(e)) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleAddKeywordRule();
+                      }
+                    }}
+                    className="min-w-[130px] flex-1 rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                  />
+                  <datalist id="mote-rule-stream-suggestions">
+                    {allStreamNames.map((n) => (
+                      <option key={n} value={n} />
+                    ))}
+                  </datalist>
+                  <button
+                    type="button"
+                    disabled={!kwInput.trim() || !kwTopic.trim() || savingRules}
+                    onClick={() => void handleAddKeywordRule()}
+                    title={t("rules.addRule")}
+                    aria-label={t("rules.addRule")}
+                    className="inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-lg bg-[var(--mote-accent)] text-white transition-opacity hover:opacity-90 disabled:opacity-45"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {rules.keyword_rules.length > 0 && (
+                  <div className="space-y-1.5 pt-0.5">
+                    {rules.keyword_rules.map((r) => (
+                      <div
+                        key={r.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-[var(--mote-border)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[11.5px]"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="rounded bg-[var(--mote-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--mote-text)]">
+                            {r.keyword}
+                          </span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10.5px] font-medium ${
+                              r.mode === "include"
+                                ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                : "bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                            }`}
+                          >
+                            {r.mode === "include"
+                              ? t("rules.modeInclude")
+                              : t("rules.modeExclude")}
+                          </span>
+                          <span className="font-medium text-[var(--mote-accent)]">
+                            #{r.topic}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={savingRules}
+                          title={t("common.delete")}
+                          aria-label={`${t("common.delete")} ${r.keyword}`}
+                          onClick={() => void handleDeleteKeywordRule(r.id)}
+                          className="shrink-0 rounded p-0.5 text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-rose-500 disabled:opacity-45"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 高级自定义偏好指令 */}
+              <div className="space-y-2 border-t border-[var(--mote-border)] pt-4">
+                <div className="text-[12.5px] font-medium text-[var(--mote-text)]">
+                  {t("rules.advancedPromptTitle")}
+                </div>
+                <textarea
+                  rows={3}
+                  value={customPrompt}
+                  onChange={(e) => setCustomPrompt(e.target.value)}
+                  onBlur={() =>
+                    handleBlur("customPrompt", () => void commitCustomPrompt())
+                  }
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelAndBlur("customPrompt", e.currentTarget, () =>
+                        setCustomPrompt(
+                          config.custom_classification_prompt ?? "",
+                        ),
+                      );
+                    }
+                  }}
+                  placeholder={t("rules.advancedPromptPlaceholder")}
+                  className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-3 py-2 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                />
+              </div>
+            </div>
+          </DisclosureRow>
         </SettingListCard>
       </div>
     </SettingsSection>

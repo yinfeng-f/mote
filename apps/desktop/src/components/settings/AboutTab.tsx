@@ -18,6 +18,7 @@ import {
   SettingListCard,
   SettingRow,
   SettingsSection,
+  ToggleSwitch,
   type CommitConfigPatch,
 } from "./SettingsShared";
 
@@ -427,25 +428,12 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
             label={t("settings.about.autoCheckLabel")}
             hint={t("settings.about.autoCheckHint")}
           >
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoCheckEnabled}
-              onClick={() =>
+            <ToggleSwitch
+              checked={autoCheckEnabled}
+              onChange={() =>
                 void commitPatch({ auto_check_updates: !autoCheckEnabled })
               }
-              className={`relative h-5 w-9 shrink-0 rounded-full transition-colors ${
-                autoCheckEnabled
-                  ? "bg-[var(--mote-accent)]"
-                  : "bg-[var(--mote-border-strong)]"
-              }`}
-            >
-              <span
-                className={`block h-4 w-4 rounded-full bg-white shadow-xs transition-transform duration-150 ${
-                  autoCheckEnabled ? "translate-x-[18px]" : "translate-x-[2px]"
-                }`}
-              />
-            </button>
+            />
           </SettingRow>
 
           <SettingRow

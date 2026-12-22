@@ -2476,6 +2476,20 @@ export const mockApi = {
 
   async closeNoteHistorySession(_noteId: string): Promise<void> {},
 
+  async testEmbeddingConnection(params: {
+    baseUrl: string;
+    apiKey?: string | null;
+    model: string;
+  }): Promise<LlmConnectionTestResult> {
+    return {
+      ok: true,
+      latency_ms: 46,
+      model: params.model,
+      endpoint: params.baseUrl,
+      message: "1024 dims · 46ms",
+    };
+  },
+
   async testLlmConnection(params: {
     baseUrl: string;
     apiKey?: string | null;

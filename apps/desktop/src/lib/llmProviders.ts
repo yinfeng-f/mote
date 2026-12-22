@@ -207,7 +207,7 @@ export const LLM_PROVIDER_PRESETS: LlmProviderPreset[] = [
     baseUrl: "",
     defaultModel: "",
     models: [],
-    requiresApiKey: true,
+    requiresApiKey: false,
     baseUrlPlaceholder: "https://your-gateway.example.com/v1",
     modelPlaceholder: "输入模型 ID",
     apiKeyPlaceholder: "API Key（无鉴权可留空）",

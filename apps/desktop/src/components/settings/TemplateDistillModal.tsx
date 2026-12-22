@@ -38,19 +38,22 @@ const ALLOWED_SAMPLE_EXTS = new Set([".docx", ".pdf", ".md", ".markdown", ".txt"
 const BINARY_SAMPLE_MAX_BYTES = 15 * 1024 * 1024;
 const TEXT_SAMPLE_MAX_BYTES = 5 * 1024 * 1024;
 
-function validateSampleFile(file: File): string | null {
+function validateSampleFile(
+  file: File,
+  t: (key: "settings.distill.unsupportedExt" | "settings.distill.binaryTooLarge" | "settings.distill.textTooLarge") => string,
+): string | null {
   const lower = file.name.toLowerCase();
   const dotIdx = lower.lastIndexOf(".");
   const ext = dotIdx >= 0 ? lower.slice(dotIdx) : "";
   if (!ALLOWED_SAMPLE_EXTS.has(ext)) {
-    return "不支持该文件格式，请上传 .docx、.pdf、.md、.markdown 或 .txt 文件";
+    return t("settings.distill.unsupportedExt");
   }
   const isBinaryDoc = ext === ".docx" || ext === ".pdf";
   const maxBytes = isBinaryDoc ? BINARY_SAMPLE_MAX_BYTES : TEXT_SAMPLE_MAX_BYTES;
   if (file.size > maxBytes) {
     return isBinaryDoc
-      ? "Word / PDF 样例文件大小不能超过 15 MB"
-      : "Markdown / 纯文本样例文件大小不能超过 5 MB";
+      ? t("settings.distill.binaryTooLarge")
+      : t("settings.distill.textTooLarge");
   }
   return null;
 }
@@ -128,7 +131,7 @@ export function TemplateDistillModal({
 
   const handleFileSelected = async (file: File) => {
     if (parsingFile) return;
-    const validationErr = validateSampleFile(file);
+    const validationErr = validateSampleFile(file, t);
     if (validationErr) {
       showNotice(validationErr);
       if (fileInputRef.current) {
@@ -216,11 +219,11 @@ export function TemplateDistillModal({
       return;
     }
     if (!outputStructure) {
-      showNotice("请填写输出结构骨架（Markdown）");
+      showNotice(t("settings.voice.templateStructureRequired"));
       return;
     }
     if (!systemPrompt) {
-      showNotice("请填写 System Prompt（角色设定与提炼要求）");
+      showNotice(t("settings.voice.templatePromptRequired"));
       return;
     }
     setSaving(true);

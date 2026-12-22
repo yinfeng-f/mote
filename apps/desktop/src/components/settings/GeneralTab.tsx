@@ -4,9 +4,11 @@ import { useI18n, type LanguagePreference } from "@/i18n";
 import { isImeComposing } from "@/lib/ime";
 import type { GlobalConfig, ThemePreference } from "@/types/mote";
 import {
+  SegmentedControl,
   SettingListCard,
   SettingRow,
   SettingsSection,
+  useFieldBlurCancel,
   type CommitConfigPatch,
 } from "./SettingsShared";
 
@@ -17,6 +19,7 @@ interface GeneralTabProps {
 
 export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
   const { t, language, setLanguage } = useI18n();
+  const { cancelAndBlur, handleBlur } = useFieldBlurCancel();
 
   const [quickCapture, setQuickCapture] = useState(
     config.quick_capture_shortcut ?? "Alt+Space",
@@ -84,31 +87,15 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
             hint={t("settings.general.themeHint")}
             stackOnSmall
           >
-            <div className="inline-flex rounded-lg bg-[var(--mote-hover)]/80 p-0.5">
-              {(
-                [
-                  { id: "system", label: t("theme.followSystem") },
-                  { id: "light", label: t("theme.light") },
-                  { id: "dark", label: t("theme.dark") },
-                ] as Array<{ id: ThemePreference; label: string }>
-              ).map((opt) => {
-                const active = (config.theme ?? "system") === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => void commitPatch({ theme: opt.id })}
-                    className={`rounded-md px-3 py-1 text-[12px] transition-colors ${
-                      active
-                        ? "bg-[var(--mote-surface-elevated)] font-medium text-[var(--mote-text)] shadow-xs"
-                        : "text-[var(--mote-text-secondary)] hover:text-[var(--mote-text)]"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl<ThemePreference>
+              value={config.theme ?? "system"}
+              onChange={(val) => void commitPatch({ theme: val })}
+              options={[
+                { id: "system", label: t("theme.followSystem") },
+                { id: "light", label: t("theme.light") },
+                { id: "dark", label: t("theme.dark") },
+              ]}
+            />
           </SettingRow>
 
           <SettingRow
@@ -116,31 +103,15 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
             hint={t("settings.general.languageHint")}
             stackOnSmall
           >
-            <div className="inline-flex rounded-lg bg-[var(--mote-hover)]/80 p-0.5">
-              {(
-                [
-                  { id: "system", label: t("lang.system") },
-                  { id: "zh", label: t("lang.zh") },
-                  { id: "en", label: t("lang.en") },
-                ] as Array<{ id: LanguagePreference; label: string }>
-              ).map((opt) => {
-                const active = language === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setLanguage(opt.id)}
-                    className={`rounded-md px-3 py-1 text-[12px] transition-colors ${
-                      active
-                        ? "bg-[var(--mote-surface-elevated)] font-medium text-[var(--mote-text)] shadow-xs"
-                        : "text-[var(--mote-text-secondary)] hover:text-[var(--mote-text)]"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
+            <SegmentedControl<LanguagePreference>
+              value={language}
+              onChange={setLanguage}
+              options={[
+                { id: "system", label: t("lang.system") },
+                { id: "zh", label: t("lang.zh") },
+                { id: "en", label: t("lang.en") },
+              ]}
+            />
           </SettingRow>
 
           <SettingRow
@@ -149,25 +120,15 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
             stackOnSmall
           >
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-lg bg-[var(--mote-hover)]/80 p-0.5">
-                {[5, 8, 12].map((preset) => {
-                  const active = effectiveStreamLimit === preset;
-                  return (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => void commitStreamLimit(preset)}
-                      className={`min-w-[36px] rounded-md px-2.5 py-1 text-[12px] tabular-nums transition-colors ${
-                        active
-                          ? "bg-[var(--mote-surface-elevated)] font-medium text-[var(--mote-text)] shadow-xs"
-                          : "text-[var(--mote-text-secondary)] hover:text-[var(--mote-text)]"
-                      }`}
-                    >
-                      {preset}
-                    </button>
-                  );
-                })}
-              </div>
+              <SegmentedControl<number>
+                value={effectiveStreamLimit}
+                onChange={(preset) => void commitStreamLimit(preset)}
+                options={[
+                  { id: 5, label: "5" },
+                  { id: 8, label: "8" },
+                  { id: 12, label: "12" },
+                ]}
+              />
               <div className="relative w-[88px]">
                 <input
                   type="number"
@@ -177,14 +138,20 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
                   placeholder={t("settings.general.sidebarStreamsCustom")}
                   value={streamLimitDraft}
                   onChange={(e) => setStreamLimitDraft(e.target.value)}
-                  onBlur={() => void commitStreamLimit(streamLimitDraft)}
+                  onBlur={() =>
+                    handleBlur("streamLimit", () =>
+                      void commitStreamLimit(streamLimitDraft),
+                    )
+                  }
                   onKeyDown={(e) => {
                     if (isImeComposing(e)) return;
                     if (e.key === "Enter") {
                       e.currentTarget.blur();
                     } else if (e.key === "Escape") {
-                      setStreamLimitDraft(String(effectiveStreamLimit));
-                      e.currentTarget.blur();
+                      e.preventDefault();
+                      cancelAndBlur("streamLimit", e.currentTarget, () =>
+                        setStreamLimitDraft(String(effectiveStreamLimit)),
+                      );
                     }
                   }}
                   className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1 pl-2.5 pr-7 text-right text-[12px] tabular-nums text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
@@ -209,14 +176,18 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
               type="text"
               value={quickCapture}
               onChange={(e) => setQuickCapture(e.target.value)}
-              onBlur={() => void commitQuickCapture()}
+              onBlur={() =>
+                handleBlur("quickCapture", () => void commitQuickCapture())
+              }
               onKeyDown={(e) => {
                 if (isImeComposing(e)) return;
                 if (e.key === "Enter") {
                   e.currentTarget.blur();
                 } else if (e.key === "Escape") {
-                  setQuickCapture(config.quick_capture_shortcut ?? "Alt+Space");
-                  e.currentTarget.blur();
+                  e.preventDefault();
+                  cancelAndBlur("quickCapture", e.currentTarget, () =>
+                    setQuickCapture(config.quick_capture_shortcut ?? "Alt+Space"),
+                  );
                 }
               }}
               placeholder="Alt+Space"
@@ -233,14 +204,18 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
               type="text"
               value={quickSearch}
               onChange={(e) => setQuickSearch(e.target.value)}
-              onBlur={() => void commitQuickSearch()}
+              onBlur={() =>
+                handleBlur("quickSearch", () => void commitQuickSearch())
+              }
               onKeyDown={(e) => {
                 if (isImeComposing(e)) return;
                 if (e.key === "Enter") {
                   e.currentTarget.blur();
                 } else if (e.key === "Escape") {
-                  setQuickSearch(config.quick_search_shortcut ?? "");
-                  e.currentTarget.blur();
+                  e.preventDefault();
+                  cancelAndBlur("quickSearch", e.currentTarget, () =>
+                    setQuickSearch(config.quick_search_shortcut ?? ""),
+                  );
                 }
               }}
               placeholder={t("settings.shortcuts.quickSearchPlaceholder")}
