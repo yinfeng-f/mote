@@ -358,6 +358,7 @@ pub fn run() {
             commands::download_reranker_preset,
             commands::delete_reranker_preset,
             commands::test_reranker_connection,
+            commands::test_embedding_connection,
             commands::test_llm_connection,
             commands::fetch_llm_models,
             commands::hide_quick_capture,

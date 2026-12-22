@@ -23,6 +23,28 @@ impl Default for ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ApiProfileRole {
+    Llm,
+    Embedding,
+    Rerank,
+    Asr,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiProfile {
+    pub id: String,
+    pub role: ApiProfileRole,
+    pub name: String,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GlobalConfig {
     pub vault_path: PathBuf,
@@ -130,6 +152,21 @@ pub struct GlobalConfig {
     /// 用户主动忽略提醒的更新版本号（如 "0.2.0"）
     #[serde(default)]
     pub ignored_update_version: Option<String>,
+    /// 当前激活的 LLM API Profile ID（解决同 URL+同 Model 多 Key 冲突）
+    #[serde(default)]
+    pub active_llm_profile_id: Option<String>,
+    /// 当前激活的 Embedding API Profile ID
+    #[serde(default)]
+    pub active_embedding_profile_id: Option<String>,
+    /// 当前激活的 Rerank API Profile ID
+    #[serde(default)]
+    pub active_rerank_profile_id: Option<String>,
+    /// 当前激活的 ASR API Profile ID
+    #[serde(default)]
+    pub active_asr_profile_id: Option<String>,
+    /// 多 API 接口配置池（按用途分类：llm | embedding | rerank | asr），同步映射至各槽位生效字段
+    #[serde(default)]
+    pub api_profiles: Vec<ApiProfile>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
@@ -381,6 +418,11 @@ impl Default for GlobalConfig {
             document_writing_style: default_writing_style(),
             auto_check_updates: default_auto_check_updates(),
             ignored_update_version: None,
+            active_llm_profile_id: None,
+            active_embedding_profile_id: None,
+            active_rerank_profile_id: None,
+            active_asr_profile_id: None,
+            api_profiles: Vec::new(),
         }
     }
 }
@@ -471,6 +513,9 @@ impl GlobalConfig {
         copy.embedding_api_key = copy.embedding_api_key.as_deref().map(mask_secret);
         copy.reranker_api_key = copy.reranker_api_key.as_deref().map(mask_secret);
         copy.asr_api_key = copy.asr_api_key.as_deref().map(mask_secret);
+        for profile in &mut copy.api_profiles {
+            profile.api_key = profile.api_key.as_deref().map(mask_secret);
+        }
         copy
     }
 }
@@ -699,6 +744,139 @@ trash_retention_days = 14
         assert_eq!(
             GlobalConfig::default_for_hardware(&hw_12g).embedding_preset,
             EmbeddingPreset::EmbeddingGemma300mQ4
+        );
+    }
+
+    #[test]
+    fn legacy_config_without_api_profiles_and_active_ids_deserializes_to_defaults() {
+        let legacy_toml = r#"
+vault_path = "/tmp/legacy-mote"
+llm_base_url = "https://api.openai.com/v1"
+llm_model = "gpt-4o-mini"
+"#;
+        let cfg: GlobalConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(cfg.api_profiles.is_empty());
+        assert_eq!(cfg.active_llm_profile_id, None);
+        assert_eq!(cfg.active_embedding_profile_id, None);
+        assert_eq!(cfg.active_rerank_profile_id, None);
+        assert_eq!(cfg.active_asr_profile_id, None);
+    }
+
+    #[test]
+    fn toml_roundtrip_with_api_profiles_and_active_ids_avoids_value_after_table() {
+        let mut cfg = GlobalConfig::default();
+        cfg.active_llm_profile_id = Some("api-llm-work".into());
+        cfg.active_embedding_profile_id = Some("api-embed-prod".into());
+        cfg.active_rerank_profile_id = Some("api-rerank-jina".into());
+        cfg.active_asr_profile_id = Some("api-asr-openai".into());
+        cfg.api_profiles = vec![
+            ApiProfile {
+                id: "api-llm-work".into(),
+                role: ApiProfileRole::Llm,
+                name: "OpenAI Work".into(),
+                provider_id: Some("openai".into()),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: Some("sk-work-1234567890".into()),
+                model: "gpt-4o-mini".into(),
+            },
+            ApiProfile {
+                id: "api-embed-prod".into(),
+                role: ApiProfileRole::Embedding,
+                name: "Embed Prod".into(),
+                provider_id: Some("openai".into()),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: Some("sk-embed-abcdef1234".into()),
+                model: "text-embedding-3-small".into(),
+            },
+            ApiProfile {
+                id: "api-rerank-jina".into(),
+                role: ApiProfileRole::Rerank,
+                name: "Jina Rerank".into(),
+                provider_id: Some("jina".into()),
+                base_url: "https://api.jina.ai/v1".into(),
+                api_key: None,
+                model: "jina-reranker-v2-base-multilingual".into(),
+            },
+            ApiProfile {
+                id: "api-asr-openai".into(),
+                role: ApiProfileRole::Asr,
+                name: "Whisper Cloud".into(),
+                provider_id: Some("openai".into()),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: Some("short".into()),
+                model: "gpt-4o-transcribe".into(),
+            },
+        ];
+
+        // 专门防止 active_*_profile_id 排在 [[api_profiles]] 之后导致 TOML ValueAfterTable 错误
+        let encoded = toml::to_string_pretty(&cfg).expect("TOML serialization must succeed");
+        let decoded: GlobalConfig = toml::from_str(&encoded).expect("TOML deserialization must succeed");
+
+        assert_eq!(decoded.active_llm_profile_id.as_deref(), Some("api-llm-work"));
+        assert_eq!(
+            decoded.active_embedding_profile_id.as_deref(),
+            Some("api-embed-prod")
+        );
+        assert_eq!(
+            decoded.active_rerank_profile_id.as_deref(),
+            Some("api-rerank-jina")
+        );
+        assert_eq!(
+            decoded.active_asr_profile_id.as_deref(),
+            Some("api-asr-openai")
+        );
+        assert_eq!(decoded.api_profiles, cfg.api_profiles);
+    }
+
+    #[test]
+    fn masked_redacts_api_profile_keys_for_none_short_and_long_values() {
+        let mut cfg = GlobalConfig::default();
+        cfg.api_profiles = vec![
+            ApiProfile {
+                id: "p-none".into(),
+                role: ApiProfileRole::Llm,
+                name: "Local Ollama".into(),
+                provider_id: Some("ollama".into()),
+                base_url: "http://localhost:11434/v1".into(),
+                api_key: None,
+                model: "qwen2.5:7b".into(),
+            },
+            ApiProfile {
+                id: "p-blank".into(),
+                role: ApiProfileRole::Rerank,
+                name: "Blank Key".into(),
+                provider_id: Some("custom".into()),
+                base_url: "http://localhost:8080/v1".into(),
+                api_key: Some("   ".into()),
+                model: "bge-reranker".into(),
+            },
+            ApiProfile {
+                id: "p-short".into(),
+                role: ApiProfileRole::Embedding,
+                name: "Short Key".into(),
+                provider_id: Some("custom".into()),
+                base_url: "https://embed.example.com/v1".into(),
+                api_key: Some("sk-12345".into()),
+                model: "bge-m3".into(),
+            },
+            ApiProfile {
+                id: "p-long".into(),
+                role: ApiProfileRole::Asr,
+                name: "Long Key".into(),
+                provider_id: Some("openai".into()),
+                base_url: "https://api.openai.com/v1".into(),
+                api_key: Some("sk-proj-secret-987654".into()),
+                model: "gpt-4o-transcribe".into(),
+            },
+        ];
+
+        let masked = cfg.masked();
+        assert_eq!(masked.api_profiles[0].api_key, None);
+        assert_eq!(masked.api_profiles[1].api_key.as_deref(), Some(""));
+        assert_eq!(masked.api_profiles[2].api_key.as_deref(), Some("***"));
+        assert_eq!(
+            masked.api_profiles[3].api_key.as_deref(),
+            Some("sk-p***7654")
         );
     }
 }

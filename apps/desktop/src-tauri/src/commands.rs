@@ -34,7 +34,8 @@ use mote_core::{
     CreateNoteInput, EmbeddingPreset, GlobalConfig, ListNotesFilter, LlmClient,
     LlmConnectionTestResult, LocalModelManager, LocalRerankerManager, MarkStreamSourceResult,
     ModelDownloadProgress, ModelPresetsSnapshot, Note, NoteKind, NoteSummary, OrganizeNoteInput,
-    ParsedNaturalQuery, RelatedNotesResult, RemoteHttpReranker, RerankOptions, Reranker,
+    ParsedNaturalQuery, RelatedNotesResult, RemoteHttpEmbedder, RemoteHttpReranker, RerankOptions,
+    Reranker,
     RerankerConnectionTestResult, RerankerDownloadProgress, RerankerPreset,
     RerankerPresetsSnapshot, SavedAttachment, SearchHit, SearchMode, SearchQuery, StreamCard,
     StreamExplorerData, StreamMergeProposal, StreamPage, StreamQuery, TaxonomyOverview,
@@ -2366,6 +2367,36 @@ fn spawn_background_reindex(
     });
 }
 
+fn validate_http_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请先填写 Base URL".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Base URL 不能包含空白或控制字符".to_string());
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| "Base URL 必须以 http:// 或 https:// 开头".to_string())?;
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err("Base URL 缺少有效的主机地址".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn classify_embedding_config_change(
+    old_config: &GlobalConfig,
+    new_config: &GlobalConfig,
+) -> (bool, bool) {
+    let embedding_reindex_needed = new_config.embedding_preset != old_config.embedding_preset
+        || new_config.embedding_base_url != old_config.embedding_base_url
+        || new_config.embedding_api_model != old_config.embedding_api_model;
+    let embedding_client_changed = embedding_reindex_needed
+        || new_config.embedding_api_key != old_config.embedding_api_key;
+    (embedding_client_changed, embedding_reindex_needed)
+}
+
 #[tauri::command]
 pub fn get_config(state: State<'_, AppState>) -> Result<GlobalConfig, String> {
     let (_vault_path, config) = state.snapshot_vault_and_config()?;
@@ -2385,12 +2416,13 @@ pub async fn save_config(
     let (old_vault_path, old_config) = state.snapshot_vault_and_config()?;
     let path_changed = normalized_vault != old_vault_path;
     let active_topic_days_changed = config.active_topic_days != old_config.active_topic_days;
-    let embedding_cfg_changed = config.embedding_preset != old_config.embedding_preset
-        || config.embedding_base_url != old_config.embedding_base_url
-        || config.embedding_api_key != old_config.embedding_api_key
-        || config.embedding_api_model != old_config.embedding_api_model;
-    let asr_cfg_changed =
-        config.asr_preset != old_config.asr_preset || config.hf_endpoint != old_config.hf_endpoint;
+    let (embedding_client_changed, embedding_reindex_needed) =
+        classify_embedding_config_change(&old_config, &config);
+    let asr_cfg_changed = config.asr_preset != old_config.asr_preset
+        || config.asr_api_base_url != old_config.asr_api_base_url
+        || config.asr_api_key != old_config.asr_api_key
+        || config.asr_api_model != old_config.asr_api_model
+        || config.hf_endpoint != old_config.hf_endpoint;
     let reranker_cfg_changed = config.reranker_preset != old_config.reranker_preset
         || config.reranker_api_base_url != old_config.reranker_api_base_url
         || config.reranker_api_key != old_config.reranker_api_key
@@ -2423,13 +2455,13 @@ pub async fn save_config(
     };
 
     // 2. 分场景处理：
-    if path_changed || embedding_cfg_changed {
+    if path_changed || embedding_client_changed {
         // 先取消任何进行中的旧代后台 reindex 与启动长文子块补算，防止与新 Vault/新模型互相清表冲突
-        if path_changed || embedding_cfg_changed {
+        if path_changed || embedding_reindex_needed {
             state.cancel_active_reindex();
             state.cancel_chunk_backfill();
         }
-        if embedding_cfg_changed {
+        if embedding_reindex_needed {
             state.maybe_unload_asr_for_local_reindex(
                 &config.embedding_preset,
                 config.has_remote_embedding_config(),
@@ -2440,7 +2472,7 @@ pub async fn save_config(
             state.clear_suppressed_hashes();
         }
 
-        let existing_embedder = if embedding_cfg_changed {
+        let existing_embedder = if embedding_client_changed {
             None
         } else {
             Some(state.embedder()?)
@@ -2524,7 +2556,7 @@ pub async fn save_config(
             new_read_pool,
         );
 
-        if embedding_cfg_changed {
+        if embedding_reindex_needed {
             let handles = state.snapshot_shared_vault_handles()?;
             let (gen, cancel) = state.begin_reindex();
             spawn_background_reindex(
@@ -2996,11 +3028,8 @@ pub async fn test_reranker_connection(
     api_key: Option<String>,
     model: String,
 ) -> Result<RerankerConnectionTestResult, String> {
-    let url = base_url.trim().to_string();
+    let url = validate_http_base_url(&base_url)?;
     let model_id = model.trim().to_string();
-    if url.is_empty() {
-        return Err("请先填写云端 Rerank Base URL".to_string());
-    }
     if model_id.is_empty() {
         return Err("请先填写云端 Rerank 模型名称".to_string());
     }
@@ -3032,16 +3061,32 @@ pub async fn install_skill(target: Option<String>) -> Result<InstallSkillResult,
 }
 
 #[tauri::command]
+pub async fn test_embedding_connection(
+    base_url: String,
+    api_key: Option<String>,
+    model: String,
+) -> Result<LlmConnectionTestResult, String> {
+    let url = validate_http_base_url(&base_url)?;
+    let model_id = model.trim().to_string();
+    if model_id.is_empty() {
+        return Err("请先选择或填写向量模型名称".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let client = RemoteHttpEmbedder::new(url, api_key, model_id, 512);
+        client.test_connection().map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("测试向量接口异常: {}", e))?
+}
+
+#[tauri::command]
 pub async fn test_llm_connection(
     base_url: String,
     api_key: Option<String>,
     model: String,
 ) -> Result<LlmConnectionTestResult, String> {
-    let url = base_url.trim().to_string();
+    let url = validate_http_base_url(&base_url)?;
     let model_id = model.trim().to_string();
-    if url.is_empty() {
-        return Err("请先填写 Base URL".to_string());
-    }
     if model_id.is_empty() {
         return Err("请先选择或填写模型名称".to_string());
     }
@@ -3058,10 +3103,7 @@ pub async fn fetch_llm_models(
     base_url: String,
     api_key: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let url = base_url.trim().to_string();
-    if url.is_empty() {
-        return Err("请先填写 Base URL".to_string());
-    }
+    let url = validate_http_base_url(&base_url)?;
     tauri::async_runtime::spawn_blocking(move || {
         let client = LlmClient::new(url, api_key, "");
         client.list_models().map_err(map_err)
@@ -3254,11 +3296,8 @@ pub async fn test_asr_api_connection(
     api_key: Option<String>,
     model: String,
 ) -> Result<AsrConnectionTestResult, String> {
-    let url = base_url.trim().to_string();
+    let url = validate_http_base_url(&base_url)?;
     let model_id = model.trim().to_string();
-    if url.is_empty() {
-        return Err("请先填写云端 ASR Base URL".to_string());
-    }
     if model_id.is_empty() {
         return Err("请先选择或填写云端 ASR 模型名称".to_string());
     }
@@ -4991,5 +5030,69 @@ mod tests {
         assert!(err.contains("过大"), "unexpected error: {}", err);
 
         assert!(decode_sample_base64_bounded("", 64).is_err());
+    }
+
+    #[test]
+    fn validate_http_base_url_enforces_scheme_and_rejects_whitespace_or_control() {
+        assert_eq!(
+            validate_http_base_url("  https://api.openai.com/v1  ").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            validate_http_base_url("http://127.0.0.1:11434/api").unwrap(),
+            "http://127.0.0.1:11434/api"
+        );
+        assert!(validate_http_base_url("").is_err());
+        assert!(validate_http_base_url("   ").is_err());
+        assert!(validate_http_base_url("file:///etc/passwd").is_err());
+        assert!(validate_http_base_url("ftp://example.com").is_err());
+        assert!(validate_http_base_url("api.openai.com/v1").is_err());
+        assert!(validate_http_base_url("https://").is_err());
+        assert!(validate_http_base_url("https://api.openai.com/v1 /extra").is_err());
+        assert!(validate_http_base_url("https://api.openai.com/v1\r\nX-Inject: 1").is_err());
+        assert!(validate_http_base_url("https://api.openai.com/\0v1").is_err());
+    }
+
+    #[test]
+    fn classify_embedding_config_change_rotates_key_without_reindex() {
+        let mut old = GlobalConfig::default();
+        old.embedding_base_url = Some("https://api.openai.com/v1".into());
+        old.embedding_api_key = Some("sk-old-key".into());
+        old.embedding_api_model = Some("text-embedding-3-small".into());
+
+        // 1. 仅轮换 API Key：需重建 embedder，但不触发全库 reindex
+        let mut rotated = old.clone();
+        rotated.embedding_api_key = Some("sk-new-key".into());
+        assert_eq!(
+            classify_embedding_config_change(&old, &rotated),
+            (true, false)
+        );
+
+        // 2. 切换模型：既重建 embedder 也触发 reindex
+        let mut new_model = old.clone();
+        new_model.embedding_api_model = Some("text-embedding-3-large".into());
+        assert_eq!(
+            classify_embedding_config_change(&old, &new_model),
+            (true, true)
+        );
+
+        // 3. 切换 Base URL：既重建 embedder 也触发 reindex
+        let mut new_url = old.clone();
+        new_url.embedding_base_url = Some("https://api.siliconflow.cn/v1".into());
+        assert_eq!(
+            classify_embedding_config_change(&old, &new_url),
+            (true, true)
+        );
+
+        // 4. 切换本地 preset：既重建 embedder 也触发 reindex
+        let mut new_preset = old.clone();
+        new_preset.embedding_preset = EmbeddingPreset::LexicalOnly;
+        assert_eq!(
+            classify_embedding_config_change(&old, &new_preset),
+            (true, true)
+        );
+
+        // 5. 无变化
+        assert_eq!(classify_embedding_config_change(&old, &old), (false, false));
     }
 }

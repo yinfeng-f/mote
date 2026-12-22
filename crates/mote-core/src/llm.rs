@@ -1272,11 +1272,8 @@ impl RemoteHttpEmbedder {
         resolve_embedding_endpoint(&self.base_url)
     }
 
-    /// 显式执行远端向量请求（网络或解析错误时返回 Err，便于健康检查与单元测试）
-    pub fn embed_remote(&self, text: &str) -> Result<Vec<f32>> {
-        let endpoint = self.embedding_endpoint();
-        let input = truncate_chars(text.trim(), 6000);
-        let payload = if endpoint.ends_with("/api/embeddings") {
+    fn build_single_embed_payload(&self, endpoint: &str, input: &str) -> Value {
+        if endpoint.ends_with("/api/embeddings") {
             json!({
                 "model": self.model,
                 "prompt": input
@@ -1286,25 +1283,10 @@ impl RemoteHttpEmbedder {
                 "model": self.model,
                 "input": input
             })
-        };
+        }
+    }
 
-        let resp = send_json_with_retry(
-            || {
-                let mut req = self
-                    .agent
-                    .post(&endpoint)
-                    .timeout(Duration::from_secs(25))
-                    .set("Content-Type", "application/json");
-                if let Some(ref key) = self.api_key {
-                    req = req.set("Authorization", &format!("Bearer {}", key));
-                }
-                req
-            },
-            &payload,
-            &endpoint,
-            "embedding ",
-        )?;
-
+    fn parse_single_embed_response(&self, resp: ureq::Response) -> Result<Vec<f32>> {
         let value: Value = resp
             .into_json()
             .map_err(|e| MoteError::Llm(format!("invalid embedding JSON response: {}", e)))?;
@@ -1328,6 +1310,61 @@ impl RemoteHttpEmbedder {
         }
         self.dims.store(vec.len(), Ordering::Relaxed);
         Ok(vec)
+    }
+
+    /// 显式执行远端向量请求（网络或解析错误时返回 Err，便于健康检查与单元测试）
+    pub fn embed_remote(&self, text: &str) -> Result<Vec<f32>> {
+        let endpoint = self.embedding_endpoint();
+        let input = truncate_chars(text.trim(), 6000);
+        let payload = self.build_single_embed_payload(&endpoint, &input);
+
+        let resp = send_json_with_retry(
+            || {
+                let mut req = self
+                    .agent
+                    .post(&endpoint)
+                    .timeout(Duration::from_secs(25))
+                    .set("Content-Type", "application/json");
+                if let Some(ref key) = self.api_key {
+                    req = req.set("Authorization", &format!("Bearer {}", key));
+                }
+                req
+            },
+            &payload,
+            &endpoint,
+            "embedding ",
+        )?;
+
+        self.parse_single_embed_response(resp)
+    }
+
+    /// 轻量探测远端 HTTP Embedding 接口连通性与返回维度（单次请求、无重试、短超时）
+    pub fn test_connection(&self) -> Result<LlmConnectionTestResult> {
+        let endpoint = self.embedding_endpoint();
+        let payload = self.build_single_embed_payload(&endpoint, "ping");
+        let started = Instant::now();
+
+        let mut req = self
+            .agent
+            .post(&endpoint)
+            .timeout(Duration::from_secs(10))
+            .set("Content-Type", "application/json");
+        if let Some(ref key) = self.api_key {
+            req = req.set("Authorization", &format!("Bearer {}", key));
+        }
+
+        let resp = req
+            .send_json(payload)
+            .map_err(|e| format_ureq_error("embedding ", &endpoint, e))?;
+        let vec = self.parse_single_embed_response(resp)?;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        Ok(LlmConnectionTestResult {
+            ok: true,
+            latency_ms,
+            model: self.model.clone(),
+            endpoint,
+            message: format!("{} dims · {}ms", vec.len(), latency_ms),
+        })
     }
 
     /// 批量向远端 OpenAI 兼容 `/embeddings` 或 Ollama `/api/embed` 请求向量（按 index 还原顺序并 L2 归一化）
@@ -3237,5 +3274,101 @@ mod tests {
         assert!(rendered.contains("[2] 标题：周会复盘 [逐字稿]"));
         assert!(rendered.contains("主题：未归类"));
         assert!(!rendered.contains("END_OVER_LIMIT"));
+    }
+
+    #[test]
+    fn remote_embedder_test_connection_covers_success_and_error_paths_without_retry() {
+        if !loopback_allowed() {
+            return;
+        }
+
+        // 1. OpenAI /v1/embeddings 成功返回维度与耗时
+        let openai_resp = json!({
+            "data": [{ "embedding": [3.0, 4.0, 0.0, 0.0] }]
+        })
+        .to_string();
+        let openai_url = spawn_mock_http_server(openai_resp);
+        let openai_emb = RemoteHttpEmbedder::new(
+            format!("{}/v1", openai_url),
+            Some("sk-test".into()),
+            "text-embedding-3-small",
+            512,
+        );
+        let res = openai_emb.test_connection().unwrap();
+        assert!(res.ok);
+        assert_eq!(res.model, "text-embedding-3-small");
+        assert!(res.endpoint.ends_with("/v1/embeddings"));
+        assert!(res.message.starts_with("4 dims · "));
+        assert!(res.message.ends_with("ms"));
+        assert_eq!(openai_emb.dims(), 4);
+
+        // 2. Ollama /api/embed 成功返回维度与耗时
+        let ollama_resp = json!({
+            "embeddings": [[0.0, 3.0, 4.0]]
+        })
+        .to_string();
+        let ollama_url = spawn_mock_http_server(ollama_resp);
+        let ollama_emb =
+            RemoteHttpEmbedder::new(format!("{}/api", ollama_url), None, "bge-m3", 512);
+        let res_ollama = ollama_emb.test_connection().unwrap();
+        assert!(res_ollama.ok);
+        assert!(res_ollama.endpoint.ends_with("/api/embed"));
+        assert!(res_ollama.message.starts_with("3 dims · "));
+        assert_eq!(ollama_emb.dims(), 3);
+
+        // 3. 非 200（即便是原本可重试的 503）应立即返回错误且只发送 1 次请求（无重试）
+        let listener_err = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_err = listener_err.local_addr().unwrap();
+        listener_err.set_nonblocking(false).unwrap();
+        let hit_count = std::sync::Arc::new(AtomicUsize::new(0));
+        let hit_count_server = std::sync::Arc::clone(&hit_count);
+        let server_err = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener_err.accept() {
+                hit_count_server.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"error":"upstream overloaded"}"#;
+                let resp = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let mut drain = [0u8; 256];
+                while let Ok(n) = stream.read(&mut drain) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let err_emb = RemoteHttpEmbedder::new(
+            format!("http://{}/v1", addr_err),
+            None,
+            "text-embedding-3-small",
+            512,
+        );
+        let err = err_emb.test_connection().unwrap_err();
+        server_err.join().unwrap();
+        assert!(err.to_string().contains("503"));
+        assert_eq!(hit_count.load(Ordering::SeqCst), 1);
+
+        // 4. 空向量错误路径
+        let empty_resp = json!({
+            "data": [{ "embedding": [] }]
+        })
+        .to_string();
+        let empty_url = spawn_mock_http_server(empty_resp);
+        let empty_emb = RemoteHttpEmbedder::new(
+            format!("{}/v1", empty_url),
+            None,
+            "text-embedding-3-small",
+            512,
+        );
+        let empty_err = empty_emb.test_connection().unwrap_err();
+        assert!(empty_err.to_string().contains("empty embedding vector"));
     }
 }

@@ -31,8 +31,8 @@ pub use chunker::{
 };
 pub use config::{
     config_file_path, default_vault_path, merge_hotwords, models_cache_dir,
-    recommended_default_embedding_preset, resolve_vault_path, AsrPreset, EmbeddingPreset,
-    GlobalConfig, RerankerPreset, ThemeMode, WritingStyle,
+    recommended_default_embedding_preset, resolve_vault_path, ApiProfile, ApiProfileRole,
+    AsrPreset, EmbeddingPreset, GlobalConfig, RerankerPreset, ThemeMode, WritingStyle,
 };
 pub use docx::{
     extract_docx_content_from_bytes, extract_docx_content_from_path, extract_docx_text_from_path,
