@@ -39,6 +39,13 @@ toml = "0.8"
 ureq = { version = "2.10", features = ["json"] }
 walkdir = "2.5"
 
+# 开发版仅保留行号级调试信息，显著减小 target/debug 体积；依赖不带调试信息
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 # macOS arm64 下启用 ThinLTO 会与 ort-sys (CoreML) 的 ___isPlatformVersionAtLeast 符号产生链接冲突，
