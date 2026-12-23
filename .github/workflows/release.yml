@@ -57,7 +57,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -70,9 +70,9 @@ jobs:
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile
 
-      - name: Pre-release checks (typecheck & tests)
+      - name: Pre-release checks (typecheck, build & tests)
         run: |
-          pnpm --dir apps/desktop typecheck
+          pnpm --dir apps/desktop build
           cargo test -p mote-core --lib
           cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
 
