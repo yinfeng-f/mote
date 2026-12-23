@@ -13,14 +13,21 @@ import {
   type CommitConfigPatch,
 } from "./SettingsShared";
 import { ClassificationRulesSection } from "./ClassificationRulesSection";
+import type { SettingsExpandGroup } from "./settingsSearchIndex";
 
 interface VaultTabProps {
   config: GlobalConfig;
   eco: EcosystemStatus | null;
   commitPatch: CommitConfigPatch;
+  expandRequest?: { expandGroup?: SettingsExpandGroup; token: number } | null;
 }
 
-export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
+export function VaultTab({
+  config,
+  eco,
+  commitPatch,
+  expandRequest,
+}: VaultTabProps) {
   const { t } = useI18n();
   const { cancelAndBlur, handleBlur } = useFieldBlurCancel();
   const auditing = useMoteStore((s) => s.auditing);
@@ -80,7 +87,7 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
     <div className="space-y-6">
       <SettingsSection title={t("settings.vault.storageSection")}>
         <SettingListCard>
-          <div className="space-y-2 px-4 py-3.5">
+          <div data-setting-id="vault.path" className="scroll-mt-16 space-y-2 px-4 py-3.5">
             <div>
               <div className="text-[13px] font-medium text-[var(--mote-text)]">
                 {t("settings.general.vaultLabel")}
@@ -111,7 +118,10 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
             />
           </div>
 
-          <SettingRow label={t("settings.eco.watcherTitle")}>
+          <SettingRow
+            settingId="vault.watcher"
+            label={t("settings.eco.watcherTitle")}
+          >
             <div className="inline-flex items-center gap-2 text-[12px]">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
@@ -133,6 +143,7 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
       <SettingsSection title={t("settings.vault.lifecycleSection")}>
         <SettingListCard>
           <SettingRow
+            settingId="vault.trashDays"
             label={t("settings.general.trashDaysLabel")}
             hint={t("settings.general.trashDaysHint")}
           >
@@ -166,6 +177,7 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
           </SettingRow>
 
           <SettingRow
+            settingId="vault.activeDays"
             label={t("settings.general.activeDaysLabel")}
             hint={t("settings.general.activeDaysHint")}
           >
@@ -203,6 +215,7 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
       <SettingsSection title={t("settings.vault.organizeSection")}>
         <SettingListCard>
           <SettingRow
+            settingId="vault.autoOrganize"
             label={t("settings.ai.autoOrganizeTitle")}
             hint={t("settings.ai.autoOrganizeDesc")}
           >
@@ -217,6 +230,7 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
           </SettingRow>
 
           <SettingRow
+            settingId="vault.classificationAudit"
             label={t("audit.settingTitle")}
             hint={t("audit.settingDesc")}
             stackOnSmall
@@ -236,7 +250,11 @@ export function VaultTab({ config, eco, commitPatch }: VaultTabProps) {
         </SettingListCard>
       </SettingsSection>
 
-      <ClassificationRulesSection config={config} commitPatch={commitPatch} />
+      <ClassificationRulesSection
+        config={config}
+        commitPatch={commitPatch}
+        expandRequest={expandRequest}
+      />
     </div>
   );
 }

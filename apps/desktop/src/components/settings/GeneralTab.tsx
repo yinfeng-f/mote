@@ -12,12 +12,19 @@ import {
   type CommitConfigPatch,
 } from "./SettingsShared";
 
+import type { SettingsExpandGroup } from "./settingsSearchIndex";
+
 interface GeneralTabProps {
   config: GlobalConfig;
   commitPatch: CommitConfigPatch;
+  expandRequest?: { expandGroup?: SettingsExpandGroup; token: number } | null;
 }
 
-export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
+export function GeneralTab({
+  config,
+  commitPatch,
+  expandRequest,
+}: GeneralTabProps) {
   const { t, language, setLanguage } = useI18n();
   const { cancelAndBlur, handleBlur } = useFieldBlurCancel();
 
@@ -42,6 +49,12 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
   useEffect(() => {
     setStreamLimitDraft(String(effectiveStreamLimit));
   }, [effectiveStreamLimit]);
+
+  useEffect(() => {
+    if (expandRequest?.expandGroup === "shortcuts") {
+      setShortcutsExpanded(true);
+    }
+  }, [expandRequest]);
 
   const commitStreamLimit = async (rawValue: number | string) => {
     const num = typeof rawValue === "number" ? rawValue : Number(rawValue);
@@ -83,6 +96,7 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
       <SettingsSection title={t("settings.general.appearanceSection")}>
         <SettingListCard>
           <SettingRow
+            settingId="general.theme"
             label={t("settings.general.themeLabel")}
             hint={t("settings.general.themeHint")}
             stackOnSmall
@@ -99,6 +113,7 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
           </SettingRow>
 
           <SettingRow
+            settingId="general.language"
             label={t("settings.general.languageLabel")}
             hint={t("settings.general.languageHint")}
             stackOnSmall
@@ -115,6 +130,7 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
           </SettingRow>
 
           <SettingRow
+            settingId="general.sidebarStreams"
             label={t("settings.general.sidebarStreamsLabel")}
             hint={t("settings.general.sidebarStreamsHint")}
             stackOnSmall
@@ -168,6 +184,7 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
       <SettingsSection title={t("settings.general.shortcutsSection")}>
         <SettingListCard>
           <SettingRow
+            settingId="general.quickCapture"
             label={t("settings.shortcuts.quickCaptureLabel")}
             hint={t("settings.shortcuts.quickCaptureHint")}
             stackOnSmall
@@ -196,6 +213,7 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
           </SettingRow>
 
           <SettingRow
+            settingId="general.quickSearch"
             label={t("settings.shortcuts.quickSearchLabel")}
             hint={t("settings.shortcuts.quickSearchHint")}
             stackOnSmall
@@ -224,7 +242,7 @@ export function GeneralTab({ config, commitPatch }: GeneralTabProps) {
           </SettingRow>
 
           {/* 窗口内快捷键速查（默认折叠） */}
-          <div>
+          <div data-setting-id="general.inWindowShortcuts" className="scroll-mt-16">
             <button
               type="button"
               onClick={() => setShortcutsExpanded((v) => !v)}

@@ -62,7 +62,10 @@ export function EcosystemTab({ eco, onEcoChange }: EcosystemTabProps) {
 
   return (
     <div className="space-y-6">
-      <SettingsSection title={t("settings.eco.sectionCli")}>
+      <SettingsSection
+        settingId="eco.cli"
+        title={t("settings.eco.sectionCli")}
+      >
         <SettingListCard>
           <SettingRow
             label={t("settings.eco.cliTitle")}
@@ -85,6 +88,7 @@ export function EcosystemTab({ eco, onEcoChange }: EcosystemTabProps) {
       </SettingsSection>
 
       <SettingsSection
+        settingId="eco.mcp"
         title={t("settings.eco.sectionMcp")}
         description={t("settings.eco.mcpHint")}
       >
@@ -112,7 +116,10 @@ export function EcosystemTab({ eco, onEcoChange }: EcosystemTabProps) {
         </SettingListCard>
       </SettingsSection>
 
-      <SettingsSection title={t("settings.eco.sectionSkill")}>
+      <SettingsSection
+        settingId="eco.skill"
+        title={t("settings.eco.sectionSkill")}
+      >
         <SettingListCard>
           <SettingRow
             label={t("settings.eco.skillTitle")}

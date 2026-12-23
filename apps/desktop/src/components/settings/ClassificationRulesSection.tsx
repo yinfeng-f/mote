@@ -20,15 +20,18 @@ import {
   type CommitConfigPatch,
 } from "./SettingsShared";
 import { ClassificationHowItWorksStage } from "./ClassificationRuleVisuals";
+import type { SettingsExpandGroup } from "./settingsSearchIndex";
 
 interface ClassificationRulesSectionProps {
   config: GlobalConfig;
   commitPatch: CommitConfigPatch;
+  expandRequest?: { expandGroup?: SettingsExpandGroup; token: number } | null;
 }
 
 export function ClassificationRulesSection({
   config,
   commitPatch,
+  expandRequest,
 }: ClassificationRulesSectionProps) {
   const { t } = useI18n();
   const { cancelAndBlur, handleBlur } = useFieldBlurCancel();
@@ -45,6 +48,14 @@ export function ClassificationRulesSection({
 
   const [howItWorksOpen, setHowItWorksOpen] = useState(false);
   const [fineRulesOpen, setFineRulesOpen] = useState(false);
+
+  useEffect(() => {
+    if (expandRequest?.expandGroup === "howItWorks") {
+      setHowItWorksOpen(true);
+    } else if (expandRequest?.expandGroup === "fineRules") {
+      setFineRulesOpen(true);
+    }
+  }, [expandRequest]);
 
   const [selectedStream, setSelectedStream] = useState("");
   const [descDraft, setDescDraft] = useState("");
@@ -245,6 +256,7 @@ export function ClassificationRulesSection({
         {/* 1. 5 个核心归类行为开关（纯文字标准 SettingRow，回归极简列表风格） */}
         <SettingListCard>
           <SettingRow
+            settingId="rules.allowModifyManual"
             label={t("rules.allowModifyManualTitle")}
             hint={
               config.audit_allow_modify_manual
@@ -263,6 +275,7 @@ export function ClassificationRulesSection({
           </SettingRow>
 
           <SettingRow
+            settingId="rules.treatImportedAsManual"
             label={t("rules.treatImportedAsManualTitle")}
             hint={
               config.audit_treat_imported_as_manual
@@ -282,6 +295,7 @@ export function ClassificationRulesSection({
           </SettingRow>
 
           <SettingRow
+            settingId="rules.autoCreateStream"
             label={t("rules.autoCreateStreamTitle")}
             hint={
               config.auto_create_stream_enabled ?? true
@@ -302,6 +316,7 @@ export function ClassificationRulesSection({
           </SettingRow>
 
           <SettingRow
+            settingId="rules.splitMixed"
             label={t("rules.splitMixedTitle")}
             hint={
               config.audit_split_mixed_streams ?? true
@@ -322,6 +337,7 @@ export function ClassificationRulesSection({
           </SettingRow>
 
           <SettingRow
+            settingId="rules.shortFallback"
             label={t("rules.shortFallbackTitle")}
             hint={
               shortMode !== "uncategorized"
@@ -353,6 +369,7 @@ export function ClassificationRulesSection({
         {/* 2. 可展开说明（互动小剧场） + 可展开高级精细规则 */}
         <SettingListCard>
           <DisclosureRow
+            settingId="rules.howItWorks"
             title={t("rules.howItWorksTitle")}
             summary={t("rules.howItWorksSummary")}
             open={howItWorksOpen}
@@ -362,6 +379,7 @@ export function ClassificationRulesSection({
           </DisclosureRow>
 
           <DisclosureRow
+            settingId="rules.fineRules"
             title={t("rules.fineRulesTitle")}
             summary={t("rules.fineRulesSummary")}
             open={fineRulesOpen}
@@ -369,7 +387,7 @@ export function ClassificationRulesSection({
           >
             <div className="space-y-5">
               {/* 瀑布流说明 & 按流标记手动来源（失焦/回车自动保存，无显式保存按钮） */}
-              <div className="space-y-2.5">
+              <div data-setting-id="rules.streamDesc" className="scroll-mt-16 space-y-2.5 rounded-lg">
                 <div>
                   <div className="text-[12.5px] font-medium text-[var(--mote-text)]">
                     {t("rules.streamDescTitle")}
@@ -472,7 +490,8 @@ export function ClassificationRulesSection({
               </div>
 
               {/* 确定性关键词规则 */}
-              <div className="space-y-2.5 border-t border-[var(--mote-border)] pt-4">
+              <div className="border-t border-[var(--mote-border)] pt-4">
+              <div data-setting-id="rules.keywordRules" className="scroll-mt-16 space-y-2.5 rounded-lg">
                 <div>
                   <div className="text-[12.5px] font-medium text-[var(--mote-text)]">
                     {t("rules.keywordRulesTitle")}
@@ -573,9 +592,11 @@ export function ClassificationRulesSection({
                   </div>
                 )}
               </div>
+              </div>
 
               {/* 高级自定义偏好指令 */}
-              <div className="space-y-2 border-t border-[var(--mote-border)] pt-4">
+              <div className="border-t border-[var(--mote-border)] pt-4">
+              <div data-setting-id="rules.advancedPrompt" className="scroll-mt-16 space-y-2 rounded-lg">
                 <div className="text-[12.5px] font-medium text-[var(--mote-text)]">
                   {t("rules.advancedPromptTitle")}
                 </div>
@@ -600,6 +621,7 @@ export function ClassificationRulesSection({
                   placeholder={t("rules.advancedPromptPlaceholder")}
                   className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-3 py-2 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
                 />
+              </div>
               </div>
             </div>
           </DisclosureRow>

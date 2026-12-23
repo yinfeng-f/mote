@@ -105,15 +105,20 @@ export function SettingsSection({
   title,
   description,
   action,
+  settingId,
   children,
 }: {
   title: string;
   description?: string;
   action?: ReactNode;
+  settingId?: string;
   children: ReactNode;
 }) {
   return (
-    <section className="space-y-2.5">
+    <section
+      data-setting-id={settingId}
+      className="scroll-mt-16 space-y-2.5 rounded-xl"
+    >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <h4 className="text-[13px] font-semibold text-[var(--mote-text)]">
@@ -145,17 +150,20 @@ export function SettingListCard({ children }: { children: ReactNode }) {
 export function SettingRow({
   label,
   hint,
+  settingId,
   children,
   stackOnSmall = false,
 }: {
   label: string;
   hint?: string;
+  settingId?: string;
   children: ReactNode;
   stackOnSmall?: boolean;
 }) {
   return (
     <div
-      className={`flex gap-3 px-4 py-3 ${
+      data-setting-id={settingId}
+      className={`scroll-mt-16 flex gap-3 px-4 py-3 ${
         stackOnSmall
           ? "flex-col sm:flex-row sm:items-center sm:justify-between"
           : "items-center justify-between"
@@ -265,16 +273,18 @@ export function DisclosureRow({
   summary,
   open,
   onToggle,
+  settingId,
   children,
 }: {
   title: string;
   summary?: string;
   open: boolean;
   onToggle: () => void;
+  settingId?: string;
   children: ReactNode;
 }) {
   return (
-    <div>
+    <div data-setting-id={settingId} className="scroll-mt-16">
       <button
         type="button"
         onClick={onToggle}

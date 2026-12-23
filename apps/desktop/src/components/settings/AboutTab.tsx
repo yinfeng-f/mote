@@ -194,7 +194,7 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
   return (
     <div className="space-y-6">
       {/* 顶部版本与更新状态卡片 */}
-      <div className="overflow-hidden rounded-xl border border-[var(--mote-border)] bg-[var(--mote-surface)]">
+      <div data-setting-id="about.versionUpdate" className="scroll-mt-16 overflow-hidden rounded-xl border border-[var(--mote-border)] bg-[var(--mote-surface)]">
         <div className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex min-w-0 items-start gap-3.5">
             <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--mote-border)] bg-[var(--mote-paper)] text-[17px] font-semibold tracking-tight text-[var(--mote-accent)] shadow-xs">
@@ -425,6 +425,7 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
       <SettingsSection title={t("settings.about.preferencesSection")}>
         <SettingListCard>
           <SettingRow
+            settingId="about.autoCheck"
             label={t("settings.about.autoCheckLabel")}
             hint={t("settings.about.autoCheckHint")}
           >
@@ -437,6 +438,7 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
           </SettingRow>
 
           <SettingRow
+            settingId="about.channel"
             label={t("settings.about.channelLabel")}
             hint={
               inAppReady
@@ -458,6 +460,7 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
       <SettingsSection title={t("settings.about.resourcesSection")}>
         <SettingListCard>
           <SettingRow
+            settingId="about.repo"
             label={t("settings.about.repoLabel")}
             hint={t("settings.about.repoHint")}
           >
@@ -472,6 +475,7 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
           </SettingRow>
 
           <SettingRow
+            settingId="about.releases"
             label={t("settings.about.releasesLabel")}
             hint={t("settings.about.releasesHint")}
           >
@@ -486,6 +490,7 @@ export function AboutTab({ config, commitPatch }: AboutTabProps) {
           </SettingRow>
 
           <SettingRow
+            settingId="about.diagnostics"
             label={t("settings.about.diagnosticsLabel")}
             hint={t("settings.about.diagnosticsHint")}
           >

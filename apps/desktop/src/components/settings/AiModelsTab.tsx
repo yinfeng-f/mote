@@ -1469,6 +1469,7 @@ export function AiModelsTab({
     <div className="space-y-6">
       {/* 1. API 接口配置（单行极简，点击整行或图标编辑，统一承载 LLM / 向量 / 重排 / 语音） */}
       <SettingsSection
+        settingId="ai.apiProfiles"
         title={t("settings.models.apiSection")}
         action={
           <button
@@ -1566,6 +1567,7 @@ export function AiModelsTab({
 
       {/* 2. 模型分配（LLM / Embedding / Rerank / ASR 四行同构 + 一键推荐配置与恢复默认） */}
       <SettingsSection
+        settingId="ai.modelAssignment"
         title={t("settings.models.assignmentSection")}
         description={t("settings.models.assignmentDesc")}
         action={
@@ -1681,7 +1683,7 @@ export function AiModelsTab({
 
         <SettingListCard>
           {/* 2.1 对话与整理 LLM */}
-          <div className="flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+          <div data-setting-id="ai.chatSlot" className="scroll-mt-16 flex flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 flex-1 pr-2">
               <div className="text-[13px] font-medium text-[var(--mote-text)]">
                 {t("settings.models.chatSlotLabel")}
@@ -1716,7 +1718,7 @@ export function AiModelsTab({
           </div>
 
           {/* 2.2 语义向量 Embedding */}
-          <div className="px-4 py-3">
+          <div data-setting-id="ai.embedSlot" className="scroll-mt-16 px-4 py-3">
             <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 flex-1 pr-2">
                 <div className="text-[13px] font-medium text-[var(--mote-text)]">
@@ -1817,7 +1819,7 @@ export function AiModelsTab({
           </div>
 
           {/* 2.3 问答重排 Rerank */}
-          <div className="px-4 py-3">
+          <div data-setting-id="ai.rerankSlot" className="scroll-mt-16 px-4 py-3">
             <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 flex-1 pr-2">
                 <div className="text-[13px] font-medium text-[var(--mote-text)]">
@@ -1915,7 +1917,7 @@ export function AiModelsTab({
           </div>
 
           {/* 2.4 语音转写 ASR（合并原 VoiceAsrTab） */}
-          <div className="px-4 py-3">
+          <div data-setting-id="ai.asrSlot" className="scroll-mt-16 px-4 py-3">
             <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 flex-1 pr-2">
                 <div className="text-[13px] font-medium text-[var(--mote-text)]">
@@ -2073,7 +2075,7 @@ export function AiModelsTab({
       {/* 3. 本地模型基础设施（唯一收口下载源 + 缓存目录） */}
       <SettingsSection title={t("settings.ai.infraSection")}>
         <SettingListCard>
-          <div className="px-4 py-3">
+          <div data-setting-id="ai.hfMirror" className="scroll-mt-16 px-4 py-3">
             <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 flex-1 pr-2">
                 <div className="text-[13px] font-medium text-[var(--mote-text)]">
@@ -2127,7 +2129,7 @@ export function AiModelsTab({
             )}
           </div>
 
-          <div className="flex items-center justify-between gap-4 px-4 py-3">
+          <div data-setting-id="ai.modelCache" className="scroll-mt-16 flex items-center justify-between gap-4 px-4 py-3">
             <span className="shrink-0 text-[13px] font-medium text-[var(--mote-text)]">
               {t("settings.eco.modelCacheTitle")}
             </span>

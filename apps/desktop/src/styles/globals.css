@@ -984,6 +984,32 @@ body.mode-quick-capture {
   animation: mote-mini-short-drop 3s var(--mote-ease) infinite;
 }
 
+/* 设置搜索跳转高亮脉冲 */
+@keyframes mote-setting-highlight {
+  0% {
+    background-color: var(--mote-accent-soft);
+    box-shadow:
+      0 0 0 4px var(--mote-accent-soft),
+      0 0 0 5px var(--mote-accent);
+  }
+  70% {
+    background-color: var(--mote-accent-soft);
+    box-shadow:
+      0 0 0 4px var(--mote-accent-soft),
+      0 0 0 5px var(--mote-accent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow:
+      0 0 0 0 transparent,
+      0 0 0 0 transparent;
+  }
+}
+
+.mote-setting-highlight {
+  animation: mote-setting-highlight 1.8s var(--mote-ease) forwards;
+}
+
 /* 严格适配 prefers-reduced-motion */
 @media (prefers-reduced-motion: reduce) {
   *,

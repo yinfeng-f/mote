@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { DocxLayoutPreview } from "./DocxLayoutPreview";
 import { TemplateDistillModal } from "./TemplateDistillModal";
+import type { TemplatesSubTabTarget } from "./settingsSearchIndex";
 import { useMoteStore, type SettingsTabId } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 import type {
@@ -37,6 +38,11 @@ interface TemplatesTabProps {
   commitPatch: CommitConfigPatch;
   onNavigateTab: (tab: SettingsTabId) => void;
   onEditingChange?: (editing: boolean) => void;
+  focusRequest?: {
+    id: string;
+    templatesSubTab?: TemplatesSubTabTarget;
+    token: number;
+  } | null;
 }
 
 export function TemplatesTab({
@@ -44,6 +50,7 @@ export function TemplatesTab({
   commitPatch,
   onNavigateTab,
   onEditingChange,
+  focusRequest,
 }: TemplatesTabProps) {
   const { t } = useI18n();
   const vaultPath = useMoteStore((s) => s.vaultPath);
@@ -104,6 +111,13 @@ export function TemplatesTab({
     void refreshWritingStyles();
     void refreshLearnedPreferences();
   }, [refreshWritingStyles, refreshLearnedPreferences]);
+
+  useEffect(() => {
+    if (focusRequest?.templatesSubTab) {
+      setSubTab(focusRequest.templatesSubTab);
+      setConfirmClearPrefs(false);
+    }
+  }, [focusRequest]);
 
   useEffect(() => {
     onEditingChange?.(Boolean(editingTemplate || editingStyle || distillOpen));
@@ -326,6 +340,7 @@ export function TemplatesTab({
       <SettingsSection title={t("settings.templates.defaultsSection")}>
         <SettingListCard>
           <SettingRow
+            settingId="templates.defaultTemplate"
             label={t("settings.voice.defaultTemplateLabel")}
             hint={t("settings.voice.defaultTemplateHint")}
             stackOnSmall
@@ -358,6 +373,7 @@ export function TemplatesTab({
           </SettingRow>
 
           <SettingRow
+            settingId="templates.writingStyle"
             label={t("settings.voice.writingStyleLabel")}
             hint={t("settings.voice.writingStyleHint")}
             stackOnSmall
@@ -463,7 +479,8 @@ export function TemplatesTab({
 
         {/* 2.1 模板库列表 */}
         {subTab === "templates" && (
-          <SettingListCard>
+          <div data-setting-id="templates.library" className="scroll-mt-16 rounded-xl">
+            <SettingListCard>
             {templates.map((tpl) => (
               <div
                 key={tpl.id}
@@ -560,11 +577,13 @@ export function TemplatesTab({
               </div>
             ))}
           </SettingListCard>
+          </div>
         )}
 
         {/* 2.2 文风库列表 */}
         {subTab === "styles" && (
-          <SettingListCard>
+          <div data-setting-id="templates.styles" className="scroll-mt-16 rounded-xl">
+            <SettingListCard>
             {writingStyles.map((style) => {
               const isDefault =
                 (config.document_writing_style ?? "balanced") === style.id;
@@ -655,11 +674,13 @@ export function TemplatesTab({
               );
             })}
           </SettingListCard>
+          </div>
         )}
 
         {/* 2.3 AI 习惯记忆 */}
-        {subTab === "memory" &&
-          (learnedPreferences.length === 0 ? (
+        {subTab === "memory" && (
+          <div data-setting-id="templates.memory" className="scroll-mt-16 rounded-xl">
+            {learnedPreferences.length === 0 ? (
             <div className="rounded-xl border border-dashed border-[var(--mote-border)] bg-[var(--mote-list)]/25 px-4 py-5 text-[12px] leading-relaxed text-[var(--mote-text-muted)]">
               {t("settings.learning.empty")}
             </div>
@@ -789,7 +810,9 @@ export function TemplatesTab({
                 );
               })}
             </SettingListCard>
-          ))}
+            )}
+          </div>
+        )}
       </SettingsSection>
 
       {/* 文风新建/编辑 Modal 弹层 */}

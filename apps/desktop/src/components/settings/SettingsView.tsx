@@ -13,6 +13,12 @@ import {
   SETTINGS_NAV_ITEMS,
   type CommitConfigPatch,
 } from "./SettingsShared";
+import { SettingsSearch } from "./SettingsSearch";
+import type {
+  SettingsExpandGroup,
+  SettingsSearchItem,
+  TemplatesSubTabTarget,
+} from "./settingsSearchIndex";
 import { GeneralTab } from "./GeneralTab";
 import { VaultTab } from "./VaultTab";
 import { AiModelsTab } from "./AiModelsTab";
@@ -51,8 +57,21 @@ export function SettingsView({
     "idle",
   );
   const [modalActive, setModalActive] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchFocusTrigger, setSearchFocusTrigger] = useState(0);
+  const [focusRequest, setFocusRequest] = useState<{
+    id: string;
+    tab: typeof tab;
+    token: number;
+    expandGroup?: SettingsExpandGroup;
+    templatesSubTab?: TemplatesSubTabTarget;
+  } | null>(null);
 
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const highlightedElRef = useRef<HTMLElement | null>(null);
+  const focusTokenRef = useRef(0);
+  const skipNextScrollTopTabRef = useRef<typeof tab | null>(null);
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
   const loadedRef = useRef({
     eco: false,
@@ -69,10 +88,92 @@ export function SettingsView({
     };
   }, []);
 
-  // 切换分类时回到内容顶部
+  // 切换分类时回到内容顶部（若来自搜索跳转，则交给滚动定位逻辑接管）
   useEffect(() => {
+    if (skipNextScrollTopTabRef.current === tab) {
+      skipNextScrollTopTabRef.current = null;
+      return;
+    }
     contentScrollRef.current?.scrollTo({ top: 0 });
   }, [tab]);
+
+  // 搜索选中目标后：等待 Tab 与折叠区渲染完毕，再滚动定位并触发柔和脉冲高亮
+  useEffect(() => {
+    if (!focusRequest || focusRequest.tab !== tab) return;
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const applyHighlight = (el: HTMLElement) => {
+      if (highlightedElRef.current) {
+        highlightedElRef.current.classList.remove("mote-setting-highlight");
+      }
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+      }
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      el.classList.remove("mote-setting-highlight");
+      // 强制回流以确保连续跳转到同一设置项也能重新播放高亮动画
+      void el.offsetWidth;
+      el.classList.add("mote-setting-highlight");
+      highlightedElRef.current = el;
+      highlightTimerRef.current = setTimeout(() => {
+        el.classList.remove("mote-setting-highlight");
+        if (highlightedElRef.current === el) {
+          highlightedElRef.current = null;
+        }
+        highlightTimerRef.current = null;
+      }, 1900);
+    };
+
+    const locate = (attemptsLeft: number) => {
+      if (cancelled) return;
+      const root = contentScrollRef.current;
+      const selector = `[data-setting-id="${CSS.escape(focusRequest.id)}"]`;
+      const target = root?.querySelector<HTMLElement>(selector) ?? null;
+      if (target) {
+        applyHighlight(target);
+        setFocusRequest((prev) =>
+          prev && prev.token === focusRequest.token ? null : prev,
+        );
+        return;
+      }
+      if (attemptsLeft > 0) {
+        retryTimer = setTimeout(() => locate(attemptsLeft - 1), 60);
+      }
+    };
+
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => locate(8));
+    });
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      if (retryTimer) clearTimeout(retryTimer);
+    };
+  }, [focusRequest, tab]);
+
+  const handleSelectSearchItem = useCallback(
+    (item: SettingsSearchItem) => {
+      focusTokenRef.current += 1;
+      const nextToken = focusTokenRef.current;
+      if (item.tab !== tab) {
+        skipNextScrollTopTabRef.current = item.tab;
+        setTab(item.tab);
+      }
+      setFocusRequest({
+        id: item.id,
+        tab: item.tab,
+        token: nextToken,
+        expandGroup: item.expandGroup,
+        templatesSubTab: item.templatesSubTab,
+      });
+    },
+    [setTab, tab],
+  );
 
   const refreshModelStatus = useCallback(async (): Promise<boolean> => {
     try {
@@ -139,15 +240,30 @@ export function SettingsView({
   useEffect(() => {
     return () => {
       if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
     };
   }, []);
 
-  // 按 Esc 返回笔记流（不在输入焦点且无弹窗打开时）
+  // 快捷键：⌘F / Ctrl+F 聚焦设置搜索；Esc 优先收起搜索，再关闭设置
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isImeComposing(e)) return;
-      if (e.key !== "Escape") return;
       if (modalActive) return;
+
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "f"
+      ) {
+        if (document.querySelector('[role="dialog"]')) return;
+        e.preventDefault();
+        setSearchOpen(true);
+        setSearchFocusTrigger((n) => n + 1);
+        return;
+      }
+
+      if (e.key !== "Escape") return;
       const target = e.target as HTMLElement | null;
       const inField =
         target &&
@@ -156,12 +272,17 @@ export function SettingsView({
           target.tagName === "SELECT" ||
           target.isContentEditable);
       if (inField) return;
+      if (searchOpen) {
+        e.preventDefault();
+        setSearchOpen(false);
+        return;
+      }
       e.preventDefault();
       closeSettings();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeSettings, modalActive]);
+  }, [closeSettings, modalActive, searchOpen]);
 
   const commitPatch: CommitConfigPatch = useCallback(
     async (patch: Partial<GlobalConfig>, opts?: { refreshModels?: boolean }) => {
@@ -244,18 +365,25 @@ export function SettingsView({
           </div>
         </div>
 
-        {/* 右侧：克制的自动保存反馈（空闲时留白） */}
+        {/* 右侧：克制的自动保存反馈 + 顶栏搜索入口（展开时隐藏保存提示避免拥挤） */}
         <div className="flex shrink-0 items-center gap-2 pr-1 text-[11.5px]">
-          {saveState === "saving" ? (
-            <span className="text-[var(--mote-text-muted)]">
-              {t("settings.autoSaving")}
-            </span>
-          ) : saveState === "saved" ? (
-            <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
-              <Check className="h-3 w-3" strokeWidth={2.2} />
-              <span>{t("settings.autoSaved")}</span>
-            </span>
-          ) : null}
+          {!searchOpen &&
+            (saveState === "saving" ? (
+              <span className="text-[var(--mote-text-muted)]">
+                {t("settings.autoSaving")}
+              </span>
+            ) : saveState === "saved" ? (
+              <span className="inline-flex items-center gap-1 font-medium text-emerald-600 dark:text-emerald-400">
+                <Check className="h-3 w-3" strokeWidth={2.2} />
+                <span>{t("settings.autoSaved")}</span>
+              </span>
+            ) : null)}
+          <SettingsSearch
+            open={searchOpen}
+            onOpenChange={setSearchOpen}
+            onSelect={handleSelectSearchItem}
+            focusTrigger={searchFocusTrigger}
+          />
         </div>
       </header>
 
@@ -296,11 +424,24 @@ export function SettingsView({
       >
         <div className="mx-auto w-full max-w-[740px] px-7 py-6 pb-20 text-[13px]">
           {tab === "general" && (
-            <GeneralTab config={config} commitPatch={commitPatch} />
+            <GeneralTab
+              config={config}
+              commitPatch={commitPatch}
+              expandRequest={
+                focusRequest?.tab === "general" ? focusRequest : null
+              }
+            />
           )}
 
           {tab === "vault" && (
-            <VaultTab config={config} eco={eco} commitPatch={commitPatch} />
+            <VaultTab
+              config={config}
+              eco={eco}
+              commitPatch={commitPatch}
+              expandRequest={
+                focusRequest?.tab === "vault" ? focusRequest : null
+              }
+            />
           )}
 
           {tab === "ai" && (
@@ -320,6 +461,9 @@ export function SettingsView({
               commitPatch={commitPatch}
               onNavigateTab={setTab}
               onEditingChange={setModalActive}
+              focusRequest={
+                focusRequest?.tab === "templates" ? focusRequest : null
+              }
             />
           )}
 

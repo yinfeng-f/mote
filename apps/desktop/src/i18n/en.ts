@@ -449,6 +449,11 @@ export const en: Record<TranslationKey, string> = {
   "settings.tab.ecosystem": "Agent Ecosystem",
   "settings.tab.about": "About & Updates",
   "settings.saveFailed": "Failed to save settings — check shortcuts or vault path",
+  "settings.search.openTooltip": "Search settings (⌘F)",
+  "settings.search.placeholder": "Search settings…",
+  "settings.search.clear": "Clear search",
+  "settings.search.noResults": "No matching settings found",
+  "settings.search.aria": "Search settings",
 
   // Settings - General & Vault
   "settings.general.appearanceSection": "Appearance & Language",

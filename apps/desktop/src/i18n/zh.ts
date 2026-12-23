@@ -447,6 +447,11 @@ export const zh = {
   "settings.tab.ecosystem": "Agent 生态",
   "settings.tab.about": "关于与更新",
   "settings.saveFailed": "保存配置失败，请检查快捷键或路径设置",
+  "settings.search.openTooltip": "搜索设置 (⌘F)",
+  "settings.search.placeholder": "搜索设置项…",
+  "settings.search.clear": "清空搜索",
+  "settings.search.noResults": "未找到匹配的设置项",
+  "settings.search.aria": "搜索设置项",
 
   // 设置 - 常规 & 笔记库
   "settings.general.appearanceSection": "外观与语言",
