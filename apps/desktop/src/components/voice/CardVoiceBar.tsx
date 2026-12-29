@@ -13,14 +13,11 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
-  Headphones,
   Loader2,
   Settings,
   Mic,
   Volume2,
   RefreshCw,
-  Cloud,
-  Cpu,
   MoreHorizontal,
 } from "lucide-react";
 import { useMoteStore } from "@/store/useMoteStore";
@@ -89,24 +86,21 @@ function trackMeta(track: AudioTrack): { label: string; badgeClass: string; bubb
   if (track === "me") {
     return {
       label: translate("voice.trackMe"),
-      badgeClass:
-        "bg-[var(--mote-accent-soft)] text-[var(--mote-accent)] border border-[var(--mote-accent)]/20",
-      bubbleClass: "bg-[var(--mote-accent-soft)]/35",
+      badgeClass: "bg-[var(--mote-accent-soft)]/80 text-[var(--mote-accent)]",
+      bubbleClass: "bg-[var(--mote-accent-soft)]/25",
     };
   }
   if (track === "other") {
     return {
       label: translate("voice.trackOther"),
-      badgeClass:
-        "bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/20",
-      bubbleClass: "bg-amber-500/[0.05]",
+      badgeClass: "bg-amber-500/10 text-amber-700 dark:text-amber-300",
+      bubbleClass: "bg-amber-500/[0.04]",
     };
   }
   return {
     label: translate("voice.trackMixed"),
-    badgeClass:
-      "bg-[var(--mote-hover)] text-[var(--mote-text-secondary)] border border-[var(--mote-border)]",
-    bubbleClass: "bg-[var(--mote-hover)]/60",
+    badgeClass: "bg-[var(--mote-hover)] text-[var(--mote-text-secondary)]",
+    bubbleClass: "bg-[var(--mote-hover)]/50",
   };
 }
 
@@ -229,7 +223,7 @@ const RecordingLevelMeters = React.memo(function RecordingLevelMeters({
         <div className="flex items-center gap-1" title={t("voice.micTrackTooltip")}>
           <Mic className="h-3 w-3 text-[var(--mote-accent)]" />
           <span>{t("voice.trackMe")}</span>
-          <div className="h-1.5 w-10 overflow-hidden rounded-full bg-[var(--mote-border)]">
+          <div className="h-1.5 w-10 overflow-hidden rounded-full bg-[var(--mote-border-strong)]/45">
             <div
               className="h-full origin-left rounded-full bg-[var(--mote-accent)] transition-transform duration-100"
               style={{ transform: `scaleX(${isPaused ? 0.05 : micScale})` }}
@@ -242,23 +236,13 @@ const RecordingLevelMeters = React.memo(function RecordingLevelMeters({
         <div className="flex items-center gap-1" title={t("voice.sysTrackTooltip")}>
           <Volume2 className="h-3 w-3 text-amber-600 dark:text-amber-400" />
           <span>{t("voice.meeting")}</span>
-          <div className="h-1.5 w-10 overflow-hidden rounded-full bg-[var(--mote-border)]">
+          <div className="h-1.5 w-10 overflow-hidden rounded-full bg-[var(--mote-border-strong)]/45">
             <div
               className="h-full origin-left rounded-full bg-amber-500/85 transition-transform duration-100"
               style={{ transform: `scaleX(${isPaused ? 0.05 : sysScale})` }}
             />
           </div>
         </div>
-      )}
-
-      {captureMic && captureSystem && (
-        <span
-          title={t("voice.headphonesTooltip")}
-          className="hidden items-center gap-1 rounded-full bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10.5px] text-[var(--mote-text-muted)] sm:inline-flex"
-        >
-          <Headphones className="h-2.5 w-2.5" />
-          <span>{t("voice.headphonesHint")}</span>
-        </span>
       )}
     </div>
   );
@@ -304,18 +288,24 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
   const isDisabledActive = activeAsrPreset === "disabled";
   const effectiveModelReady =
     activeRecording.model_ready || (isRemoteActive && remoteAsrConfigured);
+  const engineTooltip =
+    isRemoteActive && remoteAsrConfigured
+      ? t("voice.badgeCloudLive")
+      : isHighActive && effectiveModelReady
+        ? t("voice.badgeHighOffline")
+        : asrPresetDisplayName(activeAsrPreset);
 
   return (
     <div
       onClick={stopBubble}
       onMouseDown={stopBubble}
-      className={`rounded-xl border border-[var(--mote-danger)]/28 bg-[var(--mote-surface)] transition-colors ${
+      className={`rounded-xl bg-[var(--mote-danger-soft)]/45 transition-colors dark:bg-[var(--mote-danger-soft)]/55 ${
         variant === "focus" ? "mb-5" : "mb-3"
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5" title={engineTooltip}>
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${
                 isPaused ? "bg-amber-500" : "anim-breathe bg-[var(--mote-danger)]"
@@ -332,18 +322,6 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
               recordingId={activeRecording.recording_id}
               baseElapsedSecs={activeRecording.elapsed_secs}
             />
-            {isRemoteActive && remoteAsrConfigured && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-[var(--mote-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mote-accent)]">
-                <Cloud className="h-2.5 w-2.5" />
-                <span>{t("voice.badgeCloudLive")}</span>
-              </span>
-            )}
-            {isHighActive && effectiveModelReady && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                <Cpu className="h-2.5 w-2.5" />
-                <span>{t("voice.badgeHighOffline")}</span>
-              </span>
-            )}
           </div>
 
           <RecordingLevelMeters
@@ -363,8 +341,8 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
             <FileText className="h-3 w-3" />
             <span>{t("voice.liveTranscript")}</span>
             {liveSegments.length > 0 && (
-              <span className="rounded-full bg-[var(--mote-accent-soft)] px-1.5 text-[10px] tabular-nums text-[var(--mote-accent)]">
-                {liveSegments.length}
+              <span className="text-[11px] tabular-nums opacity-75">
+                ({liveSegments.length})
               </span>
             )}
             {liveDrawerOpen ? (
@@ -383,7 +361,7 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
                 : useMoteStore.getState().pauseRecording())
             }
             title={isPaused ? t("voice.resumeTooltip") : t("voice.pauseTooltip")}
-            className="flex h-6 w-6 items-center justify-center rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-card-fresh)] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:opacity-40"
+            className="flex h-6 w-6 items-center justify-center rounded-lg bg-[var(--mote-card-fresh)]/85 text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] disabled:opacity-40 dark:bg-white/[0.08]"
           >
             {isPaused ? (
               <Play className="h-3 w-3 fill-current" />
@@ -409,7 +387,7 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
       </div>
 
       {!effectiveModelReady && !isDisabledActive && (
-        <div className="border-t border-[var(--mote-border)] bg-[var(--mote-list)]/65 px-3 py-2">
+        <div className="border-t border-[var(--mote-border)]/50 bg-[var(--mote-list)]/45 px-3 py-2 dark:bg-white/[0.025]">
           {isRemoteActive ? (
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
               <span className="text-[var(--mote-text-secondary)]">
@@ -466,7 +444,7 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
                       style={{ transform: `scaleX(${dlPct / 100})` }}
                     />
                   </div>
-                  <div className="flex items-center justify-between font-mono text-[10px] text-[var(--mote-text-muted)]">
+                  <div className="flex items-center justify-between font-mono text-[11px] text-[var(--mote-text-muted)]">
                     <span className="truncate">
                       {asrDownloadProgress.message || asrDownloadProgress.file_name}
                     </span>
@@ -482,7 +460,7 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
       {liveDrawerOpen && (
         <div
           ref={setLiveScrollEl}
-          className="mote-scroll max-h-44 overflow-y-auto border-t border-[var(--mote-border)] px-3 py-2.5"
+          className="mote-scroll max-h-44 overflow-y-auto border-t border-[var(--mote-border)]/50 px-3 py-2.5"
         >
           {liveSegments.length === 0 ? (
             <div className="py-2 text-[11.5px] text-[var(--mote-text-muted)]">
@@ -547,7 +525,7 @@ const SummaryGeneratingPanel = React.memo(function SummaryGeneratingPanel() {
     t("voice.meetingSummaryFallback");
 
   return (
-    <div className="border-t border-[var(--mote-accent)]/25 bg-[var(--mote-accent-soft)]/25 px-3 py-2.5">
+    <div className="border-t border-[var(--mote-border)]/50 bg-[var(--mote-accent-soft)]/25 px-3 py-2.5">
       <div className="mb-1.5 flex items-center justify-between gap-2 text-[11.5px] font-medium text-[var(--mote-accent)]">
         <div className="flex min-w-0 items-center gap-1.5">
           <span className="anim-breathe h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--mote-accent)]" />
@@ -563,7 +541,7 @@ const SummaryGeneratingPanel = React.memo(function SummaryGeneratingPanel() {
               .cancelGenerateSummary(generatingSummary.noteId)
           }
           title={t("voice.stopGeneratingTooltip")}
-          className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--mote-border-strong)] bg-[var(--mote-card-fresh)] px-2 py-0.5 text-[11px] font-normal text-[var(--mote-text-secondary)] transition-colors hover:border-[var(--mote-danger)]/40 hover:bg-[var(--mote-danger-soft)] hover:text-[var(--mote-danger)]"
+          className="flex shrink-0 items-center gap-1 rounded-md bg-[var(--mote-card-fresh)]/80 px-2 py-0.5 text-[11px] font-normal text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-danger-soft)] hover:text-[var(--mote-danger)] dark:bg-white/[0.06]"
         >
           <Square className="h-2.5 w-2.5 fill-current" />
           <span>{t("voice.stopGenerating")}</span>
@@ -572,7 +550,7 @@ const SummaryGeneratingPanel = React.memo(function SummaryGeneratingPanel() {
       <div
         ref={summaryPreviewRef}
         onScroll={handlePreviewScroll}
-        className="mote-scroll max-h-44 overflow-y-auto whitespace-pre-wrap rounded-lg bg-[var(--mote-card-fresh)]/85 px-3 py-2 text-[12.5px] leading-relaxed text-[var(--mote-text)]"
+        className="mote-scroll max-h-44 overflow-y-auto whitespace-pre-wrap rounded-lg bg-[var(--mote-card-fresh)]/85 px-3 py-2 text-[12.5px] leading-relaxed text-[var(--mote-text)] dark:bg-white/[0.04]"
       >
         {generatingSummary.preview || t("voice.generatingSummaryPlaceholder")}
       </div>
@@ -1116,12 +1094,12 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
     <div
       onClick={stopBubble}
       onMouseDown={stopBubble}
-      className={`rounded-xl border border-[var(--mote-border)] bg-[var(--mote-list)]/60 transition-colors ${
+      className={`rounded-xl bg-[var(--mote-list)]/70 transition-colors dark:bg-white/[0.038] ${
         variant === "focus" ? "mb-5" : "mb-3"
       }`}
     >
       {recordings.length > 1 && (
-        <div className="flex items-center gap-1.5 overflow-x-auto border-b border-[var(--mote-border)] px-3 py-1.5 no-scrollbar">
+        <div className="flex items-center gap-1.5 overflow-x-auto px-3 pt-2 pb-0.5 no-scrollbar">
           {recordings.map((rec, idx) => {
             const selected = rec.id === currentRecording?.id;
             return (
@@ -1131,7 +1109,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                 onClick={() => audioPlayer.setSelectedRecording(noteId, rec.id)}
                 className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] tabular-nums transition-colors ${
                   selected
-                    ? "bg-[var(--mote-active)] font-medium text-[var(--mote-accent)]"
+                    ? "bg-[var(--mote-card-fresh)]/90 font-medium text-[var(--mote-accent)] dark:bg-[var(--mote-active)]"
                     : "text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
                 }`}
               >
@@ -1190,7 +1168,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
           {(isRetranscribingThis
             ? (retranscribeProgress?.totalSegments ?? 0)
             : (transcriptData?.segments.length ?? 0)) > 0 && (
-            <span className="text-[10.5px] tabular-nums opacity-75">
+            <span className="text-[11px] tabular-nums opacity-75">
               (
               {isRetranscribingThis
                 ? (retranscribeProgress?.totalSegments ?? 0)
@@ -1203,7 +1181,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
         {!readOnly && currentRecording && (
           <div ref={templateMenuRef} className="relative flex items-center">
             {isGeneratingThis ? (
-              <div className="flex items-center overflow-hidden rounded-lg border border-[var(--mote-accent)]/30 bg-[var(--mote-accent-soft)]">
+              <div className="flex items-center overflow-hidden rounded-lg bg-[var(--mote-accent-soft)]">
                 <span className="flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-medium text-[var(--mote-accent)]">
                   <Loader2 className="h-3 w-3 animate-spin" />
                   <span>{t("voice.summarizing")}</span>
@@ -1215,14 +1193,14 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                   }
                   title={t("voice.stopGeneratingTooltip")}
                   aria-label={t("voice.stopGeneratingTooltip")}
-                  className="flex items-center gap-1 border-l border-[var(--mote-accent)]/25 px-2 py-1 text-[11px] font-medium text-[var(--mote-danger)] transition-colors hover:bg-[var(--mote-danger-soft)]"
+                  className="flex items-center gap-1 border-l border-[var(--mote-accent)]/12 px-2 py-1 text-[11px] font-medium text-[var(--mote-danger)] transition-colors hover:bg-[var(--mote-danger-soft)]"
                 >
                   <Square className="h-2.5 w-2.5 fill-current" />
                   <span>{t("voice.stopGenerating")}</span>
                 </button>
               </div>
             ) : (
-              <div className="flex items-center overflow-hidden rounded-lg border border-[var(--mote-accent)]/30 bg-[var(--mote-accent-soft)]">
+              <div className="flex items-center overflow-hidden rounded-lg bg-[var(--mote-accent-soft)]">
                 <button
                   type="button"
                   disabled={isRetranscribingThis}
@@ -1263,7 +1241,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                   }}
                   title={t("voice.chooseTemplateTooltip")}
                   aria-label={t("voice.chooseTemplateTooltip")}
-                  className="flex items-center justify-center border-l border-[var(--mote-accent)]/25 px-1.5 py-1 text-[var(--mote-accent)] transition-colors hover:bg-[var(--mote-accent)] hover:text-white disabled:opacity-55"
+                  className="flex items-center justify-center border-l border-[var(--mote-accent)]/12 px-1.5 py-1 text-[var(--mote-accent)] transition-colors hover:bg-[var(--mote-accent)] hover:text-white disabled:opacity-55"
                 >
                   <ChevronDown className="h-3 w-3" />
                 </button>
@@ -1278,14 +1256,14 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                       ? t("voice.lastUsedTemplate", { name: usedTemplate.name })
                       : t("voice.chooseTemplate")}
                   </div>
-                  <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
+                  <div className="mt-0.5 text-[11px] text-[var(--mote-text-muted)]">
                     {t("voice.templateKeepNotesHint")}
                   </div>
                 </div>
 
                 {/* 输出文风快速切换（默认按模板绑定，支持任意内置与自定义文风临时覆盖） */}
                 <div className="border-b border-[var(--mote-border)] bg-[var(--mote-list)]/40 px-3 py-2">
-                  <div className="mb-1.5 text-[10.5px] font-medium text-[var(--mote-text-muted)]">
+                  <div className="mb-1.5 text-[11px] font-medium text-[var(--mote-text-muted)]">
                     {t("voice.writingStyleLabel")}
                   </div>
                   <div className="flex flex-wrap gap-1">
@@ -1294,7 +1272,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                       onClick={() => setSelectedStyle(null)}
                       className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
                         selectedStyle === null
-                          ? "bg-[var(--mote-accent-soft)] text-[var(--mote-accent)] ring-1 ring-[var(--mote-accent)]/35"
+                          ? "bg-[var(--mote-accent-soft)] text-[var(--mote-accent)]"
                           : "bg-[var(--mote-paper)]/70 text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
                       }`}
                     >
@@ -1309,7 +1287,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                           onClick={() => setSelectedStyle(st.id)}
                           className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
                             active
-                              ? "bg-[var(--mote-accent-soft)] text-[var(--mote-accent)] ring-1 ring-[var(--mote-accent)]/35"
+                              ? "bg-[var(--mote-accent-soft)] text-[var(--mote-accent)]"
                               : "bg-[var(--mote-paper)]/70 text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
                           }`}
                         >
@@ -1338,7 +1316,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                         <span className="block text-[11.5px] font-medium text-[var(--mote-text)]">
                           {t("voice.includeUserNotesLabel")}
                         </span>
-                        <span className="mt-0.5 block text-[10px] leading-snug text-[var(--mote-text-muted)]">
+                        <span className="mt-0.5 block text-[11px] leading-snug text-[var(--mote-text-muted)]">
                           {t("voice.includeUserNotesHint")}
                         </span>
                       </span>
@@ -1357,7 +1335,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                         setTemplateMenuOpen(false);
                         useMoteStore.getState().openSettings("ai");
                       }}
-                      className="flex shrink-0 items-center gap-1 rounded-md bg-[var(--mote-surface)] px-2 py-0.5 font-medium text-[var(--mote-accent)] ring-1 ring-[var(--mote-border)] hover:bg-[var(--mote-hover)]"
+                      className="flex shrink-0 items-center gap-1 rounded-md bg-[var(--mote-surface)] px-2 py-0.5 font-medium text-[var(--mote-accent)] hover:bg-[var(--mote-hover)]"
                     >
                       <Settings className="h-2.5 w-2.5" />
                       <span>{t("voice.goConfig")}</span>
@@ -1393,7 +1371,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                                 <span
                                   title={t("export.masterTooltip")}
                                   aria-label={t("export.masterTooltip")}
-                                  className="inline-flex shrink-0 items-center text-sky-600 dark:text-sky-400"
+                                  className="inline-flex shrink-0 items-center text-[var(--mote-text-muted)]"
                                 >
                                   <FileSpreadsheet className="h-3.5 w-3.5" />
                                 </span>
@@ -1401,16 +1379,16 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                             </span>
                             <div className="flex shrink-0 items-center gap-1">
                               {boundStyleName && (
-                                <span className="rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-secondary)]">
+                                <span className="rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[11px] text-[var(--mote-text-secondary)]">
                                   {boundStyleName}
                                 </span>
                               )}
                               {isUsed && (
-                                <span className="rounded bg-[var(--mote-accent-soft)] px-1.5 py-0.5 text-[10px] text-[var(--mote-accent)]">
+                                <span className="rounded bg-[var(--mote-accent-soft)] px-1.5 py-0.5 text-[11px] text-[var(--mote-accent)]">
                                   {t("voice.usedBadge")}
                                 </span>
                               )}
-                              <span className="rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
+                              <span className="rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[11px] text-[var(--mote-text-muted)]">
                                 {tpl.category}
                               </span>
                             </div>
@@ -1481,7 +1459,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                     <RefreshCw className="h-3 w-3 text-[var(--mote-text-muted)]" />
                     <span>{t("voice.chooseEngineTitle")}</span>
                   </div>
-                  <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
+                  <div className="mt-0.5 text-[11px] text-[var(--mote-text-muted)]">
                     {t("voice.chooseEngineSubtitle")}
                   </div>
                 </div>
@@ -1509,12 +1487,12 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                         {t("voice.retranscribeLight")}
                       </span>
                       {!lightAsrDownloaded && (
-                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
+                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[11px] text-[var(--mote-text-muted)]">
                           {t("voice.goDownload")}
                         </span>
                       )}
                     </div>
-                    <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
+                    <div className="mt-0.5 text-[11px] text-[var(--mote-text-muted)]">
                       {lightAsrDownloaded
                         ? t("voice.lightReadyDesc")
                         : t("voice.lightMissingDesc")}
@@ -1543,12 +1521,12 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                         {t("voice.retranscribeHigh")}
                       </span>
                       {!highAsrDownloaded && (
-                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
+                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[11px] text-[var(--mote-text-muted)]">
                           {t("voice.goDownload")}
                         </span>
                       )}
                     </div>
-                    <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
+                    <div className="mt-0.5 text-[11px] text-[var(--mote-text-muted)]">
                       {highAsrDownloaded
                         ? t("voice.highReadyDesc")
                         : t("voice.highMissingDesc")}
@@ -1577,12 +1555,12 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                         {t("voice.retranscribeCloud")}
                       </span>
                       {!remoteAsrConfigured && (
-                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
+                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[11px] text-[var(--mote-text-muted)]">
                           {t("voice.goConfig")}
                         </span>
                       )}
                     </div>
-                    <div className="mt-0.5 truncate text-[10.5px] text-[var(--mote-text-muted)]">
+                    <div className="mt-0.5 truncate text-[11px] text-[var(--mote-text-muted)]">
                       {remoteAsrConfigured
                         ? `${config?.asr_api_model || t("voice.openaiCompatibleApi")}`
                         : t("voice.cloudMissingDesc")}
@@ -1596,7 +1574,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
       </div>
 
       {isRetranscribingThis && retranscribingPreset && (
-        <div className="space-y-1.5 border-t border-[var(--mote-border)] bg-[var(--mote-accent-soft)]/25 px-3 py-2 text-[11.5px]">
+        <div className="space-y-1.5 border-t border-[var(--mote-border)]/50 bg-[var(--mote-accent-soft)]/25 px-3 py-2 text-[11.5px]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-2 text-[var(--mote-accent)]">
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
@@ -1634,7 +1612,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                     recordingId: currentRecording.id,
                   })
                 }
-                className="shrink-0 rounded-md border border-[var(--mote-border-strong)] bg-[var(--mote-card-fresh)] px-2 py-0.5 text-[11px] text-[var(--mote-text-secondary)] transition-colors hover:border-[var(--mote-danger)]/40 hover:bg-[var(--mote-danger-soft)] hover:text-[var(--mote-danger)] disabled:opacity-50"
+                className="shrink-0 rounded-md bg-[var(--mote-card-fresh)]/80 px-2 py-0.5 text-[11px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-danger-soft)] hover:text-[var(--mote-danger)] disabled:opacity-50 dark:bg-white/[0.06]"
               >
                 {retranscribeProgress?.cancelling
                   ? t("voice.retranscribeCancellingShort")
@@ -1660,7 +1638,7 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
       )}
 
       {!isRetranscribingThis && retranscribedBanner && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-emerald-500/20 bg-emerald-500/[0.06] px-3 py-1.5 text-[11.5px]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--mote-border)]/50 bg-emerald-500/[0.05] px-3 py-1.5 text-[11.5px]">
           <span className="text-emerald-700 dark:text-emerald-300">
             {t("voice.retranscribedDone")}
           </span>
@@ -1689,12 +1667,12 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
       {isGeneratingThis && !hideStreamingPreview && <SummaryGeneratingPanel />}
 
       {transcriptOpen && (
-        <div className="border-t border-[var(--mote-border)] px-3 py-2.5">
+        <div className="border-t border-[var(--mote-border)]/50 px-3 py-2.5">
           <div className="mb-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 text-[11px] text-[var(--mote-text-muted)]">
               <span>{t("voice.rawTranscript")}</span>
               {currentRecording?.dual_track && (
-                <span className="rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px]">
+                <span className="rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[11px]">
                   {t("voice.dualTrack")}
                 </span>
               )}
@@ -2078,21 +2056,21 @@ const TranscriptSegmentRow = React.memo(function TranscriptSegmentRow({
           type="button"
           onClick={() => onSeek(startSec)}
           title={translate("voice.jumpToTime", { time: tsLabel })}
-          className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition-colors ${
+          className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors ${
             isActive
               ? "bg-[var(--mote-accent)] text-white"
-              : "bg-[var(--mote-card-fresh)]/80 text-[var(--mote-accent)] ring-1 ring-[var(--mote-border)] hover:bg-[var(--mote-accent)] hover:text-white"
+              : "bg-[var(--mote-card-fresh)]/85 text-[var(--mote-accent)] hover:bg-[var(--mote-accent)] hover:text-white dark:bg-white/[0.06]"
           }`}
         >
           {tsLabel}
         </button>
       ) : (
-        <span className="mt-0.5 shrink-0 font-mono text-[10.5px] tabular-nums text-[var(--mote-text-muted)]">
+        <span className="mt-0.5 shrink-0 font-mono text-[11px] tabular-nums text-[var(--mote-text-muted)]">
           [{tsLabel}]
         </span>
       )}
       <span
-        className={`mt-0.5 shrink-0 rounded px-1.5 py-0.2 text-[10.5px] font-medium ${meta.badgeClass}`}
+        className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium ${meta.badgeClass}`}
       >
         {meta.label}
       </span>

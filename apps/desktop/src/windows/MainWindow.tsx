@@ -855,18 +855,18 @@ export function MainWindow() {
   const estimateSize = useCallback(
     (index: number) => {
       const row = streamRows[index];
-      if (!row) return 120;
+      if (!row) return 132;
       if (row.kind === "day-header") {
-        return row.isFirst ? 30 : 50;
+        return row.isFirst ? 34 : 58;
       }
-      if (density === "compact") return 54;
+      if (density === "compact") return 60;
       const card = useMoteStore.getState().cardsById[row.noteId];
-      if (!card) return 118;
+      if (!card) return 132;
       const bodyLen = card.body.length;
-      if (card.note.has_image || card.note.has_audio) return 248;
-      if (bodyLen > 360) return 260;
-      if (bodyLen > 120) return 156;
-      return 118;
+      if (card.note.has_image || card.note.has_audio) return 262;
+      if (bodyLen > 360) return 274;
+      if (bodyLen > 120) return 170;
+      return 132;
     },
     [streamRows, density],
   );
@@ -889,7 +889,7 @@ export function MainWindow() {
         const cached = instance.measurementsCache[Number(idxAttr)];
         if (cached && cached.size > 0) return cached.size;
       }
-      return 118;
+      return 132;
     },
     [],
   );
@@ -972,7 +972,7 @@ export function MainWindow() {
             }
           }}
           aria-hidden={settingsOpen || undefined}
-          className={`relative flex min-h-0 flex-1 flex-col overflow-hidden ${
+          className={`relative z-0 flex min-h-0 flex-1 flex-col overflow-hidden ${
             settingsOpen ? "pointer-events-none select-none" : ""
           }`}
         >
@@ -987,7 +987,7 @@ export function MainWindow() {
                   </div>
                 }
               >
-                <div className="min-h-0 flex-1 overflow-hidden">
+                <div className="relative z-0 min-h-0 flex-1 overflow-hidden">
                   <StreamExplorerView
                     data={explorerData}
                     loading={explorerLoading}
@@ -1017,7 +1017,7 @@ export function MainWindow() {
               </Suspense>
             </ErrorBoundary>
           ) : (
-            <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="relative z-0 flex min-h-0 flex-1 flex-col overflow-hidden">
               <div
                 ref={scrollContainerRef}
                 id="mote-stream-scroll"
@@ -1108,11 +1108,11 @@ export function MainWindow() {
                             className={`absolute left-0 top-0 w-full ${
                               row.kind === "card"
                                 ? isCardEditing
-                                  ? "z-20 pb-2.5"
-                                  : "z-0 pb-2.5 hover:z-20 focus-within:z-20"
+                                  ? "z-20 pb-4"
+                                  : "z-0 pb-4 hover:z-20 focus-within:z-20"
                                 : row.isFirst
-                                  ? "pt-0 pb-2.5"
-                                  : "pt-5 pb-2.5"
+                                  ? "pt-1 pb-3"
+                                  : "pt-7 pb-3"
                             }`}
                             style={{
                               transform: `translateY(${virtualRow.start - virtualizer.options.scrollMargin}px)`,
@@ -1121,12 +1121,11 @@ export function MainWindow() {
                             {row.kind === "day-header" ? (
                               <div
                                 id={`stream-day-${row.dayKey}`}
-                                className="flex items-center gap-3 px-1 select-none"
+                                className="flex items-center px-1 select-none"
                               >
                                 <span className="text-[11.5px] font-medium tracking-wide text-[var(--mote-text-muted)]">
                                   {row.label}
                                 </span>
-                                <div className="h-px flex-1 bg-[var(--mote-border)]" />
                               </div>
                             ) : (
                               <StreamCardItem noteId={row.noteId} isTrash={isTrash} />

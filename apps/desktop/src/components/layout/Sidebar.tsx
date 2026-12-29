@@ -40,9 +40,12 @@ interface TopicRowItem {
 
 const EMPTY_STREAMS: string[] = [];
 
-function readInitialRecentOpen(): boolean {
+const SIDEBAR_STREAMS_OPEN_KEY = "mote.sidebarStreamsOpen";
+const SIDEBAR_RECENT_OPEN_KEY = "mote.sidebarRecentOpen";
+
+function readSidebarSectionOpen(key: string): boolean {
   try {
-    const raw = window.localStorage.getItem("mote.sidebarRecentOpen");
+    const raw = window.localStorage.getItem(key);
     if (raw === "false") return false;
     if (raw === "true") return true;
   } catch {
@@ -88,17 +91,38 @@ export const Sidebar = React.memo(function Sidebar() {
   const [newStreamName, setNewStreamName] = useState("");
   const [renamingStream, setRenamingStream] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [recentSectionOpen, setRecentSectionOpen] = useState<boolean>(readInitialRecentOpen);
+  const [streamsSectionOpen, setStreamsSectionOpen] = useState<boolean>(() =>
+    readSidebarSectionOpen(SIDEBAR_STREAMS_OPEN_KEY),
+  );
+  const [recentSectionOpen, setRecentSectionOpen] = useState<boolean>(() =>
+    readSidebarSectionOpen(SIDEBAR_RECENT_OPEN_KEY),
+  );
   const [resizing, setResizing] = useState(false);
+
+  const persistSidebarSectionOpen = (key: string, open: boolean) => {
+    try {
+      window.localStorage.setItem(key, open ? "true" : "false");
+    } catch {
+      // 忽略无存储权限场景
+    }
+  };
+
+  const handleToggleStreamsOpen = () => {
+    setStreamsSectionOpen((prev) => {
+      const next = !prev;
+      persistSidebarSectionOpen(SIDEBAR_STREAMS_OPEN_KEY, next);
+      if (!next) {
+        setCreatingStream(false);
+        setRenamingStream(null);
+      }
+      return next;
+    });
+  };
 
   const handleToggleRecentOpen = () => {
     setRecentSectionOpen((prev) => {
       const next = !prev;
-      try {
-        window.localStorage.setItem("mote.sidebarRecentOpen", next ? "true" : "false");
-      } catch {
-        // 忽略无存储权限场景
-      }
+      persistSidebarSectionOpen(SIDEBAR_RECENT_OPEN_KEY, next);
       return next;
     });
   };
@@ -468,110 +492,142 @@ export const Sidebar = React.memo(function Sidebar() {
             </span>
           </button>
 
-          {/* 瀑布流小节（置顶流 + 最近最活跃流，默认最多 8 个，外加「全部瀑布流」全景台入口） */}
+          {/* 瀑布流小节（置顶流 + 最近最活跃流，默认最多 8 个，外加「全部瀑布流」全景台入口；支持点击标题折叠/展开） */}
           <div className="mt-3.5 flex shrink-0 flex-col">
-            <div className="mb-1 flex shrink-0 items-center justify-between px-2">
-              <span className="text-[11px] font-medium tracking-wide text-[var(--mote-text-muted)]">
-                {t("sidebar.streams")}
-              </span>
+            <div className="mb-1 flex shrink-0 items-center justify-between gap-1 px-1">
               <button
                 type="button"
-                onClick={() => {
+                aria-expanded={streamsSectionOpen}
+                onClick={handleToggleStreamsOpen}
+                title={streamsSectionOpen ? t("common.collapse") : t("common.expand")}
+                className="flex min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium tracking-wide text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text-secondary)]"
+              >
+                <ChevronRight
+                  className={`h-3 w-3 shrink-0 transition-transform duration-150 ${
+                    streamsSectionOpen ? "rotate-90" : ""
+                  }`}
+                />
+                <span className="truncate">{t("sidebar.streams")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!streamsSectionOpen) {
+                    setStreamsSectionOpen(true);
+                    persistSidebarSectionOpen(SIDEBAR_STREAMS_OPEN_KEY, true);
+                  }
                   setCreatingStream(true);
                   requestAnimationFrame(() => newInputRef.current?.focus());
                 }}
                 title={t("sidebar.newStream")}
-                className="flex h-5 w-5 items-center justify-center rounded-md text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
               >
                 <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
               </button>
             </div>
 
-            {creatingStream && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void handleCreateStream();
+            <div
+              className={`grid transition-[grid-template-rows,opacity] duration-150 ease-out ${
+                streamsSectionOpen
+                  ? "grid-rows-[1fr] opacity-100"
+                  : "grid-rows-[0fr] opacity-0"
+              }`}
+            >
+              <div
+                ref={(el) => {
+                  if (el) el.inert = !streamsSectionOpen;
                 }}
-                className="mb-1 shrink-0 px-1"
+                aria-hidden={!streamsSectionOpen || undefined}
+                className="overflow-hidden"
               >
-                <input
-                  ref={newInputRef}
-                  value={newStreamName}
-                  onChange={(e) => setNewStreamName(e.target.value)}
-                  onBlur={() => {
-                    if (!newStreamName.trim()) setCreatingStream(false);
-                  }}
-                  onKeyDown={(e) => {
-                    if (isImeComposing(e)) {
-                      if (e.key === "Enter") e.preventDefault();
-                      return;
-                    }
-                    if (e.key === "Escape") {
-                      setNewStreamName("");
-                      setCreatingStream(false);
-                    }
-                  }}
-                  placeholder={t("sidebar.newStreamPlaceholder")}
-                  className="h-7 w-full rounded-lg border border-[var(--mote-accent)]/50 bg-[var(--mote-card-fresh)] px-2.5 text-[12px] text-[var(--mote-text)] outline-none placeholder:text-[var(--mote-text-muted)]"
-                />
-              </form>
-            )}
-
-            {mainTopics.length === 0 ? (
-              <p className="px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
-                {t("sidebar.emptyStreams")}
-              </p>
-            ) : (
-              <div className="space-y-0.5">
-                {mainTopics.map((item) => (
-                  <TopicSidebarRow
-                    key={item.name}
-                    item={item}
-                    selected={!settingsOpen && viewTopics.includes(item.name)}
-                    renaming={renamingStream === item.name}
-                    renameDraft={renameDraft}
-                    renamePlaceholder={t("sidebar.renameStreamPlaceholder")}
-                    onSelect={() => {
-                      void setView({ kind: "topic", topic: item.name });
+                {creatingStream && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleCreateStream();
                     }}
-                    onStartRename={() => startRenameStream(item.name)}
-                    onRenameDraftChange={setRenameDraft}
-                    onCommitRename={() => void commitRenameStream(item.name)}
-                    onCancelRename={cancelRenameStream}
-                    onContextMenu={(e) => handleTopicContextMenu(e, item)}
-                  />
-                ))}
-              </div>
-            )}
+                    className="mb-1 shrink-0 px-1 pt-0.5"
+                  >
+                    <input
+                      ref={newInputRef}
+                      value={newStreamName}
+                      onChange={(e) => setNewStreamName(e.target.value)}
+                      onBlur={() => {
+                        if (!newStreamName.trim()) setCreatingStream(false);
+                      }}
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e)) {
+                          if (e.key === "Enter") e.preventDefault();
+                          return;
+                        }
+                        if (e.key === "Escape") {
+                          setNewStreamName("");
+                          setCreatingStream(false);
+                        }
+                      }}
+                      placeholder={t("sidebar.newStreamPlaceholder")}
+                      className="h-7 w-full rounded-lg border border-[var(--mote-accent)]/50 bg-[var(--mote-card-fresh)] px-2.5 text-[12px] text-[var(--mote-text)] outline-none placeholder:text-[var(--mote-text-muted)]"
+                    />
+                  </form>
+                )}
 
-            {/* 全部瀑布流（动态全景台与时光回放入口） */}
-            <div className="mt-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  if (settingsOpen) closeSettings();
-                  void setView({ kind: "explorer" });
-                }}
-                title={t("sidebar.allStreamsTooltip")}
-                className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-[12.5px] transition-colors ${
-                  isExplorerActive
-                    ? "bg-[var(--mote-active)] font-medium text-[var(--mote-accent)]"
-                    : "text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-                }`}
-              >
-                <Compass
-                  className={`h-3.5 w-3.5 shrink-0 ${
-                    isExplorerActive
-                      ? "text-[var(--mote-accent)]"
-                      : "text-[var(--mote-text-muted)]"
-                  }`}
-                  strokeWidth={1.8}
-                />
-                <span className="min-w-0 flex-1 truncate text-left">
-                  {t("sidebar.allStreams")}
-                </span>
-              </button>
+                {mainTopics.length === 0 ? (
+                  <p className="px-2.5 py-2 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
+                    {t("sidebar.emptyStreams")}
+                  </p>
+                ) : (
+                  <div className="space-y-0.5">
+                    {mainTopics.map((item) => (
+                      <TopicSidebarRow
+                        key={item.name}
+                        item={item}
+                        selected={!settingsOpen && viewTopics.includes(item.name)}
+                        renaming={renamingStream === item.name}
+                        renameDraft={renameDraft}
+                        renamePlaceholder={t("sidebar.renameStreamPlaceholder")}
+                        onSelect={() => {
+                          void setView({ kind: "topic", topic: item.name });
+                        }}
+                        onStartRename={() => startRenameStream(item.name)}
+                        onRenameDraftChange={setRenameDraft}
+                        onCommitRename={() => void commitRenameStream(item.name)}
+                        onCancelRename={cancelRenameStream}
+                        onContextMenu={(e) => handleTopicContextMenu(e, item)}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {/* 全部瀑布流（动态全景台与时光回放入口） */}
+                <div className="mt-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (settingsOpen) closeSettings();
+                      void setView({ kind: "explorer" });
+                    }}
+                    title={t("sidebar.allStreamsTooltip")}
+                    className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-[12.5px] transition-colors ${
+                      isExplorerActive
+                        ? "bg-[var(--mote-active)] font-medium text-[var(--mote-accent)]"
+                        : "text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                    }`}
+                  >
+                    <Compass
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        isExplorerActive
+                          ? "text-[var(--mote-accent)]"
+                          : "text-[var(--mote-text-muted)]"
+                      }`}
+                      strokeWidth={1.8}
+                    />
+                    <span className="min-w-0 flex-1 truncate text-left">
+                      {t("sidebar.allStreams")}
+                    </span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </nav>

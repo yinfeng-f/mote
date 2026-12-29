@@ -92,11 +92,11 @@ export function WaterfallNoteCard({
         e.stopPropagation();
         onOpen();
       }}
-      className="group relative cursor-pointer rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/92 p-3 pl-3.5 shadow-sm transition-[transform,opacity,border-color,background-color] hover:border-[var(--mote-accent)]/55 hover:bg-[var(--mote-card-fresh)]"
+      className="group relative cursor-pointer rounded-xl bg-[var(--mote-card-fresh)]/94 p-3.5 pl-4 shadow-[0_1px_3px_rgba(0,0,0,0.05),0_1px_2px_-1px_rgba(0,0,0,0.04)] transition-[transform,opacity,box-shadow,background-color] hover:bg-[var(--mote-card-fresh)] hover:shadow-[0_4px_14px_-4px_rgba(0,0,0,0.09),0_1px_3px_rgba(0,0,0,0.04)] dark:bg-[var(--mote-card-fresh)]/90 dark:shadow-[0_1px_4px_rgba(0,0,0,0.3)] dark:hover:bg-[var(--mote-surface-elevated)] dark:hover:shadow-[0_6px_18px_-6px_rgba(0,0,0,0.48)]"
     >
       <span
         aria-hidden="true"
-        className="absolute top-2.5 bottom-2.5 left-0 w-[3px] rounded-full"
+        className="absolute top-3 bottom-3 left-0 w-[3px] rounded-full"
         style={{
           background: `linear-gradient(180deg, ${leftCol}, ${accentMain})`,
         }}
@@ -127,7 +127,7 @@ export function WaterfallNoteCard({
 
       <div
         onClick={(e) => e.stopPropagation()}
-        className="mt-2 flex flex-wrap items-center gap-1.5"
+        className="mt-2.5 flex flex-wrap items-center gap-1.5"
       >
         {note.topics.map((topic) => {
           const tagKey = `${note.id}||${topic}`;
@@ -146,10 +146,10 @@ export function WaterfallNoteCard({
                   onArmTag(tagKey);
                 }
               }}
-              className={`inline-flex cursor-pointer items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] transition-colors ${
+              className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-[11px] transition-colors ${
                 armed
-                  ? "border-[var(--mote-danger)]/60 bg-[var(--mote-danger-soft)] text-[var(--mote-text)]"
-                  : "border-[var(--mote-border)] bg-[var(--mote-surface)]/80 text-[var(--mote-text-secondary)] hover:border-[var(--mote-border-strong)]"
+                  ? "bg-[var(--mote-danger-soft)] text-[var(--mote-danger)]"
+                  : "bg-[var(--mote-hover)] text-[var(--mote-text-secondary)] hover:bg-[var(--mote-border)] hover:text-[var(--mote-text)]"
               }`}
             >
               <span
@@ -181,10 +181,10 @@ export function WaterfallNoteCard({
           onClick={onToggleAdd}
           title={copy.addTagTooltip}
           aria-label={copy.addTagTooltip}
-          className={`inline-flex h-5 w-5 items-center justify-center rounded-md border border-dashed text-[11px] transition-[opacity,border-color,color,background-color] ${
+          className={`inline-flex h-5 w-5 items-center justify-center rounded-md text-[11px] transition-[opacity,color,background-color] ${
             isAdding
-              ? "border-[var(--mote-accent)] bg-[var(--mote-accent-soft)] text-[var(--mote-accent)] opacity-100"
-              : "border-[var(--mote-border-strong)] text-[var(--mote-text-muted)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:border-[var(--mote-accent)] hover:text-[var(--mote-accent)]"
+              ? "bg-[var(--mote-accent-soft)] text-[var(--mote-accent)] opacity-100"
+              : "bg-[var(--mote-hover)]/80 text-[var(--mote-text-muted)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--mote-border)] hover:text-[var(--mote-text)]"
           }`}
         >
           {isBusy ? (
@@ -198,7 +198,7 @@ export function WaterfallNoteCard({
       {isAdding && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="mt-2 space-y-1.5 rounded-xl border border-[var(--mote-accent)]/40 bg-[var(--mote-surface-elevated)] p-2 shadow-xl"
+          className="mt-2.5 space-y-1.5 rounded-xl bg-[var(--mote-surface-elevated)] p-2 shadow-[var(--mote-shadow-subtle)]"
         >
           <div className="flex items-center gap-1.5">
             <input
@@ -231,7 +231,7 @@ export function WaterfallNoteCard({
                 }
               }}
               placeholder={copy.addTagPlaceholder}
-              className="h-7 flex-1 rounded-lg border border-[var(--mote-border)] bg-[var(--mote-card-fresh)] px-2.5 text-[11.5px] text-[var(--mote-text)] outline-none placeholder:text-[var(--mote-text-muted)] focus:border-[var(--mote-accent)]"
+              className="h-7 flex-1 rounded-lg border border-transparent bg-[var(--mote-hover)] px-2.5 text-[11.5px] text-[var(--mote-text)] outline-none placeholder:text-[var(--mote-text-muted)] focus:border-[var(--mote-accent)]/45 focus:bg-[var(--mote-card-fresh)]"
             />
             <button
               type="button"

@@ -38,6 +38,7 @@ import type {
   RerankerPreset,
 } from "@/types/mote";
 import { ApiProfileModal } from "./ApiProfileModal";
+import { ModelSelect, type ModelSelectOption } from "./ModelSelect";
 import {
   DisclosureRow,
   SegmentedControl,
@@ -95,6 +96,12 @@ const LOCAL_RERANK_PRESETS: Array<{
     meta: "~570MB · 8192 ctx",
     descKey: "settings.ai.rerankBgeDesc",
   },
+  {
+    id: "qwen3-reranker-0.6b-int8",
+    nameKey: "settings.ai.rerankQwen3Name",
+    meta: "~572MB · 32K ctx",
+    descKey: "settings.ai.rerankQwen3Desc",
+  },
 ];
 
 const LOCAL_ASR_PRESETS: Array<{
@@ -136,6 +143,17 @@ const ROLE_BADGE_KEY: Record<ApiProfileRole, TranslationKey> = {
 function isHardwareAllowed(check?: ModelHardwareCheck | null): boolean {
   if (!check) return true;
   return check.level !== "blocked" && check.can_download !== false;
+}
+
+function extractHostLabel(baseUrl: string): string {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.host || trimmed;
+  } catch {
+    return trimmed.replace(/^https?:\/\//i, "").split("/")[0] || trimmed;
+  }
 }
 
 interface AiModelsTabProps {
@@ -687,10 +705,6 @@ export function AiModelsTab({
   };
 
   const handleSelectLlm = async (val: string) => {
-    if (val === "__new_llm__") {
-      openModal(null, "llm");
-      return;
-    }
     if (val === "none") {
       await commitPatch(
         withPreservedLegacyProfiles(config, {
@@ -711,10 +725,6 @@ export function AiModelsTab({
   };
 
   const handleSelectEmbed = async (val: string) => {
-    if (val === "__new_embedding__") {
-      openModal(null, "embedding");
-      return;
-    }
     setCautionConfirmKey(null);
     if (val === "lexical") {
       await commitPatch(
@@ -755,10 +765,6 @@ export function AiModelsTab({
   };
 
   const handleSelectRerank = async (val: string) => {
-    if (val === "__new_rerank__") {
-      openModal(null, "rerank");
-      return;
-    }
     setCautionConfirmKey(null);
     if (val === "disabled") {
       await commitPatch(
@@ -793,10 +799,6 @@ export function AiModelsTab({
   };
 
   const handleSelectAsr = async (val: string) => {
-    if (val === "__new_asr__") {
-      openModal(null, "asr");
-      return;
-    }
     setCautionConfirmKey(null);
     if (val === "disabled") {
       await commitPatch(
@@ -1314,7 +1316,7 @@ export function AiModelsTab({
     if (opts.isDownloading) {
       const pct = Math.max(3, Math.min(100, opts.downloadPct));
       return (
-        <div className="mt-2.5 space-y-1.5 rounded-lg border border-[var(--mote-border)] bg-[var(--mote-paper)] px-3 py-2">
+        <div className="mt-2.5 space-y-1.5 rounded-lg bg-[var(--mote-hover)]/75 px-3 py-2">
           <div className="flex items-center justify-between gap-2 text-[11.5px]">
             <span className="truncate text-[var(--mote-text-muted)]">
               {opts.downloadMessage || t("settings.ai.downloading")}
@@ -1335,26 +1337,29 @@ export function AiModelsTab({
 
     if (confirming) {
       return (
-        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-500/[0.09] px-3 py-2 text-[11.5px]">
-          <span className="text-amber-800 dark:text-amber-200">
-            {opts.check?.estimated_peak_mb
-              ? t("settings.model.cautionConfirmPrompt", {
-                  peak: formatPeakMemoryShort(opts.check.estimated_peak_mb),
-                })
-              : t("settings.voice.highCautionConfirm")}
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--mote-hover)] px-3 py-2 text-[11.5px]">
+          <span className="flex min-w-0 items-center gap-2 text-[var(--mote-text-secondary)]">
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+            <span>
+              {opts.check?.estimated_peak_mb
+                ? t("settings.model.cautionConfirmPrompt", {
+                    peak: formatPeakMemoryShort(opts.check.estimated_peak_mb),
+                  })
+                : t("settings.voice.highCautionConfirm")}
+            </span>
           </span>
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => setCautionConfirmKey(null)}
-              className="rounded-md px-2 py-0.5 text-[11px] text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)]"
+              className="rounded-md px-2 py-0.5 text-[11px] text-[var(--mote-text-secondary)] hover:bg-[var(--mote-border)]"
             >
               {t("common.cancel")}
             </button>
             <button
               type="button"
               onClick={() => opts.onDownload(true)}
-              className="rounded-md bg-amber-600 px-2.5 py-0.5 text-[11px] font-medium text-white hover:bg-amber-700"
+              className="rounded-md bg-[var(--mote-accent)] px-2.5 py-0.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90"
             >
               {t("settings.voice.confirmContinueDownload")}
             </button>
@@ -1413,21 +1418,28 @@ export function AiModelsTab({
 
           {smoke && (
             <div
-              className={`rounded-lg border px-2.5 py-1 text-[11px] ${
+              className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] ${
                 smoke.ok
-                  ? "border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-700 dark:text-emerald-300"
-                  : "border-red-500/30 bg-red-500/[0.07] text-red-600 dark:text-red-400"
+                  ? "bg-[var(--mote-hover)]/75 text-[var(--mote-text-secondary)]"
+                  : "bg-[var(--mote-danger-soft)]/75 text-[var(--mote-danger)]"
               }`}
             >
-              {smoke.ok
-                ? t("settings.voice.smokePass", {
-                    load: smoke.load_ms,
-                    infer: smoke.infer_ms,
-                    rtf: smoke.rtf.toFixed(3),
-                  })
-                : t("settings.voice.smokeFail", {
-                    msg: smoke.message || t("settings.voice.modelLoadFailed"),
-                  })}
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                  smoke.ok ? "bg-emerald-500" : "bg-red-500"
+                }`}
+              />
+              <span>
+                {smoke.ok
+                  ? t("settings.voice.smokePass", {
+                      load: smoke.load_ms,
+                      infer: smoke.infer_ms,
+                      rtf: smoke.rtf.toFixed(3),
+                    })
+                  : t("settings.voice.smokeFail", {
+                      msg: smoke.message || t("settings.voice.modelLoadFailed"),
+                    })}
+              </span>
             </div>
           )}
         </div>
@@ -1436,10 +1448,10 @@ export function AiModelsTab({
 
     return (
       <div
-        className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2 text-[11.5px] ${
+        className={`mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg px-3 py-2 text-[11.5px] ${
           blocked
-            ? "border-red-500/35 bg-red-500/[0.04]"
-            : "border-[var(--mote-border)] bg-[var(--mote-paper)]/65"
+            ? "bg-[var(--mote-danger-soft)]/70"
+            : "bg-[var(--mote-hover)]/75"
         }`}
       >
         <div className="min-w-0 flex-1" title={tooltip}>
@@ -1456,7 +1468,7 @@ export function AiModelsTab({
           <p
             className={`mt-0.5 truncate ${
               blocked
-                ? "text-red-600 dark:text-red-400"
+                ? "text-[var(--mote-danger)]"
                 : "text-[var(--mote-text-muted)]"
             }`}
           >
@@ -1481,6 +1493,125 @@ export function AiModelsTab({
       </div>
     );
   };
+
+  const localProviderLabel = t("settings.models.localProvider");
+
+  const makeApiOption = (
+    p: ApiProfile,
+    valuePrefix = "",
+  ): ModelSelectOption => {
+    const host = extractHostLabel(p.base_url);
+    const health = profileHealth[p.id];
+    const subtitleParts = [
+      host || null,
+      health?.ok && health.latencyMs ? `${health.latencyMs}ms` : null,
+    ].filter(Boolean);
+    return {
+      value: `${valuePrefix}${p.id}`,
+      title: p.model,
+      provider: p.name,
+      subtitle: subtitleParts.join(" · ") || undefined,
+    };
+  };
+
+  const llmOptions: ModelSelectOption[] = [
+    ...llmProfiles.map((p) => makeApiOption(p)),
+    {
+      value: "none",
+      title: t("settings.models.notEnabled"),
+    },
+  ];
+
+  const asrOptions: ModelSelectOption[] = [
+    ...(asrSelectValue === "remote-unconfigured"
+      ? [
+          {
+            value: "remote-unconfigured",
+            title: t("settings.models.notEnabled"),
+            disabled: true,
+          },
+        ]
+      : []),
+    ...LOCAL_ASR_PRESETS.map((preset) => {
+      const info = asrPresetsSnapshot?.presets.find(
+        (p) => p.preset === preset.id,
+      );
+      const tier = getHardwareTierDisplay(info?.hardware_check, t);
+      const sizeText = `~${info?.approx_size_mb ?? preset.fallbackSizeMb}MB`;
+      const subtitle = [
+        sizeText,
+        tier.label,
+        info?.downloaded ? t("settings.models.hwReadyTag") : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        value: `local::${preset.id}`,
+        title: preset.fallbackName,
+        provider: localProviderLabel,
+        subtitle,
+      };
+    }),
+    ...asrProfiles.map((p) => makeApiOption(p, "api::")),
+    {
+      value: "disabled",
+      title: t("settings.models.asrDisabledOption"),
+    },
+  ];
+
+  const embedOptions: ModelSelectOption[] = [
+    ...LOCAL_EMBED_PRESETS.map((preset) => {
+      const info = effectiveModelSnapshot?.presets.find(
+        (p) => p.preset === preset.id,
+      );
+      const tier = getHardwareTierDisplay(info?.hardware_check, t);
+      const subtitle = [
+        preset.meta,
+        tier.label,
+        info?.downloaded ? t("settings.models.hwReadyTag") : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        value: `local::${preset.id}`,
+        title: preset.name,
+        provider: localProviderLabel,
+        subtitle,
+      };
+    }),
+    ...embedProfiles.map((p) => makeApiOption(p, "api::")),
+    {
+      value: "lexical",
+      title: t("settings.models.lexicalCloseOption"),
+    },
+  ];
+
+  const rerankOptions: ModelSelectOption[] = [
+    {
+      value: "disabled",
+      title: t("settings.models.rerankBuiltinOption"),
+    },
+    ...LOCAL_RERANK_PRESETS.map((preset) => {
+      const info = rerankerSnapshot?.presets.find(
+        (p) => p.preset === preset.id,
+      );
+      const tier = getHardwareTierDisplay(info?.hardware_check, t);
+      const subtitle = [
+        preset.meta,
+        tier.label,
+        info?.downloaded ? t("settings.models.hwReadyTag") : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      return {
+        value: `local::${preset.id}`,
+        title: t(preset.nameKey),
+        provider: localProviderLabel,
+        subtitle,
+      };
+    }),
+    ...rerankProfiles.map((p) => makeApiOption(p, "api::")),
+  ];
 
   return (
     <div className="space-y-6">
@@ -1536,7 +1667,7 @@ export function AiModelsTab({
                     <span className="truncate text-[13px] font-medium text-[var(--mote-text)]">
                       {p.name}
                     </span>
-                    <span className="shrink-0 rounded border border-[var(--mote-border)] bg-[var(--mote-paper)] px-1.5 py-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
+                    <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
                       {t(ROLE_BADGE_KEY[p.role])}
                     </span>
                     {isActive && (
@@ -1673,9 +1804,9 @@ export function AiModelsTab({
                   <span
                     className={`shrink-0 font-mono text-[11px] ${
                       s.status === "done"
-                        ? "text-emerald-600 dark:text-emerald-400"
+                        ? "text-[var(--mote-text-secondary)]"
                         : s.status === "failed"
-                          ? "text-red-500"
+                          ? "text-[var(--mote-danger)]"
                           : "text-[var(--mote-text-muted)]"
                     }`}
                   >
@@ -1709,28 +1840,13 @@ export function AiModelsTab({
                 {t("settings.models.chatSlotHint")}
               </p>
             </div>
-            <div className="relative w-full shrink-0 sm:w-[270px]">
-              <select
-                aria-label={t("settings.models.chatSlotLabel")}
+            <div className="w-full shrink-0 sm:w-[270px]">
+              <ModelSelect
+                ariaLabel={t("settings.models.chatSlotLabel")}
                 value={llmSelectValue}
-                onChange={(e) => void handleSelectLlm(e.target.value)}
-                className="w-full appearance-none rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-8 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              >
-                <option value="none">{t("settings.models.notEnabled")}</option>
-                {llmProfiles.length > 0 && (
-                  <optgroup label={t("settings.models.configuredApisGroup")}>
-                    {llmProfiles.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} · {p.model}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                <option value="__new_llm__">
-                  {t("settings.models.addChatApiOption")}
-                </option>
-              </select>
-              <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mote-text-muted)]" />
+                options={llmOptions}
+                onChange={(val) => void handleSelectLlm(val)}
+              />
             </div>
           </div>
 
@@ -1745,54 +1861,13 @@ export function AiModelsTab({
                   {t("settings.models.asrSlotHint")}
                 </p>
               </div>
-              <div className="relative w-full shrink-0 sm:w-[270px]">
-                <select
-                  aria-label={t("settings.models.asrSlotLabel")}
+              <div className="w-full shrink-0 sm:w-[270px]">
+                <ModelSelect
+                  ariaLabel={t("settings.models.asrSlotLabel")}
                   value={asrSelectValue}
-                  onChange={(e) => void handleSelectAsr(e.target.value)}
-                  className="w-full appearance-none rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-8 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                >
-                  {asrSelectValue === "remote-unconfigured" && (
-                    <option value="remote-unconfigured" disabled>
-                      {t("settings.models.notEnabled")}
-                    </option>
-                  )}
-                  <optgroup label={t("settings.models.localModelsGroup")}>
-                    {LOCAL_ASR_PRESETS.map((preset) => {
-                      const info = asrPresetsSnapshot?.presets.find(
-                        (p) => p.preset === preset.id,
-                      );
-                      const tier = getHardwareTierDisplay(
-                        info?.hardware_check,
-                        t,
-                      );
-                      const readyTag = info?.downloaded
-                        ? ` · ${t("settings.models.hwReadyTag")}`
-                        : "";
-                      return (
-                        <option key={preset.id} value={`local::${preset.id}`}>
-                          {info?.display_name || preset.fallbackName} ·{" "}
-                          {tier.label}
-                          {readyTag}
-                        </option>
-                      );
-                    })}
-                  </optgroup>
-                  <optgroup label={t("settings.models.remoteApisGroup")}>
-                    {asrProfiles.map((p) => (
-                      <option key={p.id} value={`api::${p.id}`}>
-                        {p.name} · {p.model}
-                      </option>
-                    ))}
-                    <option value="__new_asr__">
-                      {t("settings.models.addAsrApiOption")}
-                    </option>
-                  </optgroup>
-                  <option value="disabled">
-                    {t("settings.models.asrDisabledOption")}
-                  </option>
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mote-text-muted)]" />
+                  options={asrOptions}
+                  onChange={(val) => void handleSelectAsr(val)}
+                />
               </div>
             </div>
 
@@ -1911,50 +1986,13 @@ export function AiModelsTab({
                     {t("settings.models.embedSlotHint")}
                   </p>
                 </div>
-                <div className="relative w-full shrink-0 sm:w-[270px]">
-                  <select
-                    aria-label={t("settings.models.embedSlotLabel")}
+                <div className="w-full shrink-0 sm:w-[270px]">
+                  <ModelSelect
+                    ariaLabel={t("settings.models.embedSlotLabel")}
                     value={embedSelectValue}
-                    onChange={(e) => void handleSelectEmbed(e.target.value)}
-                    className="w-full appearance-none rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-8 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                  >
-                    <optgroup label={t("settings.models.localModelsGroup")}>
-                      {LOCAL_EMBED_PRESETS.map((preset) => {
-                        const info = effectiveModelSnapshot?.presets.find(
-                          (p) => p.preset === preset.id,
-                        );
-                        const tier = getHardwareTierDisplay(
-                          info?.hardware_check,
-                          t,
-                        );
-                        const readyTag = info?.downloaded
-                          ? ` · ${t("settings.models.hwReadyTag")}`
-                          : "";
-                        return (
-                          <option key={preset.id} value={`local::${preset.id}`}>
-                            {preset.name} · {tier.label}
-                            {readyTag}
-                          </option>
-                        );
-                      })}
-                    </optgroup>
-                    <optgroup label={t("settings.models.remoteApisGroup")}>
-                      {embedProfiles.map((p) => (
-                        <option key={p.id} value={`api::${p.id}`}>
-                          {p.name} · {p.model}
-                        </option>
-                      ))}
-                      <option value="__new_embedding__">
-                        {t("settings.models.addEmbedApiOption")}
-                      </option>
-                    </optgroup>
-                    <optgroup label={t("settings.models.lexicalGroup")}>
-                      <option value="lexical">
-                        {t("settings.models.lexicalCloseOption")}
-                      </option>
-                    </optgroup>
-                  </select>
-                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mote-text-muted)]" />
+                    options={embedOptions}
+                    onChange={(val) => void handleSelectEmbed(val)}
+                  />
                 </div>
               </div>
 
@@ -2012,48 +2050,13 @@ export function AiModelsTab({
                     {t("settings.models.rerankSlotHint")}
                   </p>
                 </div>
-                <div className="relative w-full shrink-0 sm:w-[270px]">
-                  <select
-                    aria-label={t("settings.models.rerankSlotLabel")}
+                <div className="w-full shrink-0 sm:w-[270px]">
+                  <ModelSelect
+                    ariaLabel={t("settings.models.rerankSlotLabel")}
                     value={rerankSelectValue}
-                    onChange={(e) => void handleSelectRerank(e.target.value)}
-                    className="w-full appearance-none rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-8 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                  >
-                    <option value="disabled">
-                      {t("settings.models.rerankBuiltinOption")}
-                    </option>
-                    <optgroup label={t("settings.models.localModelsGroup")}>
-                      {LOCAL_RERANK_PRESETS.map((preset) => {
-                        const info = rerankerSnapshot?.presets.find(
-                          (p) => p.preset === preset.id,
-                        );
-                        const tier = getHardwareTierDisplay(
-                          info?.hardware_check,
-                          t,
-                        );
-                        const readyTag = info?.downloaded
-                          ? ` · ${t("settings.models.hwReadyTag")}`
-                          : "";
-                        return (
-                          <option key={preset.id} value={`local::${preset.id}`}>
-                            {t(preset.nameKey)} · {tier.label}
-                            {readyTag}
-                          </option>
-                        );
-                      })}
-                    </optgroup>
-                    <optgroup label={t("settings.models.remoteApisGroup")}>
-                      {rerankProfiles.map((p) => (
-                        <option key={p.id} value={`api::${p.id}`}>
-                          {p.name} · {p.model}
-                        </option>
-                      ))}
-                      <option value="__new_rerank__">
-                        {t("settings.models.addRerankApiOption")}
-                      </option>
-                    </optgroup>
-                  </select>
-                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mote-text-muted)]" />
+                    options={rerankOptions}
+                    onChange={(val) => void handleSelectRerank(val)}
+                  />
                 </div>
               </div>
 

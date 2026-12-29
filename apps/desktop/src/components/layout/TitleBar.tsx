@@ -299,7 +299,7 @@ export const TitleBar = React.memo(function TitleBar({
   return (
     <header
       data-tauri-drag-region
-      className="relative z-20 flex h-[42px] shrink-0 select-none items-center justify-between gap-2 bg-[var(--mote-paper)] px-3"
+      className="relative z-30 flex h-[42px] shrink-0 select-none items-center justify-between gap-2 bg-[var(--mote-paper)] px-3"
     >
       {/* 左侧：边栏展开时仅展示当前视图眉标；边栏收起/窄屏时预留红绿灯位并恢复下拉切换器 */}
       <div

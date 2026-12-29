@@ -556,7 +556,7 @@ export function StreamExplorerView({
                   }
                 }}
                 placeholder={copy.searchPlaceholder}
-                className="h-8 w-full rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/85 pr-7 pl-8 text-[12px] text-[var(--mote-text)] outline-none transition-colors placeholder:text-[var(--mote-text-muted)] focus:border-[var(--mote-accent)]"
+                className="h-8 w-full rounded-xl border border-transparent bg-[var(--mote-hover)]/80 pr-7 pl-8 text-[12px] text-[var(--mote-text)] outline-none transition-colors placeholder:text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] focus:border-[var(--mote-accent)]/40 focus:bg-[var(--mote-card-fresh)]"
               />
               {queryDraft ? (
                 <button
@@ -570,7 +570,7 @@ export function StreamExplorerView({
                 </button>
               ) : (
                 !searchFocused && (
-                  <kbd className="pointer-events-none absolute top-1/2 right-2 inline-flex h-[18px] min-w-[18px] -translate-y-1/2 items-center justify-center rounded border border-[var(--mote-border)] bg-[var(--mote-surface)] px-1 font-mono text-[10px] text-[var(--mote-text-muted)]">
+                  <kbd className="pointer-events-none absolute top-1/2 right-2 inline-flex h-[18px] min-w-[18px] -translate-y-1/2 items-center justify-center rounded bg-[var(--mote-surface)]/80 px-1 font-mono text-[10px] text-[var(--mote-text-muted)]">
                     /
                   </kbd>
                 )
@@ -662,7 +662,7 @@ export function StreamExplorerView({
                       key={topic}
                       className="inline-flex shrink-0 items-center gap-1.5"
                     >
-                      <span className="inline-flex h-7 items-center gap-1.5 rounded-xl border border-[var(--mote-accent)]/35 bg-[var(--mote-accent-soft)] pr-1.5 pl-2.5 text-[12px] font-medium text-[var(--mote-text)]">
+                      <span className="inline-flex h-7 items-center gap-1.5 rounded-xl bg-[var(--mote-accent-soft)] pr-1.5 pl-2.5 text-[12px] font-medium text-[var(--mote-text)]">
                         <span
                           className="h-1.5 w-1.5 shrink-0 rounded-full"
                           style={{
@@ -685,14 +685,14 @@ export function StreamExplorerView({
                 })}
 
                 {activeTimeBadge && (
-                  <span className="inline-flex h-7 shrink-0 items-center gap-1 rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-card-fresh)] pr-1.5 pl-2 text-[11.5px] font-mono text-[var(--mote-text-secondary)]">
+                  <span className="inline-flex h-7 shrink-0 items-center gap-1 rounded-xl bg-[var(--mote-hover)] pr-1.5 pl-2 text-[11.5px] font-mono text-[var(--mote-text-secondary)]">
                     <Mountain className="h-3 w-3 text-[var(--mote-accent)]" />
                     <span>{activeTimeBadge}</span>
                     <button
                       type="button"
                       onClick={() => onTimeRangeChange(null, null)}
                       aria-label={copy.climbClearSlice}
-                      className="flex h-4 w-4 items-center justify-center rounded-full text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                      className="flex h-4 w-4 items-center justify-center rounded-full text-[var(--mote-text-muted)] hover:bg-[var(--mote-border)] hover:text-[var(--mote-text)]"
                     >
                       <X className="h-2.5 w-2.5" strokeWidth={2.2} />
                     </button>
@@ -730,10 +730,10 @@ export function StreamExplorerView({
                 setActivePopover((prev) => (prev === "time" ? null : "time"))
               }
               aria-expanded={activePopover === "time"}
-              className={`inline-flex h-8 items-center gap-1.5 rounded-xl border px-2.5 text-[12px] transition-colors ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-xl px-2.5 text-[12px] transition-colors ${
                 activePopover === "time" || hasTimeFilter
-                  ? "border-[var(--mote-accent)] bg-[var(--mote-accent-soft)] font-medium text-[var(--mote-text)]"
-                  : "border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/70 text-[var(--mote-text-secondary)] hover:border-[var(--mote-border-strong)] hover:text-[var(--mote-text)]"
+                  ? "bg-[var(--mote-accent-soft)] font-medium text-[var(--mote-text)]"
+                  : "bg-[var(--mote-hover)]/70 text-[var(--mote-text-secondary)] hover:bg-[var(--mote-border)] hover:text-[var(--mote-text)]"
               }`}
             >
               <Mountain className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -745,10 +745,10 @@ export function StreamExplorerView({
               onClick={onToggleIncludeArchived}
               aria-pressed={includeArchived}
               title={copy.showArchived}
-              className={`inline-flex h-8 items-center gap-1 rounded-xl border px-2.5 text-[12px] transition-colors ${
+              className={`inline-flex h-8 items-center gap-1 rounded-xl px-2.5 text-[12px] transition-colors ${
                 includeArchived
-                  ? "border-[var(--mote-accent)]/50 bg-[var(--mote-accent-soft)] font-medium text-[var(--mote-accent)]"
-                  : "border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/70 text-[var(--mote-text-secondary)] hover:border-[var(--mote-border-strong)] hover:text-[var(--mote-text)]"
+                  ? "bg-[var(--mote-accent-soft)] font-medium text-[var(--mote-accent)]"
+                  : "bg-[var(--mote-hover)]/70 text-[var(--mote-text-secondary)] hover:bg-[var(--mote-border)] hover:text-[var(--mote-text)]"
               }`}
             >
               <Archive className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -759,7 +759,7 @@ export function StreamExplorerView({
               type="button"
               onClick={() => setResetSignal((n) => n + 1)}
               title={copy.graphResetView}
-              className="inline-flex h-8 items-center gap-1 rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/70 px-2.5 text-[12px] text-[var(--mote-text-secondary)] transition-colors hover:border-[var(--mote-border-strong)] hover:text-[var(--mote-text)]"
+              className="inline-flex h-8 items-center gap-1 rounded-xl bg-[var(--mote-hover)]/70 px-2.5 text-[12px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-border)] hover:text-[var(--mote-text)]"
             >
               <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span className="hidden sm:inline">{copy.resetView}</span>
@@ -896,10 +896,10 @@ export function StreamExplorerView({
                             key={item.id}
                             type="button"
                             onClick={() => handleQuickTimeClick(item.id)}
-                            className={`h-7 rounded-xl border px-2.5 text-[11.5px] font-medium transition-colors ${
+                            className={`h-7 rounded-xl px-2.5 text-[11.5px] font-medium transition-colors ${
                               active
-                                ? "border-[var(--mote-accent)] bg-[var(--mote-accent)] text-[var(--mote-card-fresh)]"
-                                : "border-[var(--mote-border)] bg-[var(--mote-surface)]/80 text-[var(--mote-text-secondary)] hover:border-[var(--mote-border-strong)] hover:text-[var(--mote-text)]"
+                                ? "bg-[var(--mote-accent)] text-[var(--mote-card-fresh)]"
+                                : "bg-[var(--mote-hover)]/75 text-[var(--mote-text-secondary)] hover:bg-[var(--mote-border)] hover:text-[var(--mote-text)]"
                             }`}
                           >
                             {item.label}
@@ -1028,7 +1028,7 @@ export function StreamExplorerView({
               <h2 className="truncate text-[13.5px] font-semibold tracking-tight text-[var(--mote-text)]">
                 {waterfallTitle}
               </h2>
-              <span className="shrink-0 rounded-full border border-[var(--mote-accent)]/30 bg-[var(--mote-accent-soft)] px-2 py-0.5 font-mono text-[11px] text-[var(--mote-accent)]">
+              <span className="shrink-0 rounded-full bg-[var(--mote-accent-soft)] px-2 py-0.5 font-mono text-[11px] text-[var(--mote-accent)]">
                 {copy.waterfallNotesBadge(matchedNotes)}
               </span>
             </div>
@@ -1052,19 +1052,19 @@ export function StreamExplorerView({
                 setAddTagQuery("");
               }
             }}
-            className="mote-scroll relative z-10 flex-1 space-y-2.5 overflow-y-auto px-4 pt-1 pb-6"
+            className="mote-scroll relative z-10 flex-1 space-y-3 overflow-y-auto px-4 pt-1 pb-6"
           >
             {isFilterSyncing && previewNotes.length === 0 ? (
-              <div className="space-y-2.5 pt-1">
+              <div className="space-y-3 pt-1">
                 {[0, 1, 2].map((i) => (
                   <div
                     key={i}
-                    className="h-[88px] animate-pulse rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/70"
+                    className="h-[88px] animate-pulse rounded-xl bg-[var(--mote-list)]/80"
                   />
                 ))}
               </div>
             ) : previewNotes.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/90 px-4 py-8 text-center">
+              <div className="rounded-xl bg-[var(--mote-list)]/70 px-4 py-8 text-center">
                 <p className="text-[12.5px] font-medium text-[var(--mote-text-secondary)]">
                   {copy.previewEmptyTitle}
                 </p>
@@ -1117,7 +1117,7 @@ export function StreamExplorerView({
                     e.stopPropagation();
                     setRelatedExpanded((v) => !v);
                   }}
-                  className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--mote-border)]/80 bg-[var(--mote-surface)]/80 px-3 py-2 text-left transition-colors hover:border-[var(--mote-border-strong)]"
+                  className="flex w-full items-center justify-between gap-2 rounded-xl bg-[var(--mote-list)]/80 px-3.5 py-2 text-left transition-colors hover:bg-[var(--mote-list)]"
                 >
                   <div className="flex min-w-0 items-center gap-1.5">
                     <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--mote-accent)] opacity-80" />
@@ -1139,7 +1139,7 @@ export function StreamExplorerView({
                       animate={{ opacity: 1, height: "auto" }}
                       exit={reducedMotion ? undefined : { opacity: 0, height: 0 }}
                       transition={{ duration: 0.16 }}
-                      className="mt-2 space-y-2 overflow-hidden"
+                      className="mt-2.5 space-y-2.5 overflow-hidden"
                     >
                       <p className="px-1 text-[10.5px] text-[var(--mote-text-muted)]">
                         {copy.relatedSectionHint}
@@ -1157,7 +1157,7 @@ export function StreamExplorerView({
                               e.stopPropagation();
                               handleOpenRelatedNote(note);
                             }}
-                            className="group relative cursor-pointer rounded-xl border border-dashed border-[var(--mote-border-strong)]/80 bg-[var(--mote-card-fresh)]/92 p-3 transition-[transform,opacity,border-color,background-color] hover:border-[var(--mote-accent)]/60 hover:bg-[var(--mote-card-fresh)]"
+                            className="group relative cursor-pointer rounded-xl bg-[var(--mote-list)]/75 p-3.5 transition-colors hover:bg-[var(--mote-list)] dark:hover:bg-[var(--mote-card-fresh)]/85"
                           >
                             <div className="flex items-start justify-between gap-2">
                               <h4 className="truncate text-[12.5px] font-medium text-[var(--mote-text)]">
@@ -1172,12 +1172,12 @@ export function StreamExplorerView({
                                 {stripMarkdownPreview(note.summary)}
                               </p>
                             )}
-                            <div className="mt-2 flex items-center justify-between gap-2">
+                            <div className="mt-2.5 flex items-center justify-between gap-2">
                               <div className="flex min-w-0 flex-wrap items-center gap-1">
                                 {note.topics.slice(0, 3).map((t) => (
                                   <span
                                     key={t}
-                                    className="inline-flex items-center gap-1 rounded-md border border-[var(--mote-border)] bg-[var(--mote-surface)]/80 px-1.5 py-0.5 text-[10.5px] text-[var(--mote-text-muted)]"
+                                    className="inline-flex items-center gap-1 rounded-md bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10.5px] text-[var(--mote-text-muted)]"
                                   >
                                     <span
                                       className="h-1.5 w-1.5 rounded-full"
@@ -1200,7 +1200,7 @@ export function StreamExplorerView({
                                     e.stopPropagation();
                                     void handleAdoptRelatedNote(note);
                                   }}
-                                  className="shrink-0 rounded-lg border border-[var(--mote-accent)]/40 bg-[var(--mote-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--mote-accent)] transition-colors hover:bg-[var(--mote-accent)] hover:text-[var(--mote-card-fresh)] disabled:opacity-50"
+                                  className="shrink-0 rounded-lg bg-[var(--mote-accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--mote-accent)] transition-colors hover:bg-[var(--mote-accent)] hover:text-[var(--mote-card-fresh)] disabled:opacity-50"
                                 >
                                   {isBusy ? copy.adopting : copy.adoptIntoCombo}
                                 </button>

@@ -130,6 +130,7 @@ const mockAsrDownloadedPresets: Record<string, boolean> = {
 const mockRerankerDownloadedPresets: Record<string, boolean> = {
   "jina-reranker-v2-base-int8": false,
   "bge-reranker-v2-m3-int8": false,
+  "qwen3-reranker-0.6b-int8": false,
 };
 let mockActiveRecording: ActiveRecordingState | null = null;
 let mockRecordingTimer: ReturnType<typeof setInterval> | null = null;
@@ -1934,6 +1935,9 @@ export const mockApi = {
     const bgeDownloaded = Boolean(
       mockRerankerDownloadedPresets["bge-reranker-v2-m3-int8"],
     );
+    const qwen3Downloaded = Boolean(
+      mockRerankerDownloadedPresets["qwen3-reranker-0.6b-int8"],
+    );
     const remoteConfigured = Boolean(
       mockConfig.reranker_api_base_url?.trim() &&
         mockConfig.reranker_api_model?.trim(),
@@ -2003,6 +2007,34 @@ export const mockApi = {
           reasons: ["总内存 24.0 GB ≥ 24 GB", "可用磁盘 120.4 GB ≥ 1.6 GB"],
         },
       },
+      {
+        preset: "qwen3-reranker-0.6b-int8",
+        id: "qwen3-reranker-0.6b-int8",
+        display_name: "Qwen3-Reranker-0.6B (INT8)",
+        repo_id: "n24q02m/Qwen3-Reranker-0.6B-ONNX",
+        filename: "onnx/model_yesno_quantized.onnx",
+        max_context_tokens: 1024,
+        approx_size_mb: 572,
+        description:
+          "新一代旗舰档：基于 Qwen3-0.6B 的指令感知推理重排（Yes/No 精简头，约 572MB，Apache 2.0）。",
+        download_url:
+          "https://huggingface.co/n24q02m/Qwen3-Reranker-0.6B-ONNX/resolve/main/onnx/model_yesno_quantized.onnx",
+        cache_path:
+          "~/.config/mote/models/qwen3-reranker-0.6b-int8/model_yesno_quantized.onnx",
+        cache_dir: "~/.config/mote/models/qwen3-reranker-0.6b-int8",
+        downloaded: qwen3Downloaded,
+        local_size_bytes: qwen3Downloaded ? 599_785_472 : null,
+        hardware_check: {
+          level: "recommended",
+          block_reason: "ok",
+          can_download: true,
+          requires_confirmation: false,
+          estimated_peak_mb: 1400,
+          is_default_pick: false,
+          headline: "流畅运行：新一代中文与代码推理重排，Apache 2.0 商用无忧",
+          reasons: ["总内存 24.0 GB ≥ 24 GB", "可用磁盘 120.4 GB ≥ 1.6 GB"],
+        },
+      },
     ];
 
     let active_engine: RerankerPresetsSnapshot["status"]["active_engine"] =
@@ -2031,6 +2063,13 @@ export const mockApi = {
       } else {
         fallback_reason = "重排模型尚未下载到本地，当前回退至本地轻量精排";
       }
+    } else if (preset === "qwen3-reranker-0.6b-int8") {
+      if (qwen3Downloaded) {
+        active_engine = "local-onnx";
+        active_model_id = "qwen3-reranker-0.6b-int8";
+      } else {
+        fallback_reason = "重排模型尚未下载到本地，当前回退至本地轻量精排";
+      }
     }
 
     return {
@@ -2053,7 +2092,15 @@ export const mockApi = {
     _opts?: { hfEndpoint?: string | null; force?: boolean },
   ): Promise<RerankerPresetsSnapshot> {
     const totalBytes =
-      preset === "bge-reranker-v2-m3-int8" ? 597_688_320 : 293_601_280;
+      preset === "qwen3-reranker-0.6b-int8"
+        ? 599_785_472
+        : preset === "bge-reranker-v2-m3-int8"
+          ? 597_688_320
+          : 293_601_280;
+    const fileName =
+      preset === "qwen3-reranker-0.6b-int8"
+        ? "model_yesno_quantized.onnx"
+        : "model_int8.onnx";
     const steps = [20, 58, 100];
     for (const pct of steps) {
       await new Promise((r) => setTimeout(r, 120));
@@ -2061,7 +2108,7 @@ export const mockApi = {
         preset,
         model_id: preset,
         stage: pct >= 100 ? "completed" : "downloading",
-        file_name: "model_int8.onnx",
+        file_name: fileName,
         file_index: 1,
         total_files: 2,
         downloaded_bytes: Math.round((totalBytes * pct) / 100),

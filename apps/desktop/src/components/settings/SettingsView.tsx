@@ -358,7 +358,7 @@ export function SettingsView({
       {/* 顶栏（与 TitleBar 等高 42px，空闲态右侧留白、仅在保存中/已保存时轻浮现） */}
       <header
         data-tauri-drag-region
-        className="relative z-20 flex h-[42px] shrink-0 select-none items-center justify-between gap-2 bg-[var(--mote-paper)] px-3"
+        className="relative z-30 flex h-[42px] shrink-0 select-none items-center justify-between gap-2 bg-[var(--mote-paper)] px-3"
       >
         <div
           className={`flex min-w-0 items-center gap-1.5 ${

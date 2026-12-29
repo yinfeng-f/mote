@@ -20,6 +20,7 @@ export type RerankerPreset =
   | "disabled"
   | "jina-reranker-v2-base-int8"
   | "bge-reranker-v2-m3-int8"
+  | "qwen3-reranker-0.6b-int8"
   | "remote-api";
 export type AudioTrack = "me" | "other" | "mixed";
 export type SummaryApplyMode = "replace-summary-block" | "append" | "replace-body";

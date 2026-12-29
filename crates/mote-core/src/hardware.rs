@@ -665,6 +665,67 @@ pub fn evaluate_reranker_hardware(
                 }
             }
         }
+        RerankerPreset::Qwen3Reranker06bInt8 => {
+            if hw.total_memory_gb < 15.5 {
+                return ModelHardwareCheck {
+                    level: "blocked".to_string(),
+                    block_reason: "memory".to_string(),
+                    can_download: false,
+                    requires_confirmation: false,
+                    estimated_peak_mb: 1400,
+                    is_default_pick: false,
+                    headline: "本机内存不足，无法运行 Qwen3-Reranker-0.6B".to_string(),
+                    reasons: vec![format!(
+                        "本机物理内存 {:.1} GB（最低要求 16 GB，流畅推荐 ≥ 24 GB），该模型推理峰值约 1.4 GB",
+                        hw.total_memory_gb
+                    )],
+                };
+            }
+            if hw.disk_free_gb < 1.6 {
+                return ModelHardwareCheck {
+                    level: "blocked".to_string(),
+                    block_reason: "disk".to_string(),
+                    can_download: false,
+                    requires_confirmation: false,
+                    estimated_peak_mb: 1400,
+                    is_default_pick: false,
+                    headline: "磁盘空间不足，无法下载 Qwen3-Reranker-0.6B".to_string(),
+                    reasons: vec![format!(
+                        "模型目录可用磁盘 {:.2} GB，至少需要 1.60 GB（预计峰值内存约 1.4 GB）",
+                        hw.disk_free_gb
+                    )],
+                };
+            }
+            if hw.total_memory_gb < 23.5 {
+                ModelHardwareCheck {
+                    level: "caution".to_string(),
+                    block_reason: "ok".to_string(),
+                    can_download: true,
+                    requires_confirmation: true,
+                    estimated_peak_mb: 1400,
+                    is_default_pick: false,
+                    headline: "可运行 · 内存偏紧：16GB 机型运行 Qwen3-0.6B 重排内存占用较高".to_string(),
+                    reasons: vec![format!(
+                        "本机内存 {:.0} GB（流畅推荐 ≥ 24 GB），推理峰值约 1.4 GB，空闲 60 秒自动卸载释放内存",
+                        hw.total_memory_gb
+                    )],
+                }
+            } else {
+                ModelHardwareCheck {
+                    level: "recommended".to_string(),
+                    block_reason: "ok".to_string(),
+                    can_download: true,
+                    requires_confirmation: false,
+                    estimated_peak_mb: 1400,
+                    is_default_pick: false,
+                    headline: "流畅运行：新一代中文与代码推理重排，Apache 2.0 商用无忧".to_string(),
+                    reasons: vec![format!(
+                        "本机内存 {:.0} GB，预计推理峰值约 1.4 GB，模型目录剩余 {:.1} GB",
+                        hw.total_memory_gb, hw.disk_free_gb
+                    )],
+                }
+            }
+        }
     }
 }
 
@@ -966,10 +1027,26 @@ mod tests {
             "recommended"
         );
 
+        // Qwen3-Reranker-0.6B: <15.5 blocked(memory), 16GB caution, >=23.5 recommended
+        for hw in [&arm_8g, &arm_12g] {
+            let c = evaluate_reranker_hardware(RerankerPreset::Qwen3Reranker06bInt8, hw);
+            assert_eq!(c.level, "blocked");
+            assert_eq!(c.block_reason, "memory");
+            assert_eq!(c.estimated_peak_mb, 1400);
+        }
+        let q3_16 = evaluate_reranker_hardware(RerankerPreset::Qwen3Reranker06bInt8, &arm_16g);
+        assert_eq!(q3_16.level, "caution");
+        assert!(q3_16.requires_confirmation);
+        assert_eq!(
+            evaluate_reranker_hardware(RerankerPreset::Qwen3Reranker06bInt8, &arm_24g).level,
+            "recommended"
+        );
+
         // 磁盘不足
         for p in [
             RerankerPreset::JinaRerankerV2BaseInt8,
             RerankerPreset::BgeRerankerV2M3Int8,
+            RerankerPreset::Qwen3Reranker06bInt8,
         ] {
             let c = evaluate_reranker_hardware(p, &low_disk);
             assert_eq!(c.level, "blocked");

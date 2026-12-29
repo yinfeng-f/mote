@@ -172,22 +172,22 @@ export function ClassificationAuditModal() {
       case "fix_misplaced":
         return {
           label: t("audit.kindFixMisplaced"),
-          cls: "border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400",
+          dotClass: "bg-amber-500/80",
         };
       case "remove_noise_tag":
         return {
           label: t("audit.kindRemoveNoise"),
-          cls: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400",
+          dotClass: "bg-rose-500/75",
         };
       case "assign_uncategorized":
         return {
           label: t("audit.kindAssignUncategorized"),
-          cls: "border-[var(--mote-accent)]/30 bg-[var(--mote-accent-soft)] text-[var(--mote-accent)]",
+          dotClass: "bg-[var(--mote-accent)]",
         };
       case "merge_stream":
         return {
           label: t("audit.kindMergeStream"),
-          cls: "border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-400",
+          dotClass: "bg-sky-500/80",
         };
     }
   };
@@ -303,31 +303,32 @@ export function ClassificationAuditModal() {
               )}
 
               {/* 顶部极简单行统计摘要 */}
-              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 rounded-xl border border-[var(--mote-border)] bg-[var(--mote-paper)]/75 px-3.5 py-2 text-[11.5px]">
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 rounded-xl bg-[var(--mote-list)]/75 px-3.5 py-2 text-[11.5px]">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                  <span className="inline-flex items-center gap-1.5 text-[var(--mote-text-muted)]">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/75" />
                     <span>{t("audit.statKept")}</span>
-                    <strong className="font-semibold tabular-nums">
+                    <strong className="font-semibold tabular-nums text-[var(--mote-text)]">
                       {report.summary.kept_count + report.summary.locked_count}
                     </strong>
                   </span>
-                  <span className="text-[var(--mote-border-strong)]">·</span>
-                  <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
+                  <span className="inline-flex items-center gap-1.5 text-[var(--mote-text-muted)]">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500/80" />
                     <span>{t("audit.statFix")}</span>
-                    <strong className="font-semibold tabular-nums">
+                    <strong className="font-semibold tabular-nums text-[var(--mote-text)]">
                       {report.summary.fix_misplaced_count +
                         report.summary.remove_noise_count}
                     </strong>
                   </span>
-                  <span className="text-[var(--mote-border-strong)]">·</span>
-                  <span className="inline-flex items-center gap-1 text-[var(--mote-accent)]">
+                  <span className="inline-flex items-center gap-1.5 text-[var(--mote-text-muted)]">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--mote-accent)]" />
                     <span>{t("audit.statAssign")}</span>
-                    <strong className="font-semibold tabular-nums">
+                    <strong className="font-semibold tabular-nums text-[var(--mote-text)]">
                       {report.summary.assign_uncategorized_count}
                     </strong>
                   </span>
-                  <span className="text-[var(--mote-border-strong)]">·</span>
-                  <span className="inline-flex items-center gap-1 text-[var(--mote-text-secondary)]">
+                  <span className="inline-flex items-center gap-1.5 text-[var(--mote-text-muted)]">
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500/75" />
                     <span>{t("audit.statMerge")}</span>
                     <strong className="font-semibold tabular-nums text-[var(--mote-text)]">
                       {report.summary.merge_streams_count}
@@ -344,7 +345,7 @@ export function ClassificationAuditModal() {
                     }
                     className="inline-flex items-center gap-1"
                   >
-                    <Sparkles className="h-3 w-3 text-[var(--mote-accent)]" />
+                    <Sparkles className="h-3 w-3 opacity-75" />
                     <span className="tabular-nums">
                       {t("audit.scannedTotal", { total: report.summary.total_notes })}
                     </span>
@@ -353,9 +354,9 @@ export function ClassificationAuditModal() {
               </div>
 
               {totalProposed === 0 ? (
-                <div className="flex flex-col items-center justify-center rounded-2xl border border-emerald-500/25 bg-emerald-500/[0.05] px-6 py-10 text-center">
+                <div className="flex flex-col items-center justify-center rounded-2xl bg-[var(--mote-list)]/65 px-6 py-10 text-center">
                   <CheckCircle2
-                    className="mb-2.5 h-9 w-9 text-emerald-500"
+                    className="mb-2.5 h-9 w-9 text-emerald-600/85 dark:text-emerald-400/85"
                     strokeWidth={1.7}
                   />
                   <p className="text-[14px] font-semibold text-[var(--mote-text)]">
@@ -383,7 +384,7 @@ export function ClassificationAuditModal() {
                           return (
                             <label
                               key={key}
-                              className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-[var(--mote-border)] bg-[var(--mote-paper)]/60 px-3 py-2 text-[12px] transition-colors hover:bg-[var(--mote-hover)]/60"
+                              className="flex cursor-pointer items-center justify-between gap-3 rounded-xl bg-[var(--mote-list)]/65 px-3 py-2 text-[12px] transition-colors hover:bg-[var(--mote-list)]"
                             >
                               <div className="flex min-w-0 items-center gap-2.5">
                                 <input
@@ -407,7 +408,7 @@ export function ClassificationAuditModal() {
                                       #{m.target_topic}
                                     </span>
                                     {m.default_selected === false && (
-                                      <span className="rounded-md border border-[var(--mote-border-strong)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
+                                      <span className="rounded-md bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
                                         {t("audit.defaultUncheckedBadge")}
                                       </span>
                                     )}
@@ -497,10 +498,10 @@ export function ClassificationAuditModal() {
                           return (
                             <div
                               key={item.note_id}
-                              className={`rounded-xl border p-3 transition-colors ${
+                              className={`rounded-xl p-3 transition-colors ${
                                 checked
-                                  ? "border-[var(--mote-border-strong)] bg-[var(--mote-paper)]/80"
-                                  : "border-[var(--mote-border)]/70 bg-[var(--mote-paper)]/30 opacity-65"
+                                  ? "bg-[var(--mote-list)]/70"
+                                  : "bg-[var(--mote-list)]/30 opacity-60"
                               }`}
                             >
                               <div className="flex items-start gap-2.5">
@@ -524,14 +525,15 @@ export function ClassificationAuditModal() {
                                     </button>
                                     <div className="flex shrink-0 items-center gap-1.5">
                                       {item.touches_imported && (
-                                        <span className="rounded-md border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-700 dark:text-sky-300">
+                                        <span className="rounded-md bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
                                           {t("audit.importedTagBadge")}
                                         </span>
                                       )}
-                                      <span
-                                        className={`shrink-0 rounded-md border px-1.5 py-0.5 text-[10.5px] font-medium ${badge.cls}`}
-                                      >
-                                        {badge.label}
+                                      <span className="inline-flex shrink-0 items-center gap-1.5 rounded-md bg-[var(--mote-hover)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--mote-text-secondary)]">
+                                        <span
+                                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${badge.dotClass}`}
+                                        />
+                                        <span>{badge.label}</span>
                                       </span>
                                     </div>
                                   </div>
@@ -556,7 +558,7 @@ export function ClassificationAuditModal() {
                                             key={`old-${tp}`}
                                             className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 ${
                                               removed
-                                                ? "bg-rose-500/10 text-rose-600 line-through dark:text-rose-400"
+                                                ? "bg-[var(--mote-hover)] text-[var(--mote-text-muted)] line-through"
                                                 : "bg-[var(--mote-hover)] text-[var(--mote-text-secondary)]"
                                             }`}
                                           >
@@ -570,7 +572,7 @@ export function ClassificationAuditModal() {
                                     <ArrowRight className="h-3 w-3 shrink-0 text-[var(--mote-text-muted)]" />
 
                                     {item.new_topics.length === 0 ? (
-                                      <span className="rounded-md border border-dashed border-[var(--mote-border-strong)] px-1.5 py-0.5 text-[var(--mote-text-secondary)]">
+                                      <span className="rounded-md bg-[var(--mote-hover)] px-1.5 py-0.5 text-[var(--mote-text-muted)]">
                                         {t("audit.leaveInAllBadge")}
                                       </span>
                                     ) : (

@@ -452,7 +452,7 @@ export function getHardwareTierDisplay(
       level: "blocked",
       label: t("settings.models.hwBlocked"),
       dotClass: "bg-red-500",
-      textClass: "text-red-600 dark:text-red-400",
+      textClass: "text-[var(--mote-danger)]",
     };
   }
   if (check?.level === "caution") {
@@ -460,13 +460,13 @@ export function getHardwareTierDisplay(
       level: "caution",
       label: t("settings.models.hwRunnable"),
       dotClass: "bg-amber-500",
-      textClass: "text-amber-700 dark:text-amber-300",
+      textClass: "text-[var(--mote-text-secondary)]",
     };
   }
   return {
     level: "recommended",
     label: t("settings.models.hwSmooth"),
     dotClass: "bg-emerald-500",
-    textClass: "text-emerald-700 dark:text-emerald-300",
+    textClass: "text-[var(--mote-text-secondary)]",
   };
 }

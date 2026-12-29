@@ -104,7 +104,7 @@ pub struct GlobalConfig {
     /// 可选 Embedding 模型名
     #[serde(default)]
     pub embedding_api_model: Option<String>,
-    /// 问答重排（Reranker）引擎预设：disabled | jina-reranker-v2-base-int8 | bge-reranker-v2-m3-int8 | remote-api
+    /// 问答重排（Reranker）引擎预设：disabled | jina-reranker-v2-base-int8 | bge-reranker-v2-m3-int8 | qwen3-reranker-0.6b-int8 | remote-api
     #[serde(default)]
     pub reranker_preset: RerankerPreset,
     /// 可选第三方 / 本地 HTTP Rerank 接口地址（如 https://api.jina.ai/v1 或 https://api.siliconflow.cn/v1）
@@ -322,8 +322,23 @@ pub enum RerankerPreset {
     JinaRerankerV2BaseInt8,
     /// 本地高精档：BGE Reranker v2 M3 (INT8, ~570MB)
     BgeRerankerV2M3Int8,
+    /// 本地新一代高精档：Qwen3-Reranker-0.6B YesNo (INT8, ~572MB)
+    #[serde(rename = "qwen3-reranker-0.6b-int8", alias = "qwen3-reranker06b-int8")]
+    Qwen3Reranker06bInt8,
     /// 第三方 / 本地兼容 /rerank 协议的 HTTP API
     RemoteApi,
+}
+
+impl RerankerPreset {
+    /// 是否为需要本地下载并通过 ONNX Runtime 推理的离线重排模型档位
+    pub fn is_local_onnx_preset(self) -> bool {
+        matches!(
+            self,
+            Self::JinaRerankerV2BaseInt8
+                | Self::BgeRerankerV2M3Int8
+                | Self::Qwen3Reranker06bInt8
+        )
+    }
 }
 
 fn default_trash_retention_days() -> u32 {
@@ -611,6 +626,17 @@ trash_retention_days = 14
             serde_json::to_string(&RerankerPreset::BgeRerankerV2M3Int8).unwrap(),
             "\"bge-reranker-v2-m3-int8\""
         );
+        assert_eq!(
+            serde_json::to_string(&RerankerPreset::Qwen3Reranker06bInt8).unwrap(),
+            "\"qwen3-reranker-0.6b-int8\""
+        );
+        assert_eq!(
+            serde_json::from_str::<RerankerPreset>("\"qwen3-reranker06b-int8\"").unwrap(),
+            RerankerPreset::Qwen3Reranker06bInt8
+        );
+        assert!(RerankerPreset::Qwen3Reranker06bInt8.is_local_onnx_preset());
+        assert!(!RerankerPreset::Disabled.is_local_onnx_preset());
+        assert!(!RerankerPreset::RemoteApi.is_local_onnx_preset());
         assert_eq!(
             serde_json::to_string(&RerankerPreset::RemoteApi).unwrap(),
             "\"remote-api\""

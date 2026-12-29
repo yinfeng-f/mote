@@ -3153,10 +3153,7 @@ pub async fn download_reranker_preset(
     hf_endpoint: Option<String>,
     force: Option<bool>,
 ) -> Result<RerankerPresetsSnapshot, String> {
-    if !matches!(
-        preset,
-        RerankerPreset::JinaRerankerV2BaseInt8 | RerankerPreset::BgeRerankerV2M3Int8
-    ) {
+    if !preset.is_local_onnx_preset() {
         return Err("仅本地离线重排模型档位需要下载".to_string());
     }
 

@@ -1201,7 +1201,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
       className={`mote-waterfall-card group relative px-5 hover:z-20 ${
         timePopoverOpen || moreMenuOpen ? "z-30" : "z-0"
       } ${isBeingMerged ? "pointer-events-none opacity-0" : ""} ${
-        compact ? "py-2.5" : "py-4"
+        compact ? "py-2.5" : "py-5"
       } mote-card-patina-${patina} ${isEditing ? "mote-card-editing" : ""} ${
         isTrash && trashSelectMode ? "cursor-pointer select-none" : ""
       } ${
@@ -1550,14 +1550,20 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
                                 className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
                               >
                                 <span className="flex min-w-0 items-center gap-1.5">
-                                  <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                                  <FileSpreadsheet
+                                    className={`h-3.5 w-3.5 shrink-0 ${
+                                      isBound
+                                        ? "text-[var(--mote-accent)]"
+                                        : "text-[var(--mote-text-secondary)]"
+                                    }`}
+                                  />
                                   <span className="truncate">{tpl.name}</span>
                                 </span>
                                 <span
-                                  className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] ${
+                                  className={`shrink-0 rounded px-1.5 py-0.5 text-[9.5px] ${
                                     isBound
-                                      ? "bg-[var(--mote-accent-soft)] text-[var(--mote-accent)]"
-                                      : "bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                                      ? "bg-[var(--mote-accent-soft)] font-medium text-[var(--mote-accent)]"
+                                      : "bg-[var(--mote-hover)] text-[var(--mote-text-muted)]"
                                   }`}
                                 >
                                   {isBound
@@ -1702,42 +1708,49 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         </div>
       )}
 
-      {/* 同时存在「AI 生成文档」与「我的手记」时，提供轻量切换胶囊与直达左右分栏对比入口 */}
+      {/* 同时存在「AI 生成文档」与「我的手记」时，提供无框极轻文字 Tab 与直达左右分栏对比入口 */}
       {!compact && sections.hasBoth && (
         <div
           onClick={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
-          className="mb-2 flex items-center justify-between gap-2 select-none"
+          className="mb-2.5 flex items-center justify-between gap-2 select-none"
         >
-          <div className="inline-flex items-center rounded-lg border border-[var(--mote-border)] bg-[var(--mote-list)]/65 p-0.5 text-[11px]">
+          <div
+            role="tablist"
+            className="inline-flex items-center gap-3.5 text-[11.5px]"
+          >
             <button
               type="button"
+              role="tab"
+              aria-selected={activeSection === "generated"}
               onClick={() => {
                 flushPendingSave();
                 setActiveSection("generated");
               }}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+              className={`relative inline-flex items-center gap-1 pb-1 transition-colors ${
                 activeSection === "generated"
-                  ? "bg-[var(--mote-card-fresh)] font-medium text-[var(--mote-accent)] shadow-xs"
-                  : "text-[var(--mote-text-muted)] hover:text-[var(--mote-text)]"
+                  ? "font-medium text-[var(--mote-accent)] after:absolute after:inset-x-0 after:bottom-0 after:h-[1.5px] after:rounded-full after:bg-[var(--mote-accent)]"
+                  : "text-[var(--mote-text-muted)] hover:text-[var(--mote-text-secondary)]"
               }`}
             >
-              <Sparkles className="h-2.5 w-2.5" />
+              <Sparkles className="h-3 w-3 opacity-85" />
               <span>{t("card.tabGeneratedDoc")}</span>
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={activeSection === "notes"}
               onClick={() => {
                 flushPendingSave();
                 setActiveSection("notes");
               }}
-              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
+              className={`relative inline-flex items-center gap-1 pb-1 transition-colors ${
                 activeSection === "notes"
-                  ? "bg-[var(--mote-card-fresh)] font-medium text-[var(--mote-text)] shadow-xs"
-                  : "text-[var(--mote-text-muted)] hover:text-[var(--mote-text)]"
+                  ? "font-medium text-[var(--mote-text)] after:absolute after:inset-x-0 after:bottom-0 after:h-[1.5px] after:rounded-full after:bg-[var(--mote-text)]"
+                  : "text-[var(--mote-text-muted)] hover:text-[var(--mote-text-secondary)]"
               }`}
             >
-              <NotebookPen className="h-2.5 w-2.5" />
+              <NotebookPen className="h-3 w-3 opacity-85" />
               <span>{t("card.tabHandNotes")}</span>
             </button>
           </div>
@@ -1748,7 +1761,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
             onClick={() => {
               openFocusInstant();
             }}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-accent-soft)] hover:text-[var(--mote-accent)]"
+            className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
           >
             <Columns2 className="h-3 w-3" />
             <span>{t("card.compareSideBySide")}</span>
