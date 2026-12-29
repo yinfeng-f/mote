@@ -92,7 +92,7 @@ export function WaterfallNoteCard({
         e.stopPropagation();
         onOpen();
       }}
-      className="group relative cursor-pointer rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/86 p-3 pl-3.5 shadow-sm backdrop-blur-md transition-all hover:border-[var(--mote-accent)]/55 hover:bg-[var(--mote-card-fresh)]"
+      className="group relative cursor-pointer rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/92 p-3 pl-3.5 shadow-sm transition-[transform,opacity,border-color,background-color] hover:border-[var(--mote-accent)]/55 hover:bg-[var(--mote-card-fresh)]"
     >
       <span
         aria-hidden="true"
@@ -181,7 +181,7 @@ export function WaterfallNoteCard({
           onClick={onToggleAdd}
           title={copy.addTagTooltip}
           aria-label={copy.addTagTooltip}
-          className={`inline-flex h-5 w-5 items-center justify-center rounded-md border border-dashed text-[11px] transition-all ${
+          className={`inline-flex h-5 w-5 items-center justify-center rounded-md border border-dashed text-[11px] transition-[opacity,border-color,color,background-color] ${
             isAdding
               ? "border-[var(--mote-accent)] bg-[var(--mote-accent-soft)] text-[var(--mote-accent)] opacity-100"
               : "border-[var(--mote-border-strong)] text-[var(--mote-text-muted)] opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:border-[var(--mote-accent)] hover:text-[var(--mote-accent)]"

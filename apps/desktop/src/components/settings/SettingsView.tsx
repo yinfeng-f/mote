@@ -38,6 +38,8 @@ export function SettingsView({
   const { t } = useI18n();
   const rawTab = useMoteStore((s) => s.settingsInitialTab);
   const tab = rawTab === "voice" ? "ai" : rawTab;
+  const settingsFocusSettingId = useMoteStore((s) => s.settingsFocusSettingId);
+  const settingsFocusNonce = useMoteStore((s) => s.settingsFocusNonce);
   const setTab = useMoteStore((s) => s.setSettingsTab);
   const config = useMoteStore((s) => s.config);
   const updateState = useMoteStore((s) => s.updateState);
@@ -71,6 +73,7 @@ export function SettingsView({
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const highlightedElRef = useRef<HTMLElement | null>(null);
   const focusTokenRef = useRef(0);
+  const lastHandledExternalFocusNonceRef = useRef(0);
   const skipNextScrollTopTabRef = useRef<typeof tab | null>(null);
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
   const loadedRef = useRef({
@@ -87,6 +90,30 @@ export function SettingsView({
       mountedRef.current = false;
     };
   }, []);
+
+  // 响应外部深链聚焦（如 CardVoiceBar 调用 openSettings("voice") 自动定位并高亮 ai.asrSlot）
+  useEffect(() => {
+    const targetId =
+      settingsFocusSettingId ?? (rawTab === "voice" ? "ai.asrSlot" : null);
+    if (!targetId) return;
+    if (
+      settingsFocusNonce > 0 &&
+      settingsFocusNonce === lastHandledExternalFocusNonceRef.current
+    ) {
+      return;
+    }
+    if (settingsFocusNonce > 0) {
+      lastHandledExternalFocusNonceRef.current = settingsFocusNonce;
+    }
+    focusTokenRef.current += 1;
+    const nextToken = focusTokenRef.current;
+    skipNextScrollTopTabRef.current = tab;
+    setFocusRequest({
+      id: targetId,
+      tab,
+      token: nextToken,
+    });
+  }, [rawTab, settingsFocusSettingId, settingsFocusNonce, tab]);
 
   // 切换分类时回到内容顶部（若来自搜索跳转，则交给滚动定位逻辑接管）
   useEffect(() => {
@@ -452,6 +479,7 @@ export function SettingsView({
               onModelSnapshotChange={setModelSnapshot}
               commitPatch={commitPatch}
               onModalOpenChange={setModalActive}
+              expandRequest={focusRequest?.tab === "ai" ? focusRequest : null}
             />
           )}
 

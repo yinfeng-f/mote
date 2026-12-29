@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   Check,
   ChevronDown,
+  Copy,
   FileSpreadsheet,
   Pencil,
   Plus,
@@ -10,8 +11,11 @@ import {
   Trash2,
   Wand2,
 } from "lucide-react";
-import { DocxLayoutPreview } from "./DocxLayoutPreview";
 import { TemplateDistillModal } from "./TemplateDistillModal";
+import {
+  TemplateWorkspaceModal,
+  type TemplateWorkspaceMode,
+} from "./TemplateWorkspaceModal";
 import type { TemplatesSubTabTarget } from "./settingsSearchIndex";
 import { useMoteStore, type SettingsTabId } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
@@ -53,7 +57,6 @@ export function TemplatesTab({
   focusRequest,
 }: TemplatesTabProps) {
   const { t } = useI18n();
-  const vaultPath = useMoteStore((s) => s.vaultPath);
   const templates = useMoteStore((s) => s.templates);
   const writingStyles = useMoteStore((s) => s.writingStyles);
   const refreshWritingStyles = useMoteStore((s) => s.refreshWritingStyles);
@@ -82,11 +85,14 @@ export function TemplatesTab({
 
   const [subTab, setSubTab] = useState<TemplatesSubTab>("templates");
 
-  const [editingTemplate, setEditingTemplate] = useState<
-    (SaveTemplateInput & { builtin?: boolean }) | null
-  >(null);
+  const [workspaceState, setWorkspaceState] = useState<{
+    mode: Exclude<TemplateWorkspaceMode, "distill">;
+    initialTemplate: (SaveTemplateInput & {
+      builtin?: boolean;
+      has_docx_template?: boolean;
+    }) | null;
+  } | null>(null);
   const [distillOpen, setDistillOpen] = useState(false);
-  const [savingTemplate, setSavingTemplate] = useState(false);
   const [confirmDeleteTplId, setConfirmDeleteTplId] = useState<string | null>(
     null,
   );
@@ -120,9 +126,9 @@ export function TemplatesTab({
   }, [focusRequest]);
 
   useEffect(() => {
-    onEditingChange?.(Boolean(editingTemplate || editingStyle || distillOpen));
+    onEditingChange?.(Boolean(workspaceState || editingStyle || distillOpen));
     return () => onEditingChange?.(false);
-  }, [editingTemplate, editingStyle, distillOpen, onEditingChange]);
+  }, [workspaceState, editingStyle, distillOpen, onEditingChange]);
 
   const hasLlmConfigured = Boolean(
     config.llm_base_url?.trim() && config.llm_model?.trim(),
@@ -212,6 +218,7 @@ export function TemplatesTab({
         default_style: nextStyleId || null,
         header_text: tpl.header_text ?? null,
         footer_text: tpl.footer_text ?? null,
+        docx_layout: tpl.docx_layout ?? null,
         system_prompt: tpl.system_prompt,
         output_structure: tpl.output_structure,
       });
@@ -228,72 +235,65 @@ export function TemplatesTab({
 
   const handleOpenNewTemplate = () => {
     setConfirmDeleteTplId(null);
-    setEditingTemplate({
-      id: null,
-      name: "",
-      category: t("settings.voice.categoryCustom"),
-      description: "",
-      default_style: null,
-      header_text: null,
-      footer_text: null,
-      system_prompt: t("settings.voice.defaultTemplatePrompt"),
-      output_structure: t("settings.voice.defaultTemplateStructure"),
-      builtin: false,
+    setWorkspaceState({
+      mode: "create",
+      initialTemplate: {
+        id: null,
+        name: "",
+        category: t("settings.voice.categoryCustom"),
+        description: "",
+        default_style: null,
+        header_text: null,
+        footer_text: null,
+        docx_layout: null,
+        has_docx_template: false,
+        system_prompt: t("settings.voice.defaultTemplatePrompt"),
+        output_structure: t("settings.voice.defaultTemplateStructure"),
+        builtin: false,
+      },
     });
   };
 
   const handleEditTemplate = (tpl: MeetingTemplate) => {
     setConfirmDeleteTplId(null);
-    setEditingTemplate({
-      id: tpl.id,
-      name: tpl.name,
-      category: tpl.category,
-      description: tpl.description,
-      default_style: tpl.default_style ?? null,
-      header_text: tpl.header_text ?? null,
-      footer_text: tpl.footer_text ?? null,
-      docx_layout: tpl.docx_layout ?? null,
-      system_prompt: tpl.system_prompt,
-      output_structure: tpl.output_structure,
-      builtin: tpl.builtin,
+    setWorkspaceState({
+      mode: "edit",
+      initialTemplate: {
+        id: tpl.id,
+        name: tpl.name,
+        category: tpl.category,
+        description: tpl.description,
+        default_style: tpl.default_style ?? null,
+        header_text: tpl.header_text ?? null,
+        footer_text: tpl.footer_text ?? null,
+        docx_layout: tpl.docx_layout ?? null,
+        has_docx_template: Boolean(tpl.has_docx_template),
+        system_prompt: tpl.system_prompt,
+        output_structure: tpl.output_structure,
+        builtin: tpl.builtin,
+      },
     });
   };
 
-  const handleSaveTemplateForm = async () => {
-    if (!editingTemplate || savingTemplate) return;
-    if (!editingTemplate.name.trim()) {
-      showNotice(t("settings.voice.templateNameRequired"));
-      return;
-    }
-    if (!editingTemplate.system_prompt.trim()) {
-      showNotice(t("settings.voice.templatePromptRequired"));
-      return;
-    }
-    if (!editingTemplate.output_structure.trim()) {
-      showNotice(t("settings.voice.templateStructureRequired"));
-      return;
-    }
-    setSavingTemplate(true);
-    try {
-      await saveMeetingTemplate({
-        id: editingTemplate.id ?? null,
-        name: editingTemplate.name.trim(),
-        description: editingTemplate.description.trim(),
-        category:
-          editingTemplate.category.trim() ||
-          t("settings.voice.categoryCustom"),
-        default_style: editingTemplate.default_style?.trim() || null,
-        header_text: editingTemplate.header_text?.trim() || null,
-        footer_text: editingTemplate.footer_text?.trim() || null,
-        system_prompt: editingTemplate.system_prompt.trim(),
-        output_structure: editingTemplate.output_structure.trim(),
-      });
-      setEditingTemplate(null);
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingTemplate(false);
-    }
+  const handleDuplicateTemplate = (tpl: MeetingTemplate) => {
+    setConfirmDeleteTplId(null);
+    setWorkspaceState({
+      mode: "create",
+      initialTemplate: {
+        id: null,
+        name: `${tpl.name} · ${t("settings.templates.duplicateSuffix")}`,
+        category: tpl.category,
+        description: tpl.description,
+        default_style: tpl.default_style ?? null,
+        header_text: tpl.header_text ?? null,
+        footer_text: tpl.footer_text ?? null,
+        docx_layout: null,
+        has_docx_template: false,
+        system_prompt: tpl.system_prompt,
+        output_structure: tpl.output_structure,
+        builtin: false,
+      },
+    });
   };
 
   const handleResetTemplate = async (id: string) => {
@@ -532,6 +532,16 @@ export function TemplatesTab({
                     </select>
                     <ChevronDown className="pointer-events-none absolute right-1.5 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--mote-text-muted)]" />
                   </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleDuplicateTemplate(tpl)}
+                    title={t("settings.templates.duplicate")}
+                    aria-label={t("settings.templates.duplicate")}
+                    className="rounded-md p-1.5 text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
 
                   <button
                     type="button"
@@ -914,236 +924,23 @@ export function TemplatesTab({
         )}
       </SettingsModal>
 
-      {/* 模板新建/编辑 Modal 弹层 */}
-      <SettingsModal
-        open={Boolean(editingTemplate)}
-        title={
-          editingTemplate?.id
-            ? t("settings.voice.editTemplateTitle", {
-                name: editingTemplate.name || editingTemplate.id,
-              })
-            : t("settings.voice.newTemplateTitle")
-        }
-        onClose={() => {
-          if (!savingTemplate) setEditingTemplate(null);
-        }}
-        maxWidthClass="max-w-[600px]"
-        footer={
-          <>
-            <div />
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={savingTemplate}
-                onClick={() => {
-                  if (!savingTemplate) setEditingTemplate(null);
-                }}
-                className="rounded-lg px-3 py-1.5 text-[12px] text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)] disabled:opacity-45"
-              >
-                {t("common.cancel")}
-              </button>
-              <button
-                type="button"
-                disabled={savingTemplate}
-                onClick={() => void handleSaveTemplateForm()}
-                className="rounded-lg bg-[var(--mote-accent)] px-3.5 py-1.5 text-[12px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-55"
-              >
-                {savingTemplate
-                  ? t("common.saving")
-                  : t("settings.voice.saveTemplate")}
-              </button>
-            </div>
-          </>
-        }
-      >
-        {editingTemplate && (
-          <div className="space-y-3">
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="text-[11px] text-[var(--mote-text-muted)]">
-                  {t("settings.voice.templateNameLabel")}
-                </label>
-                <input
-                  type="text"
-                  value={editingTemplate.name}
-                  onChange={(e) =>
-                    setEditingTemplate((prev) =>
-                      prev ? { ...prev, name: e.target.value } : prev,
-                    )
-                  }
-                  placeholder={t("settings.voice.templateNamePlaceholder")}
-                  className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12.5px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-[var(--mote-text-muted)]">
-                  {t("settings.voice.templateCategoryLabel")}
-                </label>
-                <input
-                  type="text"
-                  value={editingTemplate.category}
-                  onChange={(e) =>
-                    setEditingTemplate((prev) =>
-                      prev ? { ...prev, category: e.target.value } : prev,
-                    )
-                  }
-                  placeholder={t("settings.voice.templateCategoryPlaceholder")}
-                  className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12.5px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                />
-              </div>
-            </div>
+      {/* 统一左右对照模板大工作台（新建 / 编辑 / 复制克隆） */}
+      <TemplateWorkspaceModal
+        open={Boolean(workspaceState)}
+        mode={workspaceState?.mode ?? "create"}
+        initialTemplate={workspaceState?.initialTemplate ?? null}
+        writingStyles={writingStyles}
+        hasLlmConfigured={hasLlmConfigured}
+        onClose={() => setWorkspaceState(null)}
+      />
 
-            <div className="space-y-1">
-              <label className="text-[11px] text-[var(--mote-text-muted)]">
-                {t("settings.voice.templateDescLabel")}
-              </label>
-              <input
-                type="text"
-                value={editingTemplate.description}
-                onChange={(e) =>
-                  setEditingTemplate((prev) =>
-                    prev ? { ...prev, description: e.target.value } : prev,
-                  )
-                }
-                placeholder={t("settings.voice.templateDescPlaceholder")}
-                className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12.5px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[11px] text-[var(--mote-text-muted)]">
-                {t("settings.voice.templateStyleLabel")}
-              </label>
-              <div className="relative max-w-[280px]">
-                <select
-                  aria-label={t("settings.voice.templateStyleLabel")}
-                  value={editingTemplate.default_style ?? ""}
-                  onChange={(e) =>
-                    setEditingTemplate((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            default_style: e.target.value || null,
-                          }
-                        : prev,
-                    )
-                  }
-                  className="w-full appearance-none rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-2.5 pr-8 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                >
-                  <option value="">
-                    {t("settings.voice.templateStyleFollowGlobal")}
-                  </option>
-                  {writingStyles.map((st) => (
-                    <option key={st.id} value={st.id}>
-                      {st.name}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mote-text-muted)]" />
-              </div>
-              <p className="text-[10.5px] text-[var(--mote-text-muted)]">
-                {t("settings.voice.templateStyleHint")}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="text-[11px] text-[var(--mote-text-muted)]">
-                  {t("settings.distill.headerLabel")}
-                </label>
-                <input
-                  type="text"
-                  value={editingTemplate.header_text ?? ""}
-                  onChange={(e) =>
-                    setEditingTemplate((prev) =>
-                      prev
-                        ? { ...prev, header_text: e.target.value || null }
-                        : prev,
-                    )
-                  }
-                  placeholder={t("settings.distill.headerPlaceholder")}
-                  className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="text-[11px] text-[var(--mote-text-muted)]">
-                  {t("settings.distill.footerLabel")}
-                </label>
-                <input
-                  type="text"
-                  value={editingTemplate.footer_text ?? ""}
-                  onChange={(e) =>
-                    setEditingTemplate((prev) =>
-                      prev
-                        ? { ...prev, footer_text: e.target.value || null }
-                        : prev,
-                    )
-                  }
-                  placeholder={t("settings.distill.footerPlaceholder")}
-                  className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[11px] text-[var(--mote-text-muted)]">
-                {t("settings.voice.templatePromptLabel")}
-              </label>
-              <textarea
-                rows={4}
-                value={editingTemplate.system_prompt}
-                onChange={(e) =>
-                  setEditingTemplate((prev) =>
-                    prev ? { ...prev, system_prompt: e.target.value } : prev,
-                  )
-                }
-                className="w-full resize-y rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 text-[12px] leading-relaxed text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label className="text-[11px] text-[var(--mote-text-muted)]">
-                {t("settings.voice.templateStructureLabel")}
-              </label>
-              <textarea
-                rows={6}
-                value={editingTemplate.output_structure}
-                onChange={(e) =>
-                  setEditingTemplate((prev) =>
-                    prev ? { ...prev, output_structure: e.target.value } : prev,
-                  )
-                }
-                className="w-full resize-y rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-2.5 py-1.5 font-mono text-[11.5px] leading-relaxed text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-              />
-            </div>
-
-            {editingTemplate.docx_layout?.has_tables && (
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--mote-accent)]">
-                  <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
-                  <span>{t("settings.distill.docxMasterPreviewTitle")}</span>
-                </div>
-                <DocxLayoutPreview
-                  layout={editingTemplate.docx_layout}
-                  markdownBody={editingTemplate.output_structure}
-                  vaultPath={vaultPath}
-                  headerOverride={editingTemplate.header_text}
-                  footerOverride={editingTemplate.footer_text}
-                />
-              </div>
-            )}
-          </div>
-        )}
-      </SettingsModal>
-
+      {/* 从样例文档蒸馏模板（薄封装转发至 TemplateWorkspaceModal mode="distill"；保存成功 Toast 由 Store 统一发出，避免双 Toast 覆盖） */}
       <TemplateDistillModal
         open={distillOpen}
         writingStyles={writingStyles}
         hasLlmConfigured={hasLlmConfigured}
         onClose={() => setDistillOpen(false)}
-        onSaved={(name) =>
-          showNotice(t("settings.distill.savedToast", { name }))
-        }
+        onSaved={() => {}}
       />
     </div>
   );

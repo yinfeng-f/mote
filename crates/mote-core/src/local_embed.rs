@@ -18,12 +18,6 @@ use crate::hardware::{
 };
 use crate::llm::RemoteHttpEmbedder;
 
-#[cfg(feature = "local-onnx")]
-use fastembed::{
-    InitOptionsUserDefined, OutputKey, Pooling, QuantizationMode, TextEmbedding, TokenizerFiles,
-    UserDefinedEmbeddingModel,
-};
-
 pub const DEFAULT_HF_ENDPOINT: &str = "https://huggingface.co";
 pub const DEFAULT_IDLE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -680,21 +674,35 @@ impl LocalModelManager {
     }
 }
 
-/// 真实本地 ONNX Runtime 稠密语义向量推理器（基于 `fastembed` + Apple CoreML/CPU 自动加速）
+#[cfg(feature = "local-onnx")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum EmbedPooling {
+    /// 直接取模型导出的 2D `sentence_embedding` 输出（如 EmbeddingGemma）
+    DirectSentenceEmbedding,
+    /// 取 CLS (token 0) 隐状态（如 BGE-small-zh-v1.5）
+    Cls,
+    /// 取每条样本最后一个有效 token（attention_mask == 1）隐状态（如 Qwen3-Embedding）
+    LastToken,
+    /// 按 attention_mask 做均值池化
+    Mean,
+}
+
+/// 真实本地 ONNX Runtime 稠密语义向量推理器：
+/// 直接基于 `ort::Session::commit_from_file` + `tokenizers::Tokenizer`（消除 `fastembed`
+/// 加载期整文件堆拷贝 200~400MB 峰值与漏关 `memory_pattern` 问题，并支持先分词后按精确 token 长度分桶）。
 #[cfg(feature = "local-onnx")]
 pub struct OnnxLocalEmbedder {
     preset: EmbeddingPreset,
     model_id: String,
     target_dims: usize,
-    engine: Mutex<TextEmbedding>,
-}
-
-#[cfg(feature = "local-onnx")]
-fn default_onnx_embed_threads() -> usize {
-    thread::available_parallelism()
-        .map(|n| n.get().min(4))
-        .unwrap_or(2)
-        .max(1)
+    pooling: EmbedPooling,
+    preferred_output_name: Option<&'static str>,
+    pad_id: u32,
+    need_token_type_ids: bool,
+    int_inputs_are_i64: bool,
+    tokenizer: Mutex<tokenizers::Tokenizer>,
+    session: Mutex<ort::session::Session>,
 }
 
 /// 返回各本地预设模型在长文子块场景下的 MRL 截断维度（仅对原生支持 Matryoshka 的模型启用）
@@ -718,86 +726,141 @@ fn batch_budget_for_preset(preset: &EmbeddingPreset) -> (usize, usize) {
 }
 
 #[cfg(feature = "local-onnx")]
+fn read_embed_tokenizer_meta(model_dir: &Path, default_max_len: usize) -> (usize, Option<u32>, Option<String>) {
+    let mut effective_max_len = default_max_len;
+    let mut pad_id: Option<u32> = None;
+    let mut pad_token: Option<String> = None;
+
+    if let Ok(raw) = fs::read_to_string(model_dir.join("config.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(id) = val.get("pad_token_id").and_then(|v| v.as_u64()) {
+                pad_id = Some(id as u32);
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(model_dir.join("tokenizer_config.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(ml) = val.get("model_max_length").and_then(|v| v.as_f64()) {
+                if ml.is_finite() && ml >= 16.0 && ml < (usize::MAX as f64) {
+                    effective_max_len = effective_max_len.min(ml as usize);
+                }
+            }
+            if let Some(pt) = val.get("pad_token") {
+                if let Some(s) = pt.as_str() {
+                    pad_token = Some(s.to_string());
+                } else if let Some(s) = pt.get("content").and_then(|c| c.as_str()) {
+                    pad_token = Some(s.to_string());
+                }
+            }
+        }
+    }
+
+    (effective_max_len.max(16), pad_id, pad_token)
+}
+
+#[cfg(feature = "local-onnx")]
 impl OnnxLocalEmbedder {
     pub fn load(preset: &EmbeddingPreset, model_dir: &Path) -> Result<Self> {
-        let (model_id, onnx_name, external_data_name, target_dims, max_length, pooling, output_key) =
+        let (model_id, onnx_name, target_dims, max_length, pooling, preferred_output_name) =
             match preset {
                 EmbeddingPreset::EmbeddingGemma300mQ4 => (
                     "embeddinggemma-300m-q4",
                     "model_q4.onnx",
-                    Some("model_q4.onnx_data"),
                     512usize, // Matryoshka 无损截断至 512 维，省存储并提速
                     1024usize, // 长笔记（>1200 字）已由父子分层切块覆盖，整篇向量封顶 1024 避免 24 层 O(L^2) 注意力吃掉 3.5GB+
-                    None,
-                    Some(OutputKey::ByName("sentence_embedding")),
+                    EmbedPooling::DirectSentenceEmbedding,
+                    Some("sentence_embedding"),
                 ),
                 EmbeddingPreset::BgeSmallZhV15Int8 => (
                     "bge-small-zh-v1.5-int8",
                     "model_quantized.onnx",
-                    None,
                     512usize,
                     512usize,
-                    Some(Pooling::Cls),
+                    EmbedPooling::Cls,
                     None,
                 ),
                 EmbeddingPreset::Qwen3Embedding06bQ4 => (
                     "qwen3-embedding-0.6b-q4",
                     "model_q4.onnx",
-                    None,
                     1024usize,
                     1024usize, // 端侧安全上限 1024 防 0.6B 长文峰值 OOM（长文由父子切块覆盖）
-                    Some(Pooling::Mean),
-                    None,
+                    EmbedPooling::LastToken,
+                    Some("sentence_embedding"),
                 ),
                 EmbeddingPreset::LexicalOnly => {
                     return Err(MoteError::Config("LexicalOnly is not an ONNX model".into()));
                 }
             };
 
-        let onnx_bytes = fs::read(model_dir.join(onnx_name))?;
-        let tokenizer_file = fs::read(model_dir.join("tokenizer.json"))?;
-        let config_file = fs::read(model_dir.join("config.json"))?;
-        let tokenizer_config_file = fs::read(model_dir.join("tokenizer_config.json"))?;
-        let special_tokens_map_file = fs::read(model_dir.join("special_tokens_map.json"))
-            .unwrap_or_else(|_| b"{}".to_vec());
-
-        let tokenizer_files = TokenizerFiles {
-            tokenizer_file,
-            config_file,
-            special_tokens_map_file,
-            tokenizer_config_file,
-        };
-
-        let mut user_model = UserDefinedEmbeddingModel::new(onnx_bytes, tokenizer_files)
-            .with_quantization(QuantizationMode::None);
-        if let Some(p) = pooling {
-            user_model = user_model.with_pooling(p);
+        let onnx_path = model_dir.join(onnx_name);
+        let tokenizer_path = model_dir.join("tokenizer.json");
+        if !onnx_path.exists() || !tokenizer_path.exists() {
+            return Err(MoteError::Config(format!(
+                "本地向量模型文件缺失: {}",
+                model_dir.display()
+            )));
         }
-        user_model.output_key = output_key;
 
-        if let Some(ext_name) = external_data_name {
-            let ext_bytes = fs::read(model_dir.join(ext_name))?;
-            user_model = user_model.with_external_initializer(ext_name.to_string(), ext_bytes);
-        }
+        let (effective_max_len, cfg_pad_id, pad_token_str) =
+            read_embed_tokenizer_meta(model_dir, max_length);
+        let mut tokenizer = tokenizers::Tokenizer::from_file(&tokenizer_path)
+            .map_err(|e| MoteError::Llm(format!("加载本地向量模型 tokenizer 失败: {}", e)))?;
+        let pad_id = cfg_pad_id
+            .or_else(|| {
+                pad_token_str
+                    .as_deref()
+                    .and_then(|tok| tokenizer.token_to_id(tok))
+            })
+            .unwrap_or(0);
+
+        tokenizer
+            .with_truncation(Some(tokenizers::TruncationParams {
+                max_length: effective_max_len,
+                strategy: tokenizers::TruncationStrategy::LongestFirst,
+                ..Default::default()
+            }))
+            .map_err(|e| MoteError::Llm(format!("配置向量模型 truncation 失败: {}", e)))?;
+        // 由我们在精确分桶后按桶内真实最长序列原地填充张量，避免全局 encode_batch 被最长文本拖入整批 Padding
+        tokenizer.with_padding(None);
 
         let ort_env = crate::local_asr::shared_ort_environment()?;
-        // 显式禁用 ORT CPU Mem Arena（防止动态 shape 批推理时 Arena 只扩不缩把 200MB 模型撑爆至 10GB+），
-        // 并将推理线程限制在 <= 4 核（与 Reranker 对齐，消除全核 scratchpad 与后台抢占）。
-        let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
-        let options = InitOptionsUserDefined::new()
-            .with_max_length(max_length)
-            .with_intra_threads(default_onnx_embed_threads())
-            .with_execution_providers(vec![cpu_ep])
-            .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
-            .with_environment(ort_env);
-        let engine = TextEmbedding::try_new_from_user_defined(user_model, options)
-            .map_err(|e| MoteError::Llm(format!("初始化本地 ONNX 推理引擎失败: {}", e)))?;
+        // 直接 commit_from_file（ORT 原生按需读取同目录外部权重 model_q4.onnx_data），
+        // 消除 fs::read + commit_from_memory 带来的 200~400MB 冗余堆内存峰值。
+        let session = crate::local_asr::build_cpu_session_builder(&ort_env, None)?
+            .commit_from_file(&onnx_path)
+            .map_err(|e| {
+                MoteError::Llm(format!(
+                    "初始化本地 ONNX 推理引擎失败 ({}): {}",
+                    onnx_path.display(),
+                    e
+                ))
+            })?;
+
+        let need_token_type_ids = session
+            .inputs()
+            .iter()
+            .any(|inp| inp.name() == "token_type_ids");
+        let mut int_inputs_are_i64 = true;
+        if let Some(inp) = session.inputs().iter().find(|i| i.name() == "input_ids") {
+            if let ort::value::ValueType::Tensor { ty, .. } = inp.dtype() {
+                int_inputs_are_i64 = *ty == ort::value::TensorElementType::Int64;
+            }
+        }
+
+        // 归还模型加载与图优化阶段产生的临时堆页
+        crate::storage::release_unused_heap_memory();
 
         Ok(Self {
             preset: preset.clone(),
             model_id: model_id.to_string(),
             target_dims,
-            engine: Mutex::new(engine),
+            pooling,
+            preferred_output_name,
+            pad_id,
+            need_token_type_ids,
+            int_inputs_are_i64,
+            tokenizer: Mutex::new(tokenizer),
+            session: Mutex::new(session),
         })
     }
 
@@ -828,17 +891,166 @@ impl OnnxLocalEmbedder {
         }
     }
 
-    fn try_embed_formatted(&self, formatted: String) -> Option<Vec<f32>> {
-        let Ok(mut engine) = self.engine.lock() else {
-            return None;
-        };
-        match engine.embed(vec![formatted], Some(1)) {
-            Ok(mut out) if !out.is_empty() => {
-                let mut vec = out.swap_remove(0);
-                if vec.len() > self.target_dims {
-                    vec.truncate(self.target_dims);
+    fn run_encoded_batch(
+        &self,
+        session: &mut ort::session::Session,
+        encodings: &[&tokenizers::Encoding],
+    ) -> Result<Vec<Vec<f32>>> {
+        let batch_size = encodings.len();
+        if batch_size == 0 {
+            return Ok(Vec::new());
+        }
+        let seq_len = encodings.iter().map(|e| e.len()).max().unwrap_or(0);
+        if seq_len == 0 {
+            return Ok(vec![vec![0.0; self.target_dims]; batch_size]);
+        }
+
+        let total = batch_size * seq_len;
+        let outputs = if self.int_inputs_are_i64 {
+            let mut input_ids = vec![self.pad_id as i64; total];
+            let mut attention_mask = vec![0i64; total];
+            let mut token_type_ids = if self.need_token_type_ids {
+                vec![0i64; total]
+            } else {
+                Vec::new()
+            };
+
+            for (row, enc) in encodings.iter().enumerate() {
+                let offset = row * seq_len;
+                let ids = enc.get_ids();
+                let mask = enc.get_attention_mask();
+                let types = enc.get_type_ids();
+                let len = ids.len().min(seq_len);
+                for col in 0..len {
+                    input_ids[offset + col] = ids[col] as i64;
+                    attention_mask[offset + col] = mask[col] as i64;
                 }
-                l2_normalize(&mut vec);
+                if self.need_token_type_ids {
+                    let tlen = types.len().min(seq_len);
+                    for col in 0..tlen {
+                        token_type_ids[offset + col] = types[col] as i64;
+                    }
+                }
+            }
+
+            let ids_t = ort::value::Tensor::from_array(([batch_size, seq_len], input_ids))
+                .map_err(|e| MoteError::Llm(format!("构造 Embedding input_ids 张量失败: {}", e)))?;
+            let mask_t = ort::value::Tensor::from_array(([batch_size, seq_len], attention_mask))
+                .map_err(|e| {
+                    MoteError::Llm(format!("构造 Embedding attention_mask 张量失败: {}", e))
+                })?;
+
+            let mut inputs: Vec<(&str, ort::session::SessionInputValue<'_>)> = vec![
+                ("input_ids", ort::session::SessionInputValue::from(ids_t)),
+                (
+                    "attention_mask",
+                    ort::session::SessionInputValue::from(mask_t),
+                ),
+            ];
+            if self.need_token_type_ids {
+                let type_t =
+                    ort::value::Tensor::from_array(([batch_size, seq_len], token_type_ids))
+                        .map_err(|e| {
+                            MoteError::Llm(format!("构造 Embedding token_type_ids 张量失败: {}", e))
+                        })?;
+                inputs.push((
+                    "token_type_ids",
+                    ort::session::SessionInputValue::from(type_t),
+                ));
+            }
+            session
+                .run(inputs)
+                .map_err(|e| MoteError::Llm(format!("ONNX Embedding 推理失败: {}", e)))?
+        } else {
+            let mut input_ids = vec![self.pad_id as i32; total];
+            let mut attention_mask = vec![0i32; total];
+            let mut token_type_ids = if self.need_token_type_ids {
+                vec![0i32; total]
+            } else {
+                Vec::new()
+            };
+
+            for (row, enc) in encodings.iter().enumerate() {
+                let offset = row * seq_len;
+                let ids = enc.get_ids();
+                let mask = enc.get_attention_mask();
+                let types = enc.get_type_ids();
+                let len = ids.len().min(seq_len);
+                for col in 0..len {
+                    input_ids[offset + col] = ids[col] as i32;
+                    attention_mask[offset + col] = mask[col] as i32;
+                }
+                if self.need_token_type_ids {
+                    let tlen = types.len().min(seq_len);
+                    for col in 0..tlen {
+                        token_type_ids[offset + col] = types[col] as i32;
+                    }
+                }
+            }
+
+            let ids_t = ort::value::Tensor::from_array(([batch_size, seq_len], input_ids))
+                .map_err(|e| {
+                    MoteError::Llm(format!("构造 Embedding input_ids(i32) 张量失败: {}", e))
+                })?;
+            let mask_t = ort::value::Tensor::from_array(([batch_size, seq_len], attention_mask))
+                .map_err(|e| {
+                    MoteError::Llm(format!(
+                        "构造 Embedding attention_mask(i32) 张量失败: {}",
+                        e
+                    ))
+                })?;
+
+            let mut inputs: Vec<(&str, ort::session::SessionInputValue<'_>)> = vec![
+                ("input_ids", ort::session::SessionInputValue::from(ids_t)),
+                (
+                    "attention_mask",
+                    ort::session::SessionInputValue::from(mask_t),
+                ),
+            ];
+            if self.need_token_type_ids {
+                let type_t =
+                    ort::value::Tensor::from_array(([batch_size, seq_len], token_type_ids))
+                        .map_err(|e| {
+                            MoteError::Llm(format!(
+                                "构造 Embedding token_type_ids(i32) 张量失败: {}",
+                                e
+                            ))
+                        })?;
+                inputs.push((
+                    "token_type_ids",
+                    ort::session::SessionInputValue::from(type_t),
+                ));
+            }
+            session
+                .run(inputs)
+                .map_err(|e| MoteError::Llm(format!("ONNX Embedding 推理失败: {}", e)))?
+        };
+
+        let out_val = self
+            .preferred_output_name
+            .and_then(|name| outputs.get(name))
+            .or_else(|| outputs.get("sentence_embedding"))
+            .or_else(|| outputs.get("last_hidden_state"))
+            .or_else(|| outputs.get("token_embeddings"))
+            .or_else(|| if outputs.len() > 0 { Some(&outputs[0]) } else { None })
+            .ok_or_else(|| MoteError::Llm("ONNX Embedding 输出张量为空".into()))?;
+
+        let (shape, data) = out_val
+            .try_extract_tensor::<f32>()
+            .map_err(|e| MoteError::Llm(format!("提取 ONNX Embedding 输出失败: {}", e)))?;
+
+        extract_embeddings_from_tensor(shape, data, encodings, self.pooling, self.target_dims)
+    }
+
+    fn try_embed_formatted(&self, formatted: String) -> Option<Vec<f32>> {
+        let encoding = {
+            let tok = self.tokenizer.lock().ok()?;
+            tok.encode(formatted, true).ok()?
+        };
+        let mut session = self.session.lock().ok()?;
+        match self.run_encoded_batch(&mut session, &[&encoding]) {
+            Ok(mut out) if !out.is_empty() => {
+                let vec = out.swap_remove(0);
                 if crate::embedder::is_valid_vector(&vec) {
                     Some(vec)
                 } else {
@@ -851,6 +1063,144 @@ impl OnnxLocalEmbedder {
             }
             _ => None,
         }
+    }
+}
+
+/// 从 ONNX 输出的 2D `[B, H]` 或 3D `[B, L, H]` 张量提取并 L2 归一化后的句向量
+#[cfg(feature = "local-onnx")]
+fn extract_embeddings_from_tensor(
+    shape: &[i64],
+    data: &[f32],
+    encodings: &[&tokenizers::Encoding],
+    pooling: EmbedPooling,
+    target_dims: usize,
+) -> Result<Vec<Vec<f32>>> {
+    let batch_size = encodings.len();
+    match shape {
+        [b, h] => {
+            let b = usize::try_from(*b).map_err(|_| {
+                MoteError::Llm(format!(
+                    "不支持的 ONNX Embedding 2D 维度 {:?}（batch={}）",
+                    shape, batch_size
+                ))
+            })?;
+            let hidden = usize::try_from(*h).map_err(|_| {
+                MoteError::Llm(format!(
+                    "不支持的 ONNX Embedding 2D 维度 {:?}（batch={}）",
+                    shape, batch_size
+                ))
+            })?;
+            if b != batch_size || hidden == 0 {
+                return Err(MoteError::Llm(format!(
+                    "不支持的 ONNX Embedding 输出维度 {:?}（batch={}）",
+                    shape, batch_size
+                )));
+            }
+            let required = batch_size.checked_mul(hidden).ok_or_else(|| {
+                MoteError::Llm(format!("Embedding 2D 输出元素数量溢出: shape={:?}", shape))
+            })?;
+            if data.len() < required {
+                return Err(MoteError::Llm(format!(
+                    "Embedding 2D 输出长度不足: len={}, shape={:?}",
+                    data.len(),
+                    shape
+                )));
+            }
+            let keep = hidden.min(target_dims);
+            let mut out = Vec::with_capacity(batch_size);
+            for row in 0..batch_size {
+                let start = row * hidden;
+                let mut v = data[start..start + keep].to_vec();
+                l2_normalize(&mut v);
+                out.push(v);
+            }
+            Ok(out)
+        }
+        [b, l, h] => {
+            let b = usize::try_from(*b).map_err(|_| {
+                MoteError::Llm(format!(
+                    "不支持的 ONNX Embedding 3D 维度 {:?}（batch={}）",
+                    shape, batch_size
+                ))
+            })?;
+            let seq_len = usize::try_from(*l).map_err(|_| {
+                MoteError::Llm(format!(
+                    "不支持的 ONNX Embedding 3D 维度 {:?}（batch={}）",
+                    shape, batch_size
+                ))
+            })?;
+            let hidden = usize::try_from(*h).map_err(|_| {
+                MoteError::Llm(format!(
+                    "不支持的 ONNX Embedding 3D 维度 {:?}（batch={}）",
+                    shape, batch_size
+                ))
+            })?;
+            if b != batch_size || seq_len == 0 || hidden == 0 {
+                return Err(MoteError::Llm(format!(
+                    "不支持的 ONNX Embedding 输出维度 {:?}（batch={}）",
+                    shape, batch_size
+                )));
+            }
+            let row_stride = seq_len.checked_mul(hidden).ok_or_else(|| {
+                MoteError::Llm(format!("Embedding 3D 输出元素数量溢出: shape={:?}", shape))
+            })?;
+            let required = batch_size.checked_mul(row_stride).ok_or_else(|| {
+                MoteError::Llm(format!("Embedding 3D 输出元素数量溢出: shape={:?}", shape))
+            })?;
+            if data.len() < required {
+                return Err(MoteError::Llm(format!(
+                    "Embedding 3D 输出长度不足: len={}, shape={:?}",
+                    data.len(),
+                    shape
+                )));
+            }
+            let keep = hidden.min(target_dims);
+            let mut out = Vec::with_capacity(batch_size);
+            for (row, enc) in encodings.iter().enumerate() {
+                let base = row * row_stride;
+                let mask = enc.get_attention_mask();
+                let mut v = match pooling {
+                    EmbedPooling::Cls => data[base..base + keep].to_vec(),
+                    EmbedPooling::LastToken => {
+                        let last_pos = mask
+                            .iter()
+                            .take(seq_len)
+                            .rposition(|&m| m != 0)
+                            .unwrap_or(0);
+                        let off = base + last_pos * hidden;
+                        data[off..off + keep].to_vec()
+                    }
+                    EmbedPooling::Mean | EmbedPooling::DirectSentenceEmbedding => {
+                        let mut acc = vec![0.0f32; keep];
+                        let mut count = 0.0f32;
+                        let valid_len = mask.len().min(seq_len);
+                        for t in 0..valid_len {
+                            if mask[t] != 0 {
+                                let off = base + t * hidden;
+                                for d in 0..keep {
+                                    acc[d] += data[off + d];
+                                }
+                                count += 1.0;
+                            }
+                        }
+                        if count > 0.0 {
+                            let inv = 1.0 / count;
+                            for x in &mut acc {
+                                *x *= inv;
+                            }
+                        }
+                        acc
+                    }
+                };
+                l2_normalize(&mut v);
+                out.push(v);
+            }
+            Ok(out)
+        }
+        other => Err(MoteError::Llm(format!(
+            "不支持的 ONNX Embedding 输出维度 {:?}（batch={}）",
+            other, batch_size
+        ))),
     }
 }
 
@@ -901,46 +1251,66 @@ impl Embedder for OnnxLocalEmbedder {
             return Vec::new();
         }
         let mut results: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
-        let mut valid: Vec<(usize, String, usize)> = Vec::with_capacity(texts.len());
+        let mut valid_indices: Vec<usize> = Vec::with_capacity(texts.len());
+        let mut formatted_texts: Vec<String> = Vec::with_capacity(texts.len());
         for (idx, text) in texts.iter().enumerate() {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let est_tokens = estimate_embedding_tokens(trimmed);
-            valid.push((idx, self.format_document(trimmed), est_tokens));
+            valid_indices.push(idx);
+            formatted_texts.push(self.format_document(trimmed));
         }
-        if valid.is_empty() {
+        if valid_indices.is_empty() {
             return results;
         }
 
-        // 按估算长度升序排序 + 按模型规模收紧的动态微批分桶（Length-Sorted Dynamic Micro-Batching），
-        // 避免长短文本混排及超大 Batch 导致 Transformer O(L^2) 激活内存尖峰。
-        valid.sort_unstable_by_key(|&(_, _, est)| est);
-        let lengths: Vec<usize> = valid.iter().map(|&(_, _, est)| est).collect();
+        // 先一次性分词得到真实 token 长度，再按精确长度升序排序 + 动态微批分桶，
+        // 彻底消除中英/代码混排字符粗估造成的 O(L^2) Padding 算力与激活内存浪费。
+        let encodings = {
+            let Ok(tok) = self.tokenizer.lock() else {
+                return results;
+            };
+            match tok.encode_batch(formatted_texts, true) {
+                Ok(encs) => encs,
+                Err(err) => {
+                    eprintln!("[mote-core] Embedding 批量分词失败 ({}): {}", self.model_id, err);
+                    return results;
+                }
+            }
+        };
+
+        let mut order: Vec<(usize, usize, usize)> = valid_indices
+            .into_iter()
+            .enumerate()
+            .map(|(enc_idx, orig_idx)| (orig_idx, enc_idx, encodings[enc_idx].len().max(1)))
+            .collect();
+        order.sort_unstable_by_key(|&(_, _, len)| len);
+
+        let lengths: Vec<usize> = order.iter().map(|&(_, _, len)| len).collect();
         let (max_items, max_padded_tokens) = batch_budget_for_preset(&self.preset);
         let ranges = plan_length_sorted_batches(&lengths, max_items, max_padded_tokens);
-        let batch_count = valid.len();
+        let batch_count = order.len();
 
         {
-            let Ok(mut engine) = self.engine.lock() else {
+            let Ok(mut session) = self.session.lock() else {
                 return results;
             };
 
+            let mut batch_refs: Vec<&tokenizers::Encoding> = Vec::with_capacity(max_items);
             for (start, end) in ranges {
-                let slice = &valid[start..end];
+                let slice = &order[start..end];
                 let batch_size = slice.len();
-                let batch_inputs: Vec<String> = slice.iter().map(|(_, s, _)| s.clone()).collect();
+                batch_refs.clear();
+                for &(_, enc_idx, _) in slice {
+                    batch_refs.push(&encodings[enc_idx]);
+                }
 
-                match engine.embed(batch_inputs, Some(batch_size)) {
+                match self.run_encoded_batch(&mut session, &batch_refs) {
                     Ok(vecs) if vecs.len() == batch_size => {
-                        for ((orig_idx, _, _), mut vec) in slice.iter().zip(vecs.into_iter()) {
-                            if vec.len() > self.target_dims {
-                                vec.truncate(self.target_dims);
-                            }
-                            l2_normalize(&mut vec);
+                        for (&(orig_idx, _, _), vec) in slice.iter().zip(vecs.into_iter()) {
                             if crate::embedder::is_valid_vector(&vec) {
-                                results[*orig_idx] = Some(vec);
+                                results[orig_idx] = Some(vec);
                             }
                         }
                     }
@@ -952,17 +1322,13 @@ impl Embedder for OnnxLocalEmbedder {
                             vecs.len()
                         );
                         let mut consecutive_failures = 0usize;
-                        for (orig_idx, formatted, _) in slice {
-                            match engine.embed(vec![formatted.clone()], Some(1)) {
+                        for &(orig_idx, enc_idx, _) in slice {
+                            match self.run_encoded_batch(&mut session, &[&encodings[enc_idx]]) {
                                 Ok(mut out) if !out.is_empty() => {
                                     consecutive_failures = 0;
-                                    let mut vec = out.swap_remove(0);
-                                    if vec.len() > self.target_dims {
-                                        vec.truncate(self.target_dims);
-                                    }
-                                    l2_normalize(&mut vec);
+                                    let vec = out.swap_remove(0);
                                     if crate::embedder::is_valid_vector(&vec) {
-                                        results[*orig_idx] = Some(vec);
+                                        results[orig_idx] = Some(vec);
                                     }
                                 }
                                 _ => {
@@ -980,17 +1346,13 @@ impl Embedder for OnnxLocalEmbedder {
                             self.model_id, err
                         );
                         let mut consecutive_failures = 0usize;
-                        for (orig_idx, formatted, _) in slice {
-                            match engine.embed(vec![formatted.clone()], Some(1)) {
+                        for &(orig_idx, enc_idx, _) in slice {
+                            match self.run_encoded_batch(&mut session, &[&encodings[enc_idx]]) {
                                 Ok(mut out) if !out.is_empty() => {
                                     consecutive_failures = 0;
-                                    let mut vec = out.swap_remove(0);
-                                    if vec.len() > self.target_dims {
-                                        vec.truncate(self.target_dims);
-                                    }
-                                    l2_normalize(&mut vec);
+                                    let vec = out.swap_remove(0);
                                     if crate::embedder::is_valid_vector(&vec) {
-                                        results[*orig_idx] = Some(vec);
+                                        results[orig_idx] = Some(vec);
                                     }
                                 }
                                 Err(single_err) => {
@@ -1019,23 +1381,7 @@ impl Embedder for OnnxLocalEmbedder {
     }
 }
 
-/// 估算用于动态分桶的近似 token 数（中文/多字节字符接近 1 token，ASCII 约 0.35 token）
-#[cfg_attr(not(feature = "local-onnx"), allow(dead_code))]
-fn estimate_embedding_tokens(text: &str) -> usize {
-    let mut non_ascii = 0usize;
-    let mut ascii = 0usize;
-    for ch in text.chars() {
-        if ch.is_ascii() {
-            ascii += 1;
-        } else {
-            non_ascii += 1;
-        }
-    }
-    let est = non_ascii + (ascii + 2) / 3;
-    est.clamp(8, 2048)
-}
-
-/// 针对已按估算长度升序排列的样本列表，按 `max_items` 与 `max_padded_tokens`（批内最大长度 × 批大小）
+/// 针对已按长度升序排列的样本列表，按 `max_items` 与 `max_padded_tokens`（批内最大长度 × 批大小）
 /// 规划动态分桶区间 `[start, end)`，防止长文本把大量短文本拖进高额 Padding 计算。
 #[cfg_attr(not(feature = "local-onnx"), allow(dead_code))]
 fn plan_length_sorted_batches(
@@ -1525,5 +1871,79 @@ mod tests {
         let (bge_items, bge_tokens) = batch_budget_for_preset(&EmbeddingPreset::BgeSmallZhV15Int8);
         assert!(bge_items <= 16);
         assert!(bge_tokens <= 4096);
+    }
+
+    #[cfg(feature = "local-onnx")]
+    #[test]
+    fn extract_embeddings_supports_2d_cls_last_token_and_mean_pooling() {
+        let e0 = tokenizers::Encoding::new(
+            vec![1, 2, 0],
+            vec![0, 0, 0],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![1, 1, 0],
+            vec![],
+            Default::default(),
+        );
+        let e1 = tokenizers::Encoding::new(
+            vec![3, 4, 5],
+            vec![0, 0, 0],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![1, 1, 1],
+            vec![],
+            Default::default(),
+        );
+        let refs = [&e0, &e1];
+
+        // 2D direct sentence_embedding + MRL truncation
+        let direct_data = vec![3.0f32, 4.0, 99.0, 0.0, 5.0, 99.0];
+        let direct = extract_embeddings_from_tensor(
+            &[2, 3],
+            &direct_data,
+            &refs,
+            EmbedPooling::DirectSentenceEmbedding,
+            2,
+        )
+        .unwrap();
+        assert_eq!(direct.len(), 2);
+        assert_eq!(direct[0].len(), 2);
+        assert!((direct[0][0] - 0.6).abs() < 1e-5 && (direct[0][1] - 0.8).abs() < 1e-5);
+        assert!((direct[1][0] - 0.0).abs() < 1e-5 && (direct[1][1] - 1.0).abs() < 1e-5);
+
+        // 3D [2, 3, 2]: row0 tokens = [(1,0), (0,1), (9,9)], row1 tokens = [(0,2), (3,0), (0,4)]
+        let h3d = vec![
+            1.0f32, 0.0, 0.0, 1.0, 9.0, 9.0,
+            0.0, 2.0, 3.0, 0.0, 0.0, 4.0,
+        ];
+
+        // CLS: row0=(1,0), row1=(0,1)
+        let cls =
+            extract_embeddings_from_tensor(&[2, 3, 2], &h3d, &refs, EmbedPooling::Cls, 2).unwrap();
+        assert!((cls[0][0] - 1.0).abs() < 1e-5 && cls[0][1].abs() < 1e-5);
+        assert!(cls[1][0].abs() < 1e-5 && (cls[1][1] - 1.0).abs() < 1e-5);
+
+        // LastToken: row0 last valid pos=1 -> (0,1); row1 last valid pos=2 -> (0,4)->(0,1)
+        let last =
+            extract_embeddings_from_tensor(&[2, 3, 2], &h3d, &refs, EmbedPooling::LastToken, 2)
+                .unwrap();
+        assert!(last[0][0].abs() < 1e-5 && (last[0][1] - 1.0).abs() < 1e-5);
+        assert!(last[1][0].abs() < 1e-5 && (last[1][1] - 1.0).abs() < 1e-5);
+
+        // Mean: row0 mean((1,0),(0,1)) = (0.5,0.5) -> (0.7071,0.7071)
+        let mean =
+            extract_embeddings_from_tensor(&[2, 3, 2], &h3d, &refs, EmbedPooling::Mean, 2).unwrap();
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((mean[0][0] - inv_sqrt2).abs() < 1e-5 && (mean[0][1] - inv_sqrt2).abs() < 1e-5);
+
+        // 负维度与乘法溢出均须安全返回 Err 而非 panic 或截断回绕
+        assert!(extract_embeddings_from_tensor(&[-2, 3], &direct_data, &refs, EmbedPooling::Cls, 2).is_err());
+        assert!(extract_embeddings_from_tensor(&[2, -3], &direct_data, &refs, EmbedPooling::Cls, 2).is_err());
+        assert!(extract_embeddings_from_tensor(&[2, i64::MAX], &direct_data, &refs, EmbedPooling::Cls, 2).is_err());
+        assert!(extract_embeddings_from_tensor(&[2, i64::MAX, 2], &h3d, &refs, EmbedPooling::Mean, 2).is_err());
     }
 }

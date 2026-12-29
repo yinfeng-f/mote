@@ -59,6 +59,9 @@ export function MoteEditor({
   const toolbarTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isComposingRef = useRef(false);
   const pendingComposingEmitRef = useRef(false);
+  const lastEmittedDocRef = useRef(initialBody);
+  const compositionFlushRafRef = useRef<number | null>(null);
+  const compositionFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastExternalSyncRef = useRef(externalSyncNonce);
   const suppressOnChangeRef = useRef(false);
 
@@ -113,6 +116,42 @@ export function MoteEditor({
     setToolbarPos(null);
     isComposingRef.current = false;
     pendingComposingEmitRef.current = false;
+    lastEmittedDocRef.current = initialBody;
+
+    const clearCompositionFlushes = () => {
+      if (compositionFlushRafRef.current !== null) {
+        window.cancelAnimationFrame(compositionFlushRafRef.current);
+        compositionFlushRafRef.current = null;
+      }
+      if (compositionFlushTimerRef.current !== null) {
+        clearTimeout(compositionFlushTimerRef.current);
+        compositionFlushTimerRef.current = null;
+      }
+    };
+
+    const emitDocIfChanged = (targetView: EditorView) => {
+      if (viewRef.current !== targetView || isComposingRef.current) return;
+      const docStr = targetView.state.doc.toString();
+      pendingComposingEmitRef.current = false;
+      if (docStr !== lastEmittedDocRef.current) {
+        lastEmittedDocRef.current = docStr;
+        onChangeRef.current(docStr);
+      }
+    };
+
+    // macOS WKWebView 中 compositionend 触发时 CM6 往往在下一帧才把最终选词写入 doc，
+    // 双保险 rAF + 短延时兜底确保选词瞬间零漏字、绝不吞掉最后一个字
+    const scheduleCompositionFlush = (targetView: EditorView) => {
+      clearCompositionFlushes();
+      compositionFlushRafRef.current = window.requestAnimationFrame(() => {
+        compositionFlushRafRef.current = null;
+        emitDocIfChanged(targetView);
+      });
+      compositionFlushTimerRef.current = setTimeout(() => {
+        compositionFlushTimerRef.current = null;
+        emitDocIfChanged(targetView);
+      }, 36);
+    };
 
     const updateToolbar = (view: EditorView) => {
       if (toolbarTimerRef.current) clearTimeout(toolbarTimerRef.current);
@@ -161,19 +200,14 @@ export function MoteEditor({
         EditorView.domEventHandlers({
           compositionstart() {
             isComposingRef.current = true;
+            clearCompositionFlushes();
             setToolbarPos(null);
             return false;
           },
           compositionend(_event, view) {
             isComposingRef.current = false;
-            if (pendingComposingEmitRef.current) {
-              pendingComposingEmitRef.current = false;
-              queueMicrotask(() => {
-                if (viewRef.current === view && !isComposingRef.current) {
-                  onChangeRef.current(view.state.doc.toString());
-                }
-              });
-            }
+            pendingComposingEmitRef.current = true;
+            scheduleCompositionFlush(view);
             return false;
           },
           paste(event) {
@@ -208,12 +242,19 @@ export function MoteEditor({
         }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !suppressOnChangeRef.current) {
-            // 中文 IME 合成态暂缓触发 onChange，杜绝拼音中间态自动保存落盘
-            if (isComposingRef.current || update.view.composing) {
+            // 中文 IME 合成态暂缓触发 onChange，杜绝拼音中间态自动保存落盘；
+            // 若 DOM compositionend 已结束但 CM6 内部 composing 保护窗尚未清零，则排队下一帧同步防漏字
+            if (isComposingRef.current) {
               pendingComposingEmitRef.current = true;
+            } else if (update.view.composing) {
+              pendingComposingEmitRef.current = true;
+              scheduleCompositionFlush(update.view);
             } else {
               pendingComposingEmitRef.current = false;
-              onChangeRef.current(update.state.doc.toString());
+              clearCompositionFlushes();
+              const docStr = update.state.doc.toString();
+              lastEmittedDocRef.current = docStr;
+              onChangeRef.current(docStr);
             }
           }
           if (update.selectionSet || update.focusChanged) {
@@ -230,6 +271,7 @@ export function MoteEditor({
     viewRef.current = view;
 
     return () => {
+      clearCompositionFlushes();
       if (toolbarTimerRef.current) clearTimeout(toolbarTimerRef.current);
       view.destroy();
       viewRef.current = null;
@@ -245,6 +287,9 @@ export function MoteEditor({
     const forceSync = externalSyncNonce !== lastExternalSyncRef.current;
     lastExternalSyncRef.current = externalSyncNonce;
 
+    // 正在中文 IME 组合输入时绝不强行覆写文档，防吞字
+    if (!forceSync && (isComposingRef.current || view.composing)) return;
+
     const currentText = view.state.doc.toString();
     if (currentText !== initialBody && (forceSync || !view.hasFocus)) {
       suppressOnChangeRef.current = true;
@@ -252,6 +297,7 @@ export function MoteEditor({
         view.dispatch({
           changes: { from: 0, to: currentText.length, insert: initialBody },
         });
+        lastEmittedDocRef.current = initialBody;
       } finally {
         suppressOnChangeRef.current = false;
       }
@@ -303,7 +349,7 @@ export function MoteEditor({
 
   return (
     <div
-      className="relative min-h-[420px]"
+      className="relative flex min-h-0 flex-1 flex-col"
       onDragOver={(e) => {
         if (!readOnly && Array.from(e.dataTransfer.types).includes("Files")) {
           e.preventDefault();
@@ -312,7 +358,7 @@ export function MoteEditor({
       }}
       onDragLeave={() => setDropping(false)}
     >
-      <div ref={hostRef} className="mote-cm-host" />
+      <div ref={hostRef} className="mote-cm-host flex min-h-0 flex-1 flex-col" />
 
       {dropping && (
         <div

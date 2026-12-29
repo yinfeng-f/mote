@@ -1,6 +1,7 @@
 import { useRef, useSyncExternalStore } from "react";
+import type { RecordingMeta } from "@/types/mote";
 
-export const PLAYBACK_RATES = [1, 1.5, 2] as const;
+export const PLAYBACK_RATES = [1, 1.25, 1.5, 2] as const;
 
 const MAX_SAVED_POSITIONS = 200;
 const MAX_SELECTED_RECORDINGS = 200;
@@ -358,6 +359,212 @@ class GlobalAudioPlayer {
     }
     this.updateSnapshot({ playbackRate: nextRate });
     return nextRate;
+  }
+
+  /**
+   * 相对当前播放进度快进/快退（单位：秒，支持 ±15s 等快捷步进）。
+   */
+  skipBy(deltaSec: number): void {
+    if (!this.snapshot.noteId || !this.snapshot.recordingId) return;
+    if (!Number.isFinite(deltaSec) || deltaSec === 0) return;
+
+    const el = this.audio;
+    const rawDuration =
+      el && Number.isFinite(el.duration) && el.duration > 0
+        ? el.duration
+        : this.snapshot.duration;
+    const baseTime =
+      el && el.readyState >= 1 && Number.isFinite(el.currentTime)
+        ? el.currentTime
+        : this.snapshot.currentTime;
+    const unclamped = Math.max(0, baseTime + deltaSec);
+    const nextTime =
+      rawDuration > 0 ? Math.min(unclamped, rawDuration) : unclamped;
+
+    if (el && el.readyState >= 1) {
+      this.pendingSeek = null;
+      el.currentTime = nextTime;
+    } else {
+      this.pendingSeek = nextTime;
+    }
+    this.rememberCurrentPosition(nextTime, rawDuration);
+    this.updateSnapshot({ currentTime: nextTime });
+  }
+
+  /**
+   * 对当前已加载音轨执行播放/暂停切换（供离屏音频浮条直接调用）。
+   */
+  async toggleCurrentPlay(): Promise<"ok" | "unavailable" | "failed"> {
+    const { noteId, recordingId, audioUrl, duration } = this.snapshot;
+    if (!noteId || !recordingId || !audioUrl) return "unavailable";
+    return this.togglePlay({
+      noteId,
+      recordingId,
+      audioUrl,
+      fallbackDuration: duration,
+    });
+  }
+
+  /**
+   * 合并卡片后同步音频状态：
+   * - 若源卡录音已随合并归入目标卡，平滑重绑 noteId/选中态/已存进度，避免播放器丢失；
+   * - 否则安全停止并清理源卡残留状态。
+   */
+  syncAfterMerge(
+    sourceNoteId: string,
+    targetNoteId: string,
+    mergedRecs: RecordingMeta[],
+    resolveUrl: (relPath: string) => string,
+  ): void {
+    const mergedById = new Map(mergedRecs.map((r) => [r.id, r]));
+    const nextSelected = { ...this.snapshot.selectedRecordingByNote };
+    const sourceSelected = nextSelected[sourceNoteId];
+    delete nextSelected[sourceNoteId];
+
+    // 迁移源卡保存的播放进度到目标卡
+    for (const key of Array.from(this.savedPositions.keys())) {
+      if (!key.startsWith(`${sourceNoteId}:`)) continue;
+      const recId = key.slice(sourceNoteId.length + 1);
+      const pos = this.savedPositions.get(key);
+      this.savedPositions.delete(key);
+      if (pos && mergedById.has(recId)) {
+        this.savedPositions.set(trackKey(targetNoteId, recId), pos);
+      }
+    }
+
+    if (
+      !nextSelected[targetNoteId] &&
+      sourceSelected &&
+      mergedById.has(sourceSelected)
+    ) {
+      nextSelected[targetNoteId] = sourceSelected;
+    } else if (
+      nextSelected[targetNoteId] &&
+      !mergedById.has(nextSelected[targetNoteId])
+    ) {
+      delete nextSelected[targetNoteId];
+    }
+
+    if (this.snapshot.noteId === sourceNoteId) {
+      const activeRecId = this.snapshot.recordingId;
+      const matched = activeRecId ? mergedById.get(activeRecId) : undefined;
+      if (matched) {
+        const nextUrl = resolveUrl(matched.audio_rel_path);
+        const sameUrl = !nextUrl || nextUrl === this.snapshot.audioUrl;
+        if (sameUrl) {
+          nextSelected[targetNoteId] = matched.id;
+          this.updateSnapshot({
+            noteId: targetNoteId,
+            selectedRecordingByNote: nextSelected,
+          });
+          return;
+        }
+        // 文件路径迁移到新目录：保留播放位置与播放态，平滑切到新 URL
+        const resumeAt = this.snapshot.currentTime;
+        const wasPlaying = this.snapshot.playing;
+        this.snapshot = {
+          ...this.snapshot,
+          noteId: null,
+          recordingId: null,
+          selectedRecordingByNote: nextSelected,
+        };
+        this.seekTo(
+          {
+            noteId: targetNoteId,
+            recordingId: matched.id,
+            audioUrl: nextUrl,
+            fallbackDuration: matched.duration_secs || this.snapshot.duration,
+          },
+          resumeAt,
+          wasPlaying,
+        );
+        return;
+      }
+      this.snapshot = { ...this.snapshot, selectedRecordingByNote: nextSelected };
+      this.resetPlayback();
+      return;
+    }
+
+    this.updateSnapshot({ selectedRecordingByNote: nextSelected });
+  }
+
+  /**
+   * 拆分卡片后同步音频状态：
+   * - 根据录音归属（保留在原卡、迁移至新卡或双卡保留）无缝更新活跃播放器与选中态。
+   */
+  syncAfterSplit(
+    firstNoteId: string,
+    secondNoteId: string,
+    firstRecs: RecordingMeta[],
+    secondRecs: RecordingMeta[],
+    resolveUrl: (relPath: string) => string,
+  ): void {
+    const firstById = new Map(firstRecs.map((r) => [r.id, r]));
+    const secondById = new Map(secondRecs.map((r) => [r.id, r]));
+    const nextSelected = { ...this.snapshot.selectedRecordingByNote };
+
+    if (secondRecs.length > 0 && !nextSelected[secondNoteId]) {
+      nextSelected[secondNoteId] = secondRecs[secondRecs.length - 1].id;
+    }
+    if (
+      nextSelected[firstNoteId] &&
+      !firstById.has(nextSelected[firstNoteId])
+    ) {
+      if (firstRecs.length > 0) {
+        nextSelected[firstNoteId] = firstRecs[firstRecs.length - 1].id;
+      } else {
+        delete nextSelected[firstNoteId];
+      }
+    }
+
+    if (this.snapshot.noteId === firstNoteId && this.snapshot.recordingId) {
+      const recId = this.snapshot.recordingId;
+      if (firstById.has(recId)) {
+        this.updateSnapshot({ selectedRecordingByNote: nextSelected });
+        return;
+      }
+      const movedToSecond = secondById.get(recId);
+      if (movedToSecond) {
+        const savedPos = this.savedPositions.get(trackKey(firstNoteId, recId));
+        this.savedPositions.delete(trackKey(firstNoteId, recId));
+        if (savedPos) {
+          this.savedPositions.set(trackKey(secondNoteId, recId), savedPos);
+        }
+        nextSelected[secondNoteId] = recId;
+        const nextUrl = resolveUrl(movedToSecond.audio_rel_path);
+        if (!nextUrl || nextUrl === this.snapshot.audioUrl) {
+          this.updateSnapshot({
+            noteId: secondNoteId,
+            selectedRecordingByNote: nextSelected,
+          });
+          return;
+        }
+        const resumeAt = this.snapshot.currentTime;
+        const wasPlaying = this.snapshot.playing;
+        this.snapshot = {
+          ...this.snapshot,
+          noteId: null,
+          recordingId: null,
+          selectedRecordingByNote: nextSelected,
+        };
+        this.seekTo(
+          {
+            noteId: secondNoteId,
+            recordingId: recId,
+            audioUrl: nextUrl,
+            fallbackDuration: movedToSecond.duration_secs || this.snapshot.duration,
+          },
+          resumeAt,
+          wasPlaying,
+        );
+        return;
+      }
+      this.snapshot = { ...this.snapshot, selectedRecordingByNote: nextSelected };
+      this.resetPlayback();
+      return;
+    }
+
+    this.updateSnapshot({ selectedRecordingByNote: nextSelected });
   }
 
   pause(): void {

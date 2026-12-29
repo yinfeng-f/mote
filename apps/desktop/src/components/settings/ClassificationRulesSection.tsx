@@ -19,7 +19,6 @@ import {
   useFieldBlurCancel,
   type CommitConfigPatch,
 } from "./SettingsShared";
-import { ClassificationHowItWorksStage } from "./ClassificationRuleVisuals";
 import type { SettingsExpandGroup } from "./settingsSearchIndex";
 
 interface ClassificationRulesSectionProps {
@@ -46,12 +45,12 @@ export function ClassificationRulesSection({
   const [loadingRules, setLoadingRules] = useState(true);
   const [savingRules, setSavingRules] = useState(false);
 
-  const [howItWorksOpen, setHowItWorksOpen] = useState(false);
+  const [behaviorRulesOpen, setBehaviorRulesOpen] = useState(false);
   const [fineRulesOpen, setFineRulesOpen] = useState(false);
 
   useEffect(() => {
-    if (expandRequest?.expandGroup === "howItWorks") {
-      setHowItWorksOpen(true);
+    if (expandRequest?.expandGroup === "behaviorRules") {
+      setBehaviorRulesOpen(true);
     } else if (expandRequest?.expandGroup === "fineRules") {
       setFineRulesOpen(true);
     }
@@ -252,139 +251,137 @@ export function ClassificationRulesSection({
 
   return (
     <SettingsSection title={t("rules.sectionTitle")}>
-      <div className="space-y-4">
-        {/* 1. 5 个核心归类行为开关（纯文字标准 SettingRow，回归极简列表风格） */}
-        <SettingListCard>
-          <SettingRow
-            settingId="rules.allowModifyManual"
-            label={t("rules.allowModifyManualTitle")}
-            hint={
-              config.audit_allow_modify_manual
-                ? t("rules.allowModifyManualOnDesc")
-                : t("rules.allowModifyManualOffDesc")
-            }
-          >
-            <ToggleSwitch
-              checked={Boolean(config.audit_allow_modify_manual)}
-              onChange={() =>
-                void commitPatch({
-                  audit_allow_modify_manual: !config.audit_allow_modify_manual,
-                })
+      <SettingListCard>
+        {/* 1. 归类与体检规则开关（默认收拢进折叠区，大幅减负首屏） */}
+        <DisclosureRow
+          settingId="rules.behaviorRules"
+          title={t("rules.behaviorRulesTitle")}
+          summary={t("rules.behaviorRulesSummary")}
+          open={behaviorRulesOpen}
+          onToggle={() => setBehaviorRulesOpen((v) => !v)}
+        >
+          <div className="-mx-4 -my-3.5 divide-y divide-[var(--mote-border)]">
+            <SettingRow
+              settingId="rules.allowModifyManual"
+              label={t("rules.allowModifyManualTitle")}
+              hint={
+                config.audit_allow_modify_manual
+                  ? t("rules.allowModifyManualOnDesc")
+                  : t("rules.allowModifyManualOffDesc")
               }
-            />
-          </SettingRow>
+            >
+              <ToggleSwitch
+                checked={Boolean(config.audit_allow_modify_manual)}
+                onChange={() =>
+                  void commitPatch({
+                    audit_allow_modify_manual:
+                      !config.audit_allow_modify_manual,
+                  })
+                }
+              />
+            </SettingRow>
 
-          <SettingRow
-            settingId="rules.treatImportedAsManual"
-            label={t("rules.treatImportedAsManualTitle")}
-            hint={
-              config.audit_treat_imported_as_manual
-                ? t("rules.treatImportedAsManualOnDesc")
-                : t("rules.treatImportedAsManualOffDesc")
-            }
-          >
-            <ToggleSwitch
-              checked={Boolean(config.audit_treat_imported_as_manual)}
-              onChange={() =>
-                void commitPatch({
-                  audit_treat_imported_as_manual:
-                    !config.audit_treat_imported_as_manual,
-                })
+            <SettingRow
+              settingId="rules.treatImportedAsManual"
+              label={t("rules.treatImportedAsManualTitle")}
+              hint={
+                config.audit_treat_imported_as_manual
+                  ? t("rules.treatImportedAsManualOnDesc")
+                  : t("rules.treatImportedAsManualOffDesc")
               }
-            />
-          </SettingRow>
+            >
+              <ToggleSwitch
+                checked={Boolean(config.audit_treat_imported_as_manual)}
+                onChange={() =>
+                  void commitPatch({
+                    audit_treat_imported_as_manual:
+                      !config.audit_treat_imported_as_manual,
+                  })
+                }
+              />
+            </SettingRow>
 
-          <SettingRow
-            settingId="rules.autoCreateStream"
-            label={t("rules.autoCreateStreamTitle")}
-            hint={
-              config.auto_create_stream_enabled ?? true
-                ? t("rules.autoCreateStreamOnDesc")
-                : t("rules.autoCreateStreamOffDesc")
-            }
-          >
-            <ToggleSwitch
-              checked={config.auto_create_stream_enabled ?? true}
-              onChange={() =>
-                void commitPatch({
-                  auto_create_stream_enabled: !(
-                    config.auto_create_stream_enabled ?? true
-                  ),
-                })
+            <SettingRow
+              settingId="rules.autoCreateStream"
+              label={t("rules.autoCreateStreamTitle")}
+              hint={
+                config.auto_create_stream_enabled ?? true
+                  ? t("rules.autoCreateStreamOnDesc")
+                  : t("rules.autoCreateStreamOffDesc")
               }
-            />
-          </SettingRow>
+            >
+              <ToggleSwitch
+                checked={config.auto_create_stream_enabled ?? true}
+                onChange={() =>
+                  void commitPatch({
+                    auto_create_stream_enabled: !(
+                      config.auto_create_stream_enabled ?? true
+                    ),
+                  })
+                }
+              />
+            </SettingRow>
 
-          <SettingRow
-            settingId="rules.splitMixed"
-            label={t("rules.splitMixedTitle")}
-            hint={
-              config.audit_split_mixed_streams ?? true
-                ? t("rules.splitMixedOnDesc")
-                : t("rules.splitMixedOffDesc")
-            }
-          >
-            <ToggleSwitch
-              checked={config.audit_split_mixed_streams ?? true}
-              onChange={() =>
-                void commitPatch({
-                  audit_split_mixed_streams: !(
-                    config.audit_split_mixed_streams ?? true
-                  ),
-                })
+            <SettingRow
+              settingId="rules.splitMixed"
+              label={t("rules.splitMixedTitle")}
+              hint={
+                config.audit_split_mixed_streams ?? true
+                  ? t("rules.splitMixedOnDesc")
+                  : t("rules.splitMixedOffDesc")
               }
-            />
-          </SettingRow>
+            >
+              <ToggleSwitch
+                checked={config.audit_split_mixed_streams ?? true}
+                onChange={() =>
+                  void commitPatch({
+                    audit_split_mixed_streams: !(
+                      config.audit_split_mixed_streams ?? true
+                    ),
+                  })
+                }
+              />
+            </SettingRow>
 
-          <SettingRow
-            settingId="rules.shortFallback"
-            label={t("rules.shortFallbackTitle")}
-            hint={
-              shortMode !== "uncategorized"
-                ? t("rules.shortFallbackQuickDesc")
-                : t("rules.shortFallbackAllDesc")
-            }
-            stackOnSmall
-          >
-            <SegmentedControl<"quick_notes" | "uncategorized">
-              value={shortMode}
-              size="sm"
-              onChange={(val) =>
-                void commitPatch({ short_note_fallback_mode: val })
+            <SettingRow
+              settingId="rules.shortFallback"
+              label={t("rules.shortFallbackTitle")}
+              hint={
+                shortMode !== "uncategorized"
+                  ? t("rules.shortFallbackQuickDesc")
+                  : t("rules.shortFallbackAllDesc")
               }
-              options={[
-                {
-                  id: "quick_notes",
-                  label: t("rules.shortFallbackQuickNotes"),
-                },
-                {
-                  id: "uncategorized",
-                  label: t("rules.shortFallbackUncategorized"),
-                },
-              ]}
-            />
-          </SettingRow>
-        </SettingListCard>
+              stackOnSmall
+            >
+              <SegmentedControl<"quick_notes" | "uncategorized">
+                value={shortMode}
+                size="sm"
+                onChange={(val) =>
+                  void commitPatch({ short_note_fallback_mode: val })
+                }
+                options={[
+                  {
+                    id: "quick_notes",
+                    label: t("rules.shortFallbackQuickNotes"),
+                  },
+                  {
+                    id: "uncategorized",
+                    label: t("rules.shortFallbackUncategorized"),
+                  },
+                ]}
+              />
+            </SettingRow>
+          </div>
+        </DisclosureRow>
 
-        {/* 2. 可展开说明（互动小剧场） + 可展开高级精细规则 */}
-        <SettingListCard>
-          <DisclosureRow
-            settingId="rules.howItWorks"
-            title={t("rules.howItWorksTitle")}
-            summary={t("rules.howItWorksSummary")}
-            open={howItWorksOpen}
-            onToggle={() => setHowItWorksOpen((v) => !v)}
-          >
-            <ClassificationHowItWorksStage />
-          </DisclosureRow>
-
-          <DisclosureRow
-            settingId="rules.fineRules"
-            title={t("rules.fineRulesTitle")}
-            summary={t("rules.fineRulesSummary")}
-            open={fineRulesOpen}
-            onToggle={() => setFineRulesOpen((v) => !v)}
-          >
+        {/* 2. 可展开高级精细规则 */}
+        <DisclosureRow
+          settingId="rules.fineRules"
+          title={t("rules.fineRulesTitle")}
+          summary={t("rules.fineRulesSummary")}
+          open={fineRulesOpen}
+          onToggle={() => setFineRulesOpen((v) => !v)}
+        >
             <div className="space-y-5">
               {/* 瀑布流说明 & 按流标记手动来源（失焦/回车自动保存，无显式保存按钮） */}
               <div data-setting-id="rules.streamDesc" className="scroll-mt-16 space-y-2.5 rounded-lg">
@@ -625,8 +622,7 @@ export function ClassificationRulesSection({
               </div>
             </div>
           </DisclosureRow>
-        </SettingListCard>
-      </div>
+      </SettingListCard>
     </SettingsSection>
   );
 }

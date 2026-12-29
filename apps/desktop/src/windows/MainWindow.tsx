@@ -25,6 +25,7 @@ import { StreamComposer } from "@/components/stream/StreamComposer";
 import { StreamCardItem } from "@/components/stream/StreamCardItem";
 import { TimelineScrubber } from "@/components/stream/TimelineScrubber";
 import { CardMotionOverlay } from "@/components/stream/CardMotionOverlay";
+import { FloatingAudioPill } from "@/components/voice/FloatingAudioPill";
 import { ContextMenuHost } from "@/components/overlays/ContextMenu";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import {
@@ -108,7 +109,9 @@ function extractNoteIdsFromVaultEvent(payload: VaultChangedEvent | undefined): {
         continue;
       }
       const normalized = rawPath.replace(/\\/g, "/");
-      const match = normalized.match(/(?:^|\/)(?:notes|trash)\/([^/]+)\.md$/);
+      const match =
+        normalized.match(/(?:^|\/)(?:notes|trash)\/([^/]+)\.md$/) ??
+        normalized.match(/(?:^|\/)(?:assets|\.mote\/recordings)\/([^/]+)\//);
       if (match?.[1]) {
         ids.add(match[1]);
       } else {
@@ -317,7 +320,18 @@ const MainWindowFloatingOverlays = React.memo(function MainWindowFloatingOverlay
           !(isTrashView && trashSelectMode) && (
             <div
               key={noticeToast.id}
-              className="anim-qc-enter pointer-events-none rounded-full border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] px-4 py-1.5 text-[12px] text-[var(--mote-text-secondary)] shadow-[var(--mote-shadow-subtle)]"
+              role={
+                noticeToast.tone === "warning" || noticeToast.tone === "error"
+                  ? "alert"
+                  : "status"
+              }
+              className={`anim-qc-enter pointer-events-none max-w-[480px] rounded-full border px-4 py-1.5 text-[12px] shadow-[var(--mote-shadow-subtle)] ${
+                noticeToast.tone === "error"
+                  ? "border-[var(--mote-danger)]/40 bg-[var(--mote-surface-elevated)] text-[var(--mote-danger)]"
+                  : noticeToast.tone === "warning"
+                    ? "border-amber-500/45 bg-[var(--mote-surface-elevated)] text-amber-700 dark:text-amber-300"
+                    : "border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] text-[var(--mote-text-secondary)]"
+              }`}
             >
               {noticeToast.message}
             </div>
@@ -483,10 +497,23 @@ export function MainWindow() {
     let needFullRefresh = false;
 
     const unsubVault = subscribeEvent<VaultChangedEvent>("vault-changed", (payload) => {
-      if (isRecentSelfMutation()) return;
       const { ids, hasUnknown } = extractNoteIdsFromVaultEvent(payload);
-      for (const id of ids) pendingChangedIds.add(id);
-      if (hasUnknown || pendingChangedIds.size > 5) {
+      if (ids.length > 0) {
+        // 按 note_id 精细防重：仅过滤本窗口刚落盘的对应卡片，绝不吞掉速记浮窗同时新建的其他笔记
+        const externalIds = ids.filter((id) => !isRecentSelfMutation(id));
+        if (externalIds.length === 0 && (!hasUnknown || isRecentSelfMutation())) return;
+        for (const id of externalIds) pendingChangedIds.add(id);
+        if (hasUnknown && !isRecentSelfMutation()) {
+          needFullRefresh = true;
+        }
+      } else {
+        if (isRecentSelfMutation()) return;
+        needFullRefresh = true;
+      }
+      if (pendingChangedIds.size === 0 && !needFullRefresh) {
+        return;
+      }
+      if (pendingChangedIds.size > 5) {
         needFullRefresh = true;
       }
       if (refreshTimer) clearTimeout(refreshTimer);
@@ -930,29 +957,24 @@ export function MainWindow() {
       {sidebarVisible && <Sidebar />}
 
       <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        {settingsOpen && (
-          <ErrorBoundary>
-            <Suspense
-              fallback={
-                <div className="flex flex-1 items-center justify-center bg-[var(--mote-paper)] text-[12.5px] text-[var(--mote-text-muted)]">
-                  {t("main.loadingCards")}
-                </div>
-              }
-            >
-              <SettingsView
-                sidebarVisible={sidebarVisible}
-                canToggleSidebar={!isNarrow}
-              />
-            </Suspense>
-          </ErrorBoundary>
-        )}
-
+        {/* 主内容区始终保持挂载与滚动位置（不用 display:none），设置页以覆盖浮层呈现，关闭零抖动 */}
         <div
-          className={
-            settingsOpen
-              ? "hidden"
-              : "relative flex min-h-0 flex-1 flex-col overflow-hidden"
-          }
+          ref={(el) => {
+            if (el) {
+              el.inert = settingsOpen;
+              if (
+                settingsOpen &&
+                document.activeElement instanceof HTMLElement &&
+                el.contains(document.activeElement)
+              ) {
+                document.activeElement.blur();
+              }
+            }
+          }}
+          aria-hidden={settingsOpen || undefined}
+          className={`relative flex min-h-0 flex-1 flex-col overflow-hidden ${
+            settingsOpen ? "pointer-events-none select-none" : ""
+          }`}
         >
           <TitleBar sidebarVisible={sidebarVisible} canToggleSidebar={!isNarrow} />
 
@@ -1079,6 +1101,9 @@ export function MainWindow() {
                           <div
                             key={virtualRow.key}
                             data-index={virtualRow.index}
+                            data-stream-card-id={
+                              row.kind === "card" ? row.noteId : undefined
+                            }
                             ref={virtualizer.measureElement}
                             className={`absolute left-0 top-0 w-full ${
                               row.kind === "card"
@@ -1129,6 +1154,26 @@ export function MainWindow() {
           )}
         </div>
 
+        {settingsOpen && (
+          <div className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-[var(--mote-paper)]">
+            <ErrorBoundary>
+              <Suspense
+                fallback={
+                  <div className="flex flex-1 items-center justify-center bg-[var(--mote-paper)] text-[12.5px] text-[var(--mote-text-muted)]">
+                    {t("main.loadingCards")}
+                  </div>
+                }
+              >
+                <SettingsView
+                  sidebarVisible={sidebarVisible}
+                  canToggleSidebar={!isNarrow}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          </div>
+        )}
+
+        <FloatingAudioPill />
         <MainWindowFloatingOverlays />
       </div>
 

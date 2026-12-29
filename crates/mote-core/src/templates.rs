@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::WritingStyle;
 use crate::docx_template::{
-    analyze_docx_template_bytes, build_docx_slot_alignment_prompt,
-    build_markdown_structure_from_docx_layout, sanitize_docx_master_bytes, DocxTemplateLayout,
+    analyze_docx_template_bytes, build_docx_generation_slot_contract,
+    build_docx_slot_alignment_prompt, build_markdown_structure_from_docx_layout,
+    sanitize_docx_master_bytes, DocxTemplateLayout,
 };
 use crate::error::{MoteError, Result};
 use crate::llm::{ChatMessage, LlmClient};
@@ -584,10 +585,9 @@ pub fn save_template(vault_root: &Path, input: SaveTemplateInput) -> Result<Meet
         let raw_bytes = base64::engine::general_purpose::STANDARD
             .decode(payload)
             .map_err(|e| MoteError::Config(format!("解码 Word 样式母版失败: {}", e)))?;
-        let base_layout = match input.docx_layout {
-            Some(l) if l.has_tables => l,
-            _ => analyze_docx_template_bytes(&raw_bytes)?,
-        };
+        // 始终基于 raw_bytes 实时解析布局作为清洗基线，严禁信任外部传入的 docx_layout
+        // 防止已紧缩的 row_index 错位或构造 StaticLabel 绕过隐私清洗
+        let base_layout = analyze_docx_template_bytes(&raw_bytes)?;
         if base_layout.has_tables {
             let (sanitized_bytes, compacted_layout) =
                 sanitize_docx_master_bytes(&raw_bytes, &base_layout)?;
@@ -633,6 +633,7 @@ pub fn save_template(vault_root: &Path, input: SaveTemplateInput) -> Result<Meet
 
 /// 删除自定义模板并返回剩余模板列表。
 /// 内置预设模板不允许直接删除（请改用 `reset_builtin_template` 恢复默认）。
+/// 同时自动联动清理 `.mote/learning/preferences.json` 中 `scope == id` 的孤儿写作偏好。
 pub fn delete_template(vault_root: &Path, id: &str) -> Result<Vec<MeetingTemplate>> {
     validate_template_id(id)?;
     if is_builtin_template_id(id) {
@@ -649,6 +650,10 @@ pub fn delete_template(vault_root: &Path, id: &str) -> Result<Vec<MeetingTemplat
     fs::remove_file(&path)?;
     let _ = fs::remove_file(dir.join(format!("{}.docx", id)));
     let _ = fs::remove_file(dir.join(format!("{}.layout.json", id)));
+    // 联动清理绑定在该模板上的孤儿学习偏好（严禁波及 global 全局偏好），单次持锁批量删除
+    if !id.eq_ignore_ascii_case("global") {
+        let _ = crate::learning::delete_learned_preferences_by_scope(vault_root, id);
+    }
     list_templates(vault_root)
 }
 
@@ -832,6 +837,32 @@ pub fn build_summary_messages_with_options(
         None => String::new(),
     };
 
+    // 若模板关联了 Word 表格样式母版，在生成期直接注入精简强约束槽位契约并明确优先级，
+    // 压制与之冲突的格式偏好，确保生成文档 100% 精准回填进原 Word 表格槽位。
+    let has_word_master = template.has_docx_template
+        || template
+            .docx_layout
+            .as_ref()
+            .is_some_and(|l| l.has_tables);
+    let docx_slot_contract_section = if let Some(layout) =
+        template.docx_layout.as_ref().filter(|l| l.has_tables)
+    {
+        let contract = build_docx_generation_slot_contract(layout);
+        if contract.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n\n", contract)
+        }
+    } else if template.has_docx_template {
+        concat!(
+            "【Word 母版槽位契约（最高格式优先级：母版槽位契约 > 模板结构 > 术语表 > 文风/习惯）】\n",
+            "当前模板绑定了原版 Word 样式母版：请严格保持下方目标结构中的所有字段名、章节标题与表格列名完全一致，勿因历史写作习惯改写字段名或将明细表格改回列表。\n\n"
+        )
+        .to_string()
+    } else {
+        String::new()
+    };
+
     let style_directive = match options.writing_style_item {
         Some(item) => format_writing_style_directive(item),
         None => options.writing_style.prompt_directive().to_string(),
@@ -863,6 +894,7 @@ pub fn build_summary_messages_with_options(
         concat!(
             "你是本地笔记应用 Mote 的专业 AI 文档整理与生成助手。\n",
             "当前选用文档模板：{name}\n\n",
+            "{docx_slot_contract}",
             "{style_directive}\n\n",
             "【模板专属要求】\n",
             "{system_prompt}{learned_section}\n\n",
@@ -877,6 +909,7 @@ pub fn build_summary_messages_with_options(
             "输出格式约束：请直接输出符合上述结构的干净 Markdown 文档正文，不要在最外层包裹 ```markdown 代码块，不要输出开场寒暄或结束语，不要输出 `<!-- mote:summary:start -->` 注释标记。"
         ),
         name = template.name,
+        docx_slot_contract = docx_slot_contract_section,
         style_directive = style_directive,
         system_prompt = template.system_prompt.trim(),
         learned_section = learned_section,
@@ -896,6 +929,11 @@ pub fn build_summary_messages_with_options(
     } else {
         ""
     };
+    let slot_closing_reminder = if has_word_master {
+        "严格遵循 Word 母版槽位契约（字段名、章节名与动态表列名 100% 精确对齐，优先级高于一般格式习惯），"
+    } else {
+        ""
+    };
 
     let user_content = format!(
         concat!(
@@ -906,7 +944,7 @@ pub fn build_summary_messages_with_options(
             "{transcript_heading}\n",
             "{transcript}\n\n",
             "=== 三、输出收束提醒 ===\n",
-            "请融合上述手写笔记与逐字稿，自动修正同音错字，遵循指定文风与已确认的写作习惯，{record_closing_reminder}不要附带任何 `[mm:ss]` 秒数或具体到分秒的时间，直接输出结构清晰的 Markdown 文档正文："
+            "请融合上述手写笔记与逐字稿，自动修正同音错字，遵循指定文风与已确认的写作习惯，{slot_closing_reminder}{record_closing_reminder}不要附带任何 `[mm:ss]` 秒数或具体到分秒的时间，直接输出结构清晰的 Markdown 文档正文："
         ),
         name = template.name,
         style_name = style_display_name,
@@ -914,6 +952,7 @@ pub fn build_summary_messages_with_options(
         notes = notes_section,
         transcript_heading = transcript_heading,
         transcript = clean_transcript.trim(),
+        slot_closing_reminder = slot_closing_reminder,
         record_closing_reminder = record_closing_reminder
     );
 
@@ -1118,6 +1157,7 @@ pub fn generate_meeting_summary_streaming_with_options(
                 let cancelled_ref = &cancelled;
                 let chunks_ref = &chunks;
                 let clean_notes_ref = &clean_notes;
+                let learned_prompt_ref = options.learned_preferences_prompt;
 
                 scope.spawn(move || loop {
                     if cancelled_ref.load(Ordering::Acquire) {
@@ -1134,6 +1174,7 @@ pub fn generate_meeting_summary_streaming_with_options(
                         &chunks_ref[idx],
                         step,
                         total_chunks,
+                        learned_prompt_ref,
                     );
                     let mut noop = |_d: &str| {};
                     let res = client.stream_chat_completion(
@@ -1209,6 +1250,7 @@ pub fn generate_meeting_summary_streaming_with_options(
                 chunk,
                 step,
                 total_chunks,
+                options.learned_preferences_prompt,
             );
             let mut noop = |_d: &str| {};
             let extracted = client.stream_chat_completion(
@@ -1233,6 +1275,7 @@ pub fn generate_meeting_summary_streaming_with_options(
         template,
         &clean_notes,
         partial_summaries,
+        options.learned_preferences_prompt,
         on_delta,
     )?;
     let reduce_messages =
@@ -1249,6 +1292,7 @@ fn hierarchical_reduce_summaries(
     template: &MeetingTemplate,
     clean_user_notes: &str,
     partial_summaries: Vec<String>,
+    learned_preferences_prompt: Option<&str>,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<String> {
     const MAX_HIERARCHICAL_ROUNDS: usize = 3;
@@ -1309,6 +1353,7 @@ fn hierarchical_reduce_summaries(
                 round,
                 step,
                 total_batches,
+                learned_preferences_prompt,
             );
             let mut noop = |_d: &str| {};
             let merged =
@@ -1328,6 +1373,54 @@ fn hierarchical_reduce_summaries(
     Ok(current.join(SEP))
 }
 
+fn truncate_chars_compact(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let prefix: String = trimmed.chars().take(max_chars).collect();
+    format!("{}…", prefix.trim_end())
+}
+
+/// 为长会议 Map / 层级 Reduce 阶段构造精简版目标模板骨架与核心要求，
+/// 让分段提炼天然对齐最终交付物需要捕获的字段与视角，又不引起上下文膨胀。
+fn build_compact_template_guidance(template: &MeetingTemplate) -> String {
+    let mut parts = Vec::new();
+    let sys = template.system_prompt.trim();
+    if !sys.is_empty() {
+        parts.push(format!(
+            "【目标模板核心要求（精简）】\n{}",
+            truncate_chars_compact(sys, 600)
+        ));
+    }
+    let structure = template.output_structure.trim();
+    if !structure.is_empty() {
+        parts.push(format!(
+            "【最终文档目标骨架（精简，请重点保留对应栏目所需素材）】\n{}",
+            truncate_chars_compact(structure, 1200)
+        ));
+    }
+    parts.join("\n\n")
+}
+
+/// 为 Map / 层级 Reduce 阶段提取专有名词纠偏对照表与精简偏好（控制体积不膨胀）
+fn build_compact_learned_guidance(learned_preferences_prompt: Option<&str>) -> String {
+    let Some(raw) = learned_preferences_prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return String::new();
+    };
+    if raw.chars().count() <= 1000 {
+        return format!("\n\n{}", raw);
+    }
+    // 若整体偏好较长，优先完整保留专有名词与固定术语纠偏对照表，避免 ASR 专有名词在 Map 阶段失真
+    if let Some(term_idx) = raw.find("【专有名词与固定术语纠偏对照") {
+        return format!("\n\n{}", truncate_chars_compact(&raw[term_idx..], 1000));
+    }
+    format!("\n\n{}", truncate_chars_compact(raw, 1000))
+}
+
 fn build_hierarchical_reduce_messages(
     template: &MeetingTemplate,
     clean_user_notes: &str,
@@ -1335,32 +1428,63 @@ fn build_hierarchical_reduce_messages(
     round: usize,
     batch_index: usize,
     total_batches: usize,
+    learned_preferences_prompt: Option<&str>,
 ) -> Vec<ChatMessage> {
     let notes_hint = if clean_user_notes.is_empty() {
         "（无额外手写笔记）"
     } else {
         clean_user_notes
     };
+    let record_mode = is_record_style_template(template);
+    let tpl_guidance = build_compact_template_guidance(template);
+    let learned_guidance = build_compact_learned_guidance(learned_preferences_prompt);
 
-    let system = concat!(
-        "你是超长会议层级汇总压缩助手。你的任务是将多段已提炼的会议要点合并去重，压缩为更紧凑但信息零损失的高密度事实与结论摘要，供最终阶段总装为正式文档。\n",
-        "硬性要求：\n",
-        "1. 合并重复议题、保留全部关键结论、数据指标、方案差异、问题与答复、风险与行动项（含负责人与截止时间）；\n",
-        "2. 严禁编造事实或丢失未决待确认事项；\n",
-        "3. 直接输出精炼的 Markdown 要点列表，不要加开场白。"
-    );
+    let system = if record_mode {
+        format!(
+            concat!(
+                "你是超长会议层级汇总压缩助手。你的任务是将多段已提炼的会议要点合并去重，压缩为更紧凑但信息零损失的高密度事实与结论摘要，供最终阶段按目标模板总装为正式文档。\n",
+                "硬性要求：\n",
+                "1. 合并重复议题、保留全部关键结论、数据指标、方案差异、问题与答复、风险与行动项（含负责人与截止时间），并重点保留目标模板骨架所需的字段与栏目素材；\n",
+                "2. 严格应用专有名词纠偏对照表，严禁编造事实或丢失未决待确认事项；\n",
+                "3. 直接输出精炼的 Markdown 要点列表，不要加开场白。\n\n",
+                "{tpl_guidance}{learned_guidance}"
+            ),
+            tpl_guidance = tpl_guidance,
+            learned_guidance = learned_guidance
+        )
+    } else {
+        format!(
+            concat!(
+                "你是长口述与文章素材的层级整合助手。你的任务是将多段已整理的文本草稿顺滑合并、去重提纯，供最终阶段按目标模板总装为完整流畅的书面文章。\n",
+                "硬性要求：\n",
+                "1. 尊重并保留口述者原本的思想锋芒、叙事脉络、论证逻辑、案例与精彩比喻，**严禁将其硬拆成会议式的行动项清单或问答列表**；\n",
+                "2. 合并重复论述，修正病句与同音错字，严格应用专有名词纠偏对照表，不掺入空洞套话；\n",
+                "3. 结合目标模板骨架与核心要求保留各小节所需素材，直接输出连贯的 Markdown 段落或小节草稿，不要加开场白。\n\n",
+                "{tpl_guidance}{learned_guidance}"
+            ),
+            tpl_guidance = tpl_guidance,
+            learned_guidance = learned_guidance
+        )
+    };
+
+    let closing_prompt = if record_mode {
+        "请输出去重合并后的高密度要点摘要："
+    } else {
+        "请按原有叙事与论证脉络输出去重整合后的连贯草稿："
+    };
 
     let user = format!(
         "目标文档模板：{tpl_name}\n\n\
         === 用户手写笔记（优先对齐）===\n{notes}\n\n\
-        === 第 {round} 轮第 {idx}/{total} 组待合并要点 ===\n{summaries}\n\n\
-        请输出去重合并后的高密度要点摘要：",
+        === 第 {round} 轮第 {idx}/{total} 组待合并素材 ===\n{summaries}\n\n\
+        {closing}",
         tpl_name = template.name,
         notes = notes_hint,
         round = round,
         idx = batch_index,
         total = total_batches,
         summaries = grouped_summaries,
+        closing = closing_prompt,
     );
 
     vec![ChatMessage::system(system), ChatMessage::user(user)]
@@ -1372,22 +1496,47 @@ fn build_map_chunk_messages(
     chunk_text: &str,
     chunk_index: usize,
     total_chunks: usize,
+    learned_preferences_prompt: Option<&str>,
 ) -> Vec<ChatMessage> {
     let notes_hint = if clean_user_notes.is_empty() {
         "（无额外手写笔记）"
     } else {
         clean_user_notes
     };
+    let record_mode = is_record_style_template(template);
+    let tpl_guidance = build_compact_template_guidance(template);
+    let learned_guidance = build_compact_learned_guidance(learned_preferences_prompt);
 
-    let system = concat!(
-        "你是长会议分段提炼助手。你的任务是从长会议的一段原始语音逐字稿中，以高密度「事实与结论记录」形式提炼出所有关键信息，供下一阶段总装为完整纪要。\n",
-        "硬性要求：\n",
-        "1. 以「客观事实、关键数据、方案差异、已达共识、问题与对应答复（或待确认）、风险与行动项」维度直接沉淀，避免写成「某方演示了/介绍了/讨论了」的流水账旁白；\n",
-        "2. 保留出现的具体参会人称呼与明确角色，若逐字稿有 `[我]`/`[对方]` 标记则严格保留，但严禁编造「参会方A/B」等虚假代号；\n",
-        "3. 将同一议题的提问与现场答复紧邻成对记录，未解决的标注「待确认」；\n",
-        "4. 不要在要点中附带 `[mm:ss]` 等录音秒数时间戳，顺手结合上下文与手写笔记纠正同音错字；\n",
-        "5. 直接输出精炼的 Markdown 列表，不要加开场白。"
-    );
+    let system = if record_mode {
+        format!(
+            concat!(
+                "你是长会议分段提炼助手。你的任务是从长会议的一段原始语音逐字稿中，以高密度「事实与结论记录」形式提炼出所有关键信息，供下一阶段按目标模板总装为完整纪要。\n",
+                "硬性要求：\n",
+                "1. 以「客观事实、关键数据、方案差异、已达共识、问题与对应答复（或待确认）、风险与行动项」维度直接沉淀，并重点捕获目标模板骨架所需字段与栏目素材，避免写成「某方演示了/介绍了/讨论了」的流水账旁白；\n",
+                "2. 保留出现的具体参会人称呼与明确角色，若逐字稿有 `[我]`/`[对方]` 标记则严格保留，但严禁编造「参会方A/B」等虚假代号；\n",
+                "3. 将同一议题的提问与现场答复紧邻成对记录，未解决的标注「待确认」；\n",
+                "4. 不要在要点中附带 `[mm:ss]` 等录音秒数时间戳，顺手结合上下文、手写笔记与专有名词纠偏对照表纠正同音错字；\n",
+                "5. 直接输出精炼的 Markdown 列表，不要加开场白。\n\n",
+                "{tpl_guidance}{learned_guidance}"
+            ),
+            tpl_guidance = tpl_guidance,
+            learned_guidance = learned_guidance
+        )
+    } else {
+        format!(
+            concat!(
+                "你是长口述与文章分段整理助手。你的任务是将一段原始口述逐字稿去芜存菁，整理为脉络清晰、忠实原意的书面段落草稿，供下一阶段按目标模板总装成文。\n",
+                "硬性要求：\n",
+                "1. 彻底去除口水词与口语兜圈重复，**完整保留口述者的叙事逻辑、核心观点、论据、案例、独特比喻与原意锋芒**，绝不要强行改写成会议纪要式的「事实/结论/行动项列表」把行文脉络打碎；\n",
+                "2. 结合目标模板骨架与核心要求保留对应素材，顺手结合上下文、手写笔记与专有名词纠偏对照表纠正同音错字与病句；\n",
+                "3. 严禁在文本中附带 `[mm:ss]` 等录音秒数时间戳；\n",
+                "4. 直接输出自然流畅的分段 Markdown 草稿（可按逻辑加轻量小标题），不要加开场白。\n\n",
+                "{tpl_guidance}{learned_guidance}"
+            ),
+            tpl_guidance = tpl_guidance,
+            learned_guidance = learned_guidance
+        )
+    };
 
     let has_dual = transcript_has_dual_track_markers(chunk_text);
     let chunk_label = if has_dual {
@@ -1396,22 +1545,29 @@ fn build_map_chunk_messages(
         "【本段语音逐字稿（单轨）】"
     };
 
+    let map_closing = if record_mode {
+        "请以「事实/结论/问答闭环/行动项」维度并结合目标模板所需栏目提炼本段全部关键要点（不附带秒数时间戳）："
+    } else {
+        "请保留原有叙事与论证脉络，去除口水词并纠正专有名词错字，整理出本段的流畅书面草稿（不附带秒数时间戳）："
+    };
+
     let user = format!(
         concat!(
             "最终目标模板：{tpl_name}\n",
-            "当前正在提炼：第 {idx}/{total} 段逐字稿\n\n",
+            "当前正在整理：第 {idx}/{total} 段逐字稿\n\n",
             "【用户会中手写笔记（重点关注词与事实锚点）】\n",
             "{notes}\n\n",
             "{chunk_label}\n",
             "{chunk}\n\n",
-            "请以「事实/结论/问答闭环/行动项」维度提炼本段全部关键要点（不附带秒数时间戳）："
+            "{closing}"
         ),
         tpl_name = template.name,
         idx = chunk_index,
         total = total_chunks,
         notes = notes_hint,
         chunk_label = chunk_label,
-        chunk = chunk_text
+        chunk = chunk_text,
+        closing = map_closing
     );
 
     vec![ChatMessage::system(system), ChatMessage::user(user)]
@@ -1487,6 +1643,30 @@ pub fn extract_user_notes_without_summary(body: &str) -> String {
 
     out.push_str(rest);
     collapse_edge_blank_lines(&out)
+}
+
+/// 仅提取卡片正文中 `<!-- mote:summary:start --> ... <!-- mote:summary:end -->` 之间的 AI 生成文档内容；
+/// 若正文中不存在成对的 summary 标记，则返回 `None`（由调用方决定回退整篇或拒绝）。
+pub fn extract_summary_block_only(body: &str) -> Option<String> {
+    let normalized = body.replace("\r\n", "\n");
+    let mut rest = normalized.as_str();
+    let mut blocks: Vec<String> = Vec::new();
+
+    while let Some(start_idx) = rest.find(SUMMARY_START_MARKER) {
+        let after_start = &rest[start_idx + SUMMARY_START_MARKER.len()..];
+        let rel_end_idx = after_start.find(SUMMARY_END_MARKER)?;
+        let inner = after_start[..rel_end_idx].trim();
+        if !inner.is_empty() {
+            blocks.push(inner.to_string());
+        }
+        rest = &after_start[rel_end_idx + SUMMARY_END_MARKER.len()..];
+    }
+
+    if blocks.is_empty() {
+        None
+    } else {
+        Some(blocks.join("\n\n"))
+    }
 }
 
 fn collapse_edge_blank_lines(text: &str) -> String {
@@ -1580,7 +1760,7 @@ fn builtin_rank(id: &str) -> usize {
 }
 
 fn validate_template_id(id: &str) -> Result<()> {
-    if id.is_empty() || id.len() > 64 {
+    if id.is_empty() || id.len() > 64 || id.eq_ignore_ascii_case("global") {
         return Err(MoteError::InvalidId(id.to_string()));
     }
     let valid = id
@@ -2354,6 +2534,150 @@ fn extract_json_object_loose(raw: &str) -> Option<&str> {
     }
 }
 
+/// 「一句话 AI 微调模板」结果
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefineTemplateResult {
+    pub output_structure: String,
+    pub system_prompt: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RefineTemplateLlmPayload {
+    #[serde(default)]
+    output_structure: String,
+    #[serde(default)]
+    system_prompt: String,
+    #[serde(default)]
+    summary: String,
+}
+
+/// 构造「一句话 AI 微调模板」的消息上下文（独立抽取便于单元测试）
+pub fn build_refine_template_messages(
+    name: &str,
+    category: &str,
+    instruction: &str,
+    output_structure: &str,
+    system_prompt: &str,
+    docx_layout: Option<&DocxTemplateLayout>,
+) -> Vec<ChatMessage> {
+    let slot_guard = docx_layout
+        .filter(|l| l.has_tables)
+        .map(|l| {
+            format!(
+                concat!(
+                    "\n\n【重要：Word 表格母版槽位保护】\n",
+                    "当前模板绑定了原版 Word 表格样式母版。除非用户微调指令明确要求增删或重命名对应栏目，",
+                    "否则请**完整保留下方已有字段名、大格章节名与动态表表头列名**，确保导出 Word 时仍能精准回填原母版：\n",
+                    "{}"
+                ),
+                build_docx_slot_alignment_prompt(l)
+            )
+        })
+        .unwrap_or_default();
+
+    let system = format!(
+        concat!(
+            "你是 Mote 笔记应用的「文档模板微调专家」。你的任务是根据用户的自然语言微调指令，对当前文档模板的 `output_structure`（Markdown 输出骨架）与 `system_prompt`（撰写与整理要求）做**精准增量改写**。\n",
+            "必须严格遵守以下规则：\n",
+            "1. 增量微调、最小改动：严格落实用户指令要求的新增、删减、改序或语气/粒度调整，未提及的原有章节、字段与优质规则尽量保持稳定，切勿推倒重写；\n",
+            "2. 模板纯净度铁律：严禁在骨架或提示词里写入具体人名、客户名、具体历史日期或单次事件事实；日期统一写 `YYYY-MM-DD`，严禁要求 `[mm:ss]` 录音秒数时间戳；动态明细表/列表仅保留 1 行动态示例，绝不写死固定多行；\n",
+            "3. 骨架与提示词联动一致：若指令修改了输出栏目、格式或侧重点，请同步更新 `output_structure` 与 `system_prompt` 使两者自洽；\n",
+            "4. 仅输出一个合法 JSON 对象，不要包裹 Markdown 代码块围栏或附加任何解释文字，字段如下：\n",
+            "{{\n",
+            "  \"output_structure\": \"微调后的完整 Markdown 骨架\",\n",
+            "  \"system_prompt\": \"微调后的完整系统撰写要求\",\n",
+            "  \"summary\": \"一句话简明说明本次做了哪些改动（15~50字）\"\n",
+            "}}{slot_guard}"
+        ),
+        slot_guard = slot_guard
+    );
+
+    let tpl_name = if name.trim().is_empty() {
+        "未命名模板"
+    } else {
+        name.trim()
+    };
+    let tpl_cat = if category.trim().is_empty() {
+        "自定义"
+    } else {
+        category.trim()
+    };
+
+    let user = format!(
+        concat!(
+            "模板名称：{name}\n",
+            "模板分类：{category}\n\n",
+            "=== 当前系统指令 (system_prompt) ===\n",
+            "{system_prompt}\n\n",
+            "=== 当前输出骨架 (output_structure) ===\n",
+            "{output_structure}\n\n",
+            "=== 用户微调指令 ===\n",
+            "{instruction}\n\n",
+            "请按用户微调指令增量改写，并严格返回上述 JSON 对象："
+        ),
+        name = tpl_name,
+        category = tpl_cat,
+        system_prompt = system_prompt.trim(),
+        output_structure = output_structure.trim(),
+        instruction = instruction.trim()
+    );
+
+    vec![ChatMessage::system(system), ChatMessage::user(user)]
+}
+
+/// 根据用户自然语言指令增量微调当前模板的 `output_structure` 与 `system_prompt`；
+/// 若关联了 `.docx` 表格母版，自动注入槽位保护提示防止破坏原母版回填对齐。
+pub fn refine_template_with_instruction(
+    client: &LlmClient,
+    name: &str,
+    category: &str,
+    instruction: &str,
+    output_structure: &str,
+    system_prompt: &str,
+    docx_layout: Option<&DocxTemplateLayout>,
+) -> Result<RefineTemplateResult> {
+    let trimmed_instruction = instruction.trim();
+    if trimmed_instruction.is_empty() {
+        return Err(MoteError::Config("微调指令不能为空".to_string()));
+    }
+
+    let messages = build_refine_template_messages(
+        name,
+        category,
+        trimmed_instruction,
+        output_structure,
+        system_prompt,
+        docx_layout,
+    );
+    let raw = client.chat_messages(&messages, 0.2, 60)?;
+    let json_str = extract_json_object_loose(&raw).unwrap_or(raw.as_str());
+    let parsed: RefineTemplateLlmPayload = serde_json::from_str(json_str)
+        .map_err(|e| MoteError::Llm(format!("解析 AI 微调模板 JSON 失败: {}", e)))?;
+
+    let final_structure = if parsed.output_structure.trim().is_empty() {
+        output_structure.trim().to_string()
+    } else {
+        parsed.output_structure.trim().to_string()
+    };
+    let final_prompt = if parsed.system_prompt.trim().is_empty() {
+        system_prompt.trim().to_string()
+    } else {
+        parsed.system_prompt.trim().to_string()
+    };
+    let final_summary = if parsed.summary.trim().is_empty() {
+        "已按微调指令更新模板结构与撰写要求".to_string()
+    } else {
+        parsed.summary.trim().to_string()
+    };
+
+    Ok(RefineTemplateResult {
+        output_structure: final_structure,
+        system_prompt: final_prompt,
+        summary: final_summary,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2773,11 +3097,11 @@ mod tests {
                         }
                         let req_text = String::from_utf8_lossy(&req_bytes).to_string();
 
-                        let sse = if let Some(marker_pos) = req_text.find("当前正在提炼：第 ") {
+                        let sse = if let Some(marker_pos) = req_text.find("当前正在整理：第 ") {
                             let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
                             max_c.fetch_max(cur, Ordering::SeqCst);
 
-                            let rest = &req_text[marker_pos + "当前正在提炼：第 ".len()..];
+                            let rest = &req_text[marker_pos + "当前正在整理：第 ".len()..];
                             let step: usize = rest
                                 .split('/')
                                 .next()
@@ -3035,6 +3359,9 @@ mod tests {
         assert!(truncated.starts_with("开篇背景介绍。"));
 
         // 2. 层级 Reduce：当 combined_map > MAP_REDUCE_THRESHOLD_CHARS 时先执行中间层汇总再返回
+        if !loopback_allowed() {
+            return;
+        }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let req_count = std::sync::Arc::new(AtomicUsize::new(0));
@@ -3098,7 +3425,7 @@ mod tests {
             .map(|i| format!("### 第 {}/4 段\n{}", i, "会议事实要点".repeat(1000)))
             .collect();
         let mut progress = String::new();
-        let reduced = hierarchical_reduce_summaries(&client, &tpl, "", partials, &mut |d| {
+        let reduced = hierarchical_reduce_summaries(&client, &tpl, "", partials, None, &mut |d| {
             progress.push_str(d);
         })
         .unwrap();
@@ -3108,5 +3435,392 @@ mod tests {
         assert!(progress.contains("第 1 轮层级汇总"));
         assert!(reduced.contains("层级压缩后要点"));
         assert!(reduced.chars().count() <= MAP_REDUCE_THRESHOLD_CHARS);
+    }
+
+    #[test]
+    fn build_summary_messages_injects_docx_slot_contract_with_priority_when_master_present() {
+        use crate::docx_template::{
+            DocxCellLayout, DocxCellRole, DocxDynamicTableGroup, DocxRowKind, DocxRowLayout,
+            DocxTableLayout,
+        };
+
+        let layout = DocxTemplateLayout {
+            has_tables: true,
+            header_text: None,
+            footer_text: None,
+            has_header_media: false,
+            has_footer_media: false,
+            tables: vec![DocxTableLayout {
+                table_index: 0,
+                col_count: 4,
+                col_width_percents: vec![25.0, 25.0, 25.0, 25.0],
+                has_double_border: true,
+                rows: vec![
+                    DocxRowLayout {
+                        row_index: 0,
+                        kind: DocxRowKind::Normal,
+                        cells: vec![
+                            DocxCellLayout {
+                                cell_index: 0,
+                                colspan: 1,
+                                rowspan: 1,
+                                vmerge_continue: false,
+                                bg_color: None,
+                                align: None,
+                                bold: false,
+                                role: DocxCellRole::StaticLabel,
+                                label_text: "会议名称".into(),
+                                slot_key: None,
+                                preserve_prefix: None,
+                                placeholder: String::new(),
+                                sub_headings: Vec::new(),
+                            },
+                            DocxCellLayout {
+                                cell_index: 1,
+                                colspan: 1,
+                                rowspan: 1,
+                                vmerge_continue: false,
+                                bg_color: None,
+                                align: None,
+                                bold: false,
+                                role: DocxCellRole::FieldSlot,
+                                label_text: String::new(),
+                                slot_key: Some("会议名称".into()),
+                                preserve_prefix: None,
+                                placeholder: "【填写会议名称】".into(),
+                                sub_headings: Vec::new(),
+                            },
+                            DocxCellLayout {
+                                cell_index: 2,
+                                colspan: 1,
+                                rowspan: 1,
+                                vmerge_continue: false,
+                                bg_color: None,
+                                align: None,
+                                bold: false,
+                                role: DocxCellRole::StaticLabel,
+                                label_text: "主办方".into(),
+                                slot_key: None,
+                                preserve_prefix: None,
+                                placeholder: String::new(),
+                                sub_headings: Vec::new(),
+                            },
+                            DocxCellLayout {
+                                cell_index: 3,
+                                colspan: 1,
+                                rowspan: 1,
+                                vmerge_continue: false,
+                                bg_color: None,
+                                align: None,
+                                bold: false,
+                                role: DocxCellRole::FieldSlot,
+                                label_text: String::new(),
+                                slot_key: Some("主办方".into()),
+                                preserve_prefix: None,
+                                placeholder: "【填写主办方】".into(),
+                                sub_headings: Vec::new(),
+                            },
+                        ],
+                    },
+                    DocxRowLayout {
+                        row_index: 1,
+                        kind: DocxRowKind::Normal,
+                        cells: vec![DocxCellLayout {
+                            cell_index: 0,
+                            colspan: 4,
+                            rowspan: 1,
+                            vmerge_continue: false,
+                            bg_color: None,
+                            align: None,
+                            bold: false,
+                            role: DocxCellRole::RichBlockSlot,
+                            label_text: String::new(),
+                            slot_key: Some("主要内容/Contents".into()),
+                            preserve_prefix: None,
+                            placeholder: String::new(),
+                            sub_headings: Vec::new(),
+                        }],
+                    },
+                ],
+                dynamic_groups: vec![DocxDynamicTableGroup {
+                    section_key: "后续跟进/Follow Up".into(),
+                    header_row_index: 2,
+                    template_row_index: 3,
+                    drop_row_indices: Vec::new(),
+                    columns: vec![
+                        "#No".into(),
+                        "后续跟进/Follow Up".into(),
+                        "负责人/Owner".into(),
+                    ],
+                }],
+            }],
+        };
+
+        let mut tpl = builtin_templates().into_iter().next().unwrap();
+        tpl.has_docx_template = true;
+        tpl.docx_layout = Some(layout);
+
+        let msgs = build_summary_messages_with_options(
+            &tpl,
+            "手写要点",
+            "[我] 确认下周交付",
+            &DocumentGenerationOptions {
+                meeting_date: Some("2026-12-29"),
+                writing_style: WritingStyle::Formal,
+                writing_style_item: None,
+                learned_preferences_prompt: Some("【已生效偏好】把表格改回列表"),
+            },
+        );
+        let sys = &msgs[0].content;
+        assert!(sys.contains("母版槽位契约 > 模板结构 > 术语表 > 文风/习惯"));
+        assert!(sys.contains("会议名称"));
+        assert!(sys.contains("主办方"));
+        assert!(sys.contains("主要内容/Contents"));
+        assert!(sys.contains("后续跟进/Follow Up"));
+        assert!(sys.contains("#No | 后续跟进/Follow Up | 负责人/Owner"));
+        assert!(msgs[1].content.contains("Word 母版槽位契约"));
+    }
+
+    #[test]
+    fn map_and_hierarchical_reduce_inject_template_guidance_terminology_and_respect_article_mode() {
+        let learned = "【专有名词与固定术语纠偏对照】\n- 「莫特」→「Mote」\n- 「欧恩叉」→「ONNX」";
+
+        // 1. 记录型模板：保留事实/结论/行动项维度，同时注入目标骨架与术语表
+        let standard = builtin_templates()
+            .into_iter()
+            .find(|t| t.id == "meeting-standard")
+            .unwrap();
+        let map_rec = build_map_chunk_messages(&standard, "重点关注部署", "[我] 讨论莫特", 1, 3, Some(learned));
+        assert!(map_rec[0].content.contains("## 核心结论"));
+        assert!(map_rec[0].content.contains("高级会议秘书"));
+        assert!(map_rec[0].content.contains("「莫特」→「Mote」"));
+        assert!(map_rec[0].content.contains("事实与结论记录"));
+
+        let red_rec = build_hierarchical_reduce_messages(&standard, "", "要点汇总", 1, 1, 2, Some(learned));
+        assert!(red_rec[0].content.contains("## 行动项与负责人"));
+        assert!(red_rec[0].content.contains("「欧恩叉」→「ONNX」"));
+
+        // 2. 口述成文/创作类模板：注入骨架与术语表，但绝不强塞「事实/结论/行动项列表」打碎叙事
+        let article = builtin_templates()
+            .into_iter()
+            .find(|t| t.id == "voice-to-article")
+            .unwrap();
+        let map_art = build_map_chunk_messages(&article, "", "今天聊聊莫特产品理念", 1, 2, Some(learned));
+        assert!(map_art[0].content.contains("## 整理正文"));
+        assert!(map_art[0].content.contains("「莫特」→「Mote」"));
+        assert!(map_art[0].content.contains("叙事逻辑"));
+        assert!(!map_art[1].content.contains("问答闭环/行动项"));
+
+        let red_art = build_hierarchical_reduce_messages(&article, "", "两段草稿", 1, 1, 1, Some(learned));
+        assert!(red_art[0].content.contains("叙事脉络"));
+        assert!(red_art[0].content.contains("「莫特」→「Mote」"));
+        assert!(!red_art[1].content.contains("高密度要点摘要"));
+    }
+
+    #[test]
+    fn delete_template_purges_orphan_learned_preferences_for_deleted_scope() {
+        use crate::learning::{
+            list_learned_preferences, LearnedPreference, PreferenceCategory, PreferenceStatus,
+            PreferenceStore,
+        };
+
+        let dir = tempdir().unwrap();
+        let created = save_template(
+            dir.path(),
+            SaveTemplateInput {
+                id: None,
+                name: "待删除模板".into(),
+                description: "测试孤儿清理".into(),
+                category: "自定义".into(),
+                default_style: None,
+                header_text: None,
+                footer_text: None,
+                docx_template_base64: None,
+                docx_layout: None,
+                system_prompt: "测试提示词".into(),
+                output_structure: "## 结论\n- 要点".into(),
+            },
+        )
+        .unwrap();
+
+        let pref_dir = dir.path().join(".mote").join("learning");
+        fs::create_dir_all(&pref_dir).unwrap();
+        let store = PreferenceStore {
+            items: vec![
+                LearnedPreference {
+                    id: "pref-orphan".into(),
+                    category: PreferenceCategory::Structure,
+                    scope: created.id.clone(),
+                    rule: "仅该模板生效的旧规则".into(),
+                    wrong_term: None,
+                    correct_term: None,
+                    hits: 2,
+                    status: PreferenceStatus::Active,
+                    synced_to_hotwords: false,
+                    created_at: "2026-12-29T00:00:00+08:00".into(),
+                    updated_at: "2026-12-29T00:00:00+08:00".into(),
+                },
+                LearnedPreference {
+                    id: "pref-global".into(),
+                    category: PreferenceCategory::Tone,
+                    scope: "global".into(),
+                    rule: "全局生效规则应保留".into(),
+                    wrong_term: None,
+                    correct_term: None,
+                    hits: 2,
+                    status: PreferenceStatus::Active,
+                    synced_to_hotwords: false,
+                    created_at: "2026-12-29T00:00:00+08:00".into(),
+                    updated_at: "2026-12-29T00:00:00+08:00".into(),
+                },
+            ],
+        };
+        fs::write(
+            pref_dir.join("preferences.json"),
+            serde_json::to_string_pretty(&store).unwrap(),
+        )
+        .unwrap();
+
+        delete_template(dir.path(), &created.id).unwrap();
+        let remaining = list_learned_preferences(dir.path()).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "pref-global");
+    }
+
+    #[test]
+    fn extract_summary_block_only_isolates_generated_section_from_private_notes() {
+        let body = format!(
+            "{}\n## 会议结论\n- 对外可分享结论\n{}\n\n私下备忘：底价最多让 15%，不要发给客户！",
+            SUMMARY_START_MARKER, SUMMARY_END_MARKER
+        );
+        let extracted = extract_summary_block_only(&body).expect("should find summary block");
+        assert!(extracted.contains("对外可分享结论"));
+        assert!(!extracted.contains("私下备忘"));
+        assert!(!extracted.contains("底价"));
+        assert!(extract_summary_block_only("只有手写笔记没有摘要区块").is_none());
+    }
+
+    #[test]
+    fn refine_template_with_instruction_parses_llm_json_and_protects_docx_slots() {
+        // 1. Prompt 构造验证：有 docx_layout 时注入槽位保护
+        let layout = DocxTemplateLayout {
+            has_tables: true,
+            header_text: None,
+            footer_text: None,
+            has_header_media: false,
+            has_footer_media: false,
+            tables: Vec::new(),
+        };
+        let msgs = build_refine_template_messages(
+            "标准会议纪要",
+            "会议",
+            "增加一个风险评估小节，行动项按负责人分组",
+            "## 核心结论\n- 要点",
+            "保持简洁",
+            Some(&layout),
+        );
+        assert!(msgs[0].content.contains("Word 表格母版槽位保护"));
+        assert!(msgs[1].content.contains("增加一个风险评估小节"));
+
+        // 2. 空指令校验
+        let dummy_client = LlmClient::new("http://127.0.0.1:9", None, "mock");
+        assert!(refine_template_with_instruction(
+            &dummy_client,
+            "模板",
+            "会议",
+            "   ",
+            "## 结论",
+            "提示词",
+            None
+        )
+        .is_err());
+
+        // 2.5 纯本地校验 JSON 宽松提取与字段反序列化（无网络/loopback 环境下仍完整覆盖）
+        let fenced_raw = r###"说明如下：
+```json
+{"output_structure":"## 结论\n- 要点\n\n## 风险评估\n- 风险项","system_prompt":"增量保留原结构并新增风险评估。","summary":"新增风险评估小节"}
+```"###;
+        let extracted_json = extract_json_object_loose(fenced_raw).unwrap();
+        let parsed: RefineTemplateLlmPayload = serde_json::from_str(extracted_json).unwrap();
+        assert!(parsed.output_structure.contains("## 风险评估"));
+        assert!(parsed.system_prompt.contains("风险评估"));
+        assert_eq!(parsed.summary, "新增风险评估小节");
+
+        // 3. 端到端 Mock HTTP LLM 测试（含 ```json 包裹的健壮提取）
+        if !loopback_allowed() {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut req_bytes = Vec::with_capacity(8192);
+            let mut buf = [0u8; 4096];
+            let mut expected_total: Option<usize> = None;
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_bytes.extend_from_slice(&buf[..n]);
+                        if expected_total.is_none() {
+                            if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let header_str = String::from_utf8_lossy(&req_bytes[..pos]);
+                                let cl = header_str
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(pos + 4 + cl);
+                            }
+                        }
+                        if let Some(tot) = expected_total {
+                            if req_bytes.len() >= tot {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let content = r###"```json
+{"output_structure":"## 核心结论\n- 结论\n\n## 风险评估\n- 风险与缓解措施","system_prompt":"保持简洁，并显式列出潜在风险与缓解措施。","summary":"新增「风险评估」章节并补充风险缓解撰写要求"}
+```"###;
+            let body = serde_json::json!({
+                "choices": [{ "message": { "content": content } }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+
+        let client = LlmClient::new(format!("http://{}", addr), None, "mock-model");
+        let refined = refine_template_with_instruction(
+            &client,
+            "标准会议纪要",
+            "会议",
+            "增加风险评估小节",
+            "## 核心结论\n- 结论",
+            "保持简洁",
+            None,
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert!(refined.output_structure.contains("## 风险评估"));
+        assert!(refined.system_prompt.contains("风险"));
+        assert!(refined.summary.contains("风险评估"));
     }
 }

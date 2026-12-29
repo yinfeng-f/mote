@@ -1,4 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { zh, type TranslationKey } from "@/i18n/zh";
 import { en } from "@/i18n/en";
 import type { LanguagePreference, Locale } from "@/i18n/types";
@@ -38,6 +39,16 @@ let currentPreference: LanguagePreference =
   typeof window !== "undefined" ? readStoredPreference() : "system";
 const listeners = new Set<() => void>();
 
+function syncTrayLanguage(pref: LanguagePreference) {
+  if (typeof window === "undefined") return;
+  const w = window as Window & { __TAURI_INTERNALS__?: unknown };
+  if (!w.__TAURI_INTERNALS__) return;
+  const resolved = resolveLocale(pref);
+  void invoke("set_tray_language", { language: resolved }).catch(() => {
+    // 忽略浏览器预览或旧后端无该命令场景
+  });
+}
+
 function applyDocumentLang(pref: LanguagePreference) {
   if (typeof document === "undefined") return;
   const locale = resolveLocale(pref);
@@ -46,6 +57,7 @@ function applyDocumentLang(pref: LanguagePreference) {
 
 if (typeof window !== "undefined") {
   applyDocumentLang(currentPreference);
+  syncTrayLanguage(currentPreference);
   window.addEventListener("storage", (e) => {
     if (e.key !== STORAGE_KEY) return;
     const next = readStoredPreference();
@@ -73,6 +85,7 @@ export function setLanguagePreference(pref: LanguagePreference): void {
     // 忽略存储异常
   }
   applyDocumentLang(pref);
+  syncTrayLanguage(pref);
   listeners.forEach((fn) => fn());
 }
 

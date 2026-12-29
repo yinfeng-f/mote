@@ -1,14 +1,10 @@
 import { create } from "zustand";
-import { moteApi, subscribeEvent } from "@/lib/moteApi";
+import { moteApi, resolveAudioUrl, subscribeEvent } from "@/lib/moteApi";
 import { audioPlayer } from "@/lib/audioPlayer";
 import { hasRemoteAsrConfig } from "@/lib/asrProviders";
 import { composeNoteBody, parseNoteSections } from "@/lib/noteSections";
 import { translate } from "@/i18n";
-import {
-  captureCardRect,
-  emitMergeMotion,
-  emitSplitMotion,
-} from "@/components/stream/CardMotionOverlay";
+import { useVoiceLevelStore } from "@/store/useVoiceLevelStore";
 import type {
   ActiveRecordingState,
   AppInfoDto,
@@ -96,10 +92,12 @@ export function hasUnignoredUpdate(
 }
 
 export interface GeneratingSummaryState {
+  requestId?: string;
   noteId: string;
   recordingId: string;
   templateId: string;
   preview: string;
+  startedAt?: number;
 }
 
 export interface RetranscribeProgressState {
@@ -129,9 +127,12 @@ export interface UndoToastState {
   title: string;
 }
 
+export type NoticeToastTone = "info" | "warning" | "error";
+
 export interface NoticeToastState {
   id: number;
   message: string;
+  tone?: NoticeToastTone;
 }
 
 export interface ScrollToCardRequest {
@@ -504,6 +505,8 @@ interface MoteStoreState {
   quickSearchInitialTopics: string[] | null;
   settingsOpen: boolean;
   settingsInitialTab: SettingsTabId;
+  settingsFocusSettingId: string | null;
+  settingsFocusNonce: number;
   /** 浏览器风格页面导航历史栈（仅记录视图/设置/全屏笔记跳转，上限 50 步，不干扰编辑器撤销栈） */
   navHistory: NavHistoryEntry[];
   navHistoryIndex: number;
@@ -544,7 +547,6 @@ interface MoteStoreState {
   importingAudioByNote: Record<string, boolean>;
   audioPermissions: AudioPermissionStatus | null;
   activeRecording: ActiveRecordingState | null;
-  recordingLevels: { mic_level: number; system_level: number; elapsed_secs: number };
   liveSegments: TranscriptSegment[];
   noteRecordingsByNoteId: Record<string, RecordingMeta[]>;
   templates: MeetingTemplate[];
@@ -708,7 +710,10 @@ interface MoteStoreState {
   saveConfig: (next: GlobalConfig) => Promise<void>;
   patchConfig: (patch: Partial<GlobalConfig>) => Promise<GlobalConfig>;
   setThemePreference: (theme: ThemePreference) => Promise<void>;
-  showNotice: (message: string) => void;
+  showNotice: (message: string, tone?: NoticeToastTone) => void;
+  exportNoteToDocx: (
+    params: Parameters<typeof moteApi.exportNoteToDocx>[0],
+  ) => Promise<Awaited<ReturnType<typeof moteApi.exportNoteToDocx>>>;
 
   // 离线语音录制、ASR 多档模型与会议纪要模板动作
   refreshAsrModelStatus: () => Promise<void>;
@@ -762,7 +767,10 @@ interface MoteStoreState {
   confirmLearnedPreference: (id: string) => Promise<void>;
   deleteLearnedPreference: (id: string) => Promise<void>;
   clearLearnedPreferences: () => Promise<void>;
-  saveMeetingTemplate: (input: SaveTemplateInput) => Promise<MeetingTemplate>;
+  saveMeetingTemplate: (
+    input: SaveTemplateInput,
+    opts?: { silentNotice?: boolean },
+  ) => Promise<MeetingTemplate>;
   deleteMeetingTemplate: (id: string) => Promise<void>;
   resetBuiltinTemplate: (id: string) => Promise<MeetingTemplate>;
   loadNoteRecordings: (noteId: string, force?: boolean) => Promise<RecordingMeta[]>;
@@ -795,6 +803,7 @@ interface MoteStoreState {
     writingStyle?: WritingStyle | null;
     includeUserNotes?: boolean;
   }) => Promise<Note | null>;
+  cancelGenerateSummary: (noteId?: string) => void;
   seekCardAudio: (noteId: string, seconds: number) => void;
 
   // 应用版本与软件更新动作
@@ -997,7 +1006,11 @@ function rewriteNavHistoryTopic(
 let noticeTimer: ReturnType<typeof setTimeout> | null = null;
 let highlightTimer: ReturnType<typeof setTimeout> | null = null;
 let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
-let selfMutationIgnoreUntil = 0;
+let globalSelfMutationIgnoreUntil = 0;
+const selfMutationUntilByNote = new Map<string, number>();
+let summaryGenSeq = 0;
+let activeSummaryGenToken = 0;
+const SUMMARY_STALE_TIMEOUT_MS = 120_000;
 const voiceEventUnsubscribersByName = new Map<string, () => void>();
 const AUTO_UPDATE_CHECK_DELAY_MS = 8_000;
 const AUTO_UPDATE_COOLDOWN_MS = 12 * 60 * 60 * 1000;
@@ -1081,17 +1094,59 @@ let asrPresetsMutationVersion = 0;
 // 活跃编辑器刷盘钩子注册表（同一 noteId 可同时注册卡片与弹窗编辑器）
 const activeEditorFlushByNote = new Map<string, Set<() => Promise<void>>>();
 
-export function markSelfMutation(windowMs = 650) {
-  selfMutationIgnoreUntil = Math.max(selfMutationIgnoreUntil, Date.now() + windowMs);
+/**
+ * 记录近期本窗口发起的落盘时间戳，用于过滤 File Watcher 回弹的 vault-changed 事件：
+ * - 传入 noteIds（单篇或多篇）时仅屏蔽对应 note_id，绝不吞掉其他窗口（如速记浮窗）同时新建的笔记；
+ * - 省略 noteIds 时（全库批量操作如 deleteStream/renameStream/audit）使用全局短盲窗。
+ */
+export function markSelfMutation(
+  windowMs = 650,
+  noteIds?: string | string[] | null,
+) {
+  const until = Date.now() + windowMs;
+  const ids =
+    typeof noteIds === "string"
+      ? [noteIds]
+      : Array.isArray(noteIds)
+        ? noteIds
+        : [];
+  if (ids.length > 0) {
+    for (const rawId of ids) {
+      const clean = rawId.trim();
+      if (!clean) continue;
+      const prev = selfMutationUntilByNote.get(clean) ?? 0;
+      if (until > prev) {
+        selfMutationUntilByNote.set(clean, until);
+      }
+    }
+    if (selfMutationUntilByNote.size > 120) {
+      const now = Date.now();
+      for (const [k, exp] of selfMutationUntilByNote) {
+        if (exp <= now) selfMutationUntilByNote.delete(k);
+      }
+    }
+    return;
+  }
+  globalSelfMutationIgnoreUntil = Math.max(globalSelfMutationIgnoreUntil, until);
 }
 
-export function isRecentSelfMutation(): boolean {
-  return Date.now() < selfMutationIgnoreUntil;
-}
-
-function waitMs(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * 判断是否属于本窗口近期自变更：
+ * - 传 noteId 时：检查全局窗口或该 note_id 专属时间戳；
+ * - 无参调用（向后兼容）：仅检查全局批量操作盲窗。
+ */
+export function isRecentSelfMutation(noteId?: string | null): boolean {
+  const now = Date.now();
+  if (now < globalSelfMutationIgnoreUntil) return true;
+  if (noteId) {
+    const clean = noteId.trim();
+    const until = selfMutationUntilByNote.get(clean);
+    if (until === undefined) return false;
+    if (now < until) return true;
+    selfMutationUntilByNote.delete(clean);
+    return false;
+  }
+  return false;
 }
 
 // 按 noteId 串行化保存队列，根治快速连续输入触发的自版本冲突
@@ -1462,6 +1517,8 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   quickSearchInitialTopics: null,
   settingsOpen: false,
   settingsInitialTab: "general",
+  settingsFocusSettingId: null,
+  settingsFocusNonce: 0,
   navHistory: [
     {
       view: { kind: "all" },
@@ -1501,7 +1558,6 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   importingAudioByNote: {},
   audioPermissions: null,
   activeRecording: null,
-  recordingLevels: { mic_level: 0, system_level: 0, elapsed_secs: 0 },
   liveSegments: [],
   noteRecordingsByNoteId: {},
   templates: [],
@@ -1569,13 +1625,12 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     ensureListener<RecordingLevelEvent>("recording-level", (payload) => {
       const cur = get().activeRecording;
       if (!cur || cur.recording_id !== payload.recording_id) return;
-      // 仅更新不可变的 recordingLevels（绝不原地 mutate activeRecording，也避免重绘非录制卡片）
-      set({
-        recordingLevels: {
-          mic_level: payload.mic_level,
-          system_level: payload.system_level,
-          elapsed_secs: payload.elapsed_secs,
-        },
+      // 10Hz 录音电平完全写入独立 useVoiceLevelStore，主 Store 0 次 set、0 次全局扇出
+      useVoiceLevelStore.getState().setLevels({
+        recordingId: payload.recording_id,
+        mic_level: payload.mic_level,
+        system_level: payload.system_level,
+        elapsed_secs: payload.elapsed_secs,
       });
     });
     ensureListener<ClassificationAuditProgress>(
@@ -1640,6 +1695,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     ensureListener<MeetingSummaryDeltaEvent>(
       "meeting-summary-delta",
       (payload) => {
+        if (activeSummaryGenToken === 0) return;
         set((s) => {
           const cur = s.generatingSummary;
           if (
@@ -1647,6 +1703,13 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             cur.noteId !== payload.note_id ||
             cur.recordingId !== payload.recording_id ||
             payload.done
+          ) {
+            return s;
+          }
+          if (
+            cur.requestId &&
+            payload.request_id &&
+            payload.request_id !== cur.requestId
           ) {
             return s;
           }
@@ -1735,6 +1798,11 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
           appInfo,
           updateState,
         ]) => {
+          if (activeRecVer === activeRecordingMutationVersion && activeRec) {
+            useVoiceLevelStore
+              .getState()
+              .setElapsedSecs(activeRec.recording_id, activeRec.elapsed_secs);
+          }
           set((s) => ({
             ...(months && epoch === streamEpoch ? { timelineMonths: months } : {}),
             ...(recentRows && recentReqEpoch === recentEpoch
@@ -1750,12 +1818,6 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             ...(activeRecVer === activeRecordingMutationVersion
               ? {
                   activeRecording: activeRec ?? s.activeRecording,
-                  recordingLevels: activeRec
-                    ? {
-                        ...s.recordingLevels,
-                        elapsed_secs: activeRec.elapsed_secs,
-                      }
-                    : s.recordingLevels,
                 }
               : {}),
             ...(templatesVer === templatesMutationVersion ? { templates } : {}),
@@ -2805,7 +2867,6 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   },
 
   async createNewNote(initialBody = "", opts) {
-    markSelfMutation();
     const currentView = get().view;
     const currentViewTopics = getViewTopics(currentView);
     const hasExplicitTopics = opts?.topics !== undefined;
@@ -2823,6 +2884,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       topics: targetTopics,
       lockTopics,
     });
+    markSelfMutation(900, created.meta.id);
 
     const liveState = get();
     const liveView = liveState.view;
@@ -3520,11 +3582,15 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         });
       }
       if (target.settingsOpen) {
-        set({ settingsOpen: true, settingsInitialTab: target.settingsTab });
+        set({
+          settingsOpen: true,
+          settingsInitialTab: target.settingsTab,
+          settingsFocusSettingId: null,
+        });
         return;
       }
       if (cur.settingsOpen) {
-        set({ settingsOpen: false });
+        set({ settingsOpen: false, settingsFocusSettingId: null });
       }
       if (
         !isSameSidebarView(cur.view, target.view) ||
@@ -3581,11 +3647,15 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         });
       }
       if (target.settingsOpen) {
-        set({ settingsOpen: true, settingsInitialTab: target.settingsTab });
+        set({
+          settingsOpen: true,
+          settingsInitialTab: target.settingsTab,
+          settingsFocusSettingId: null,
+        });
         return;
       }
       if (cur.settingsOpen) {
-        set({ settingsOpen: false });
+        set({ settingsOpen: false, settingsFocusSettingId: null });
       }
       if (
         !isSameSidebarView(cur.view, target.view) ||
@@ -3819,7 +3889,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       };
 
       try {
-        markSelfMutation();
+        markSelfMutation(650, id);
         const updated = await moteApi.updateNoteContent({
           id,
           body: draft.body,
@@ -3849,7 +3919,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             normLatestBody === normBaselineBody
           ) {
             try {
-              markSelfMutation();
+              markSelfMutation(650, id);
               const retried = await moteApi.updateNoteContent({
                 id,
                 body: draft.body,
@@ -3891,7 +3961,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
 
   async updateCardMeta(id, patch) {
     try {
-      markSelfMutation();
+      markSelfMutation(650, id);
       const hasTopicsPatch = patch.topics !== undefined;
       const updated = await moteApi.organizeNote({
         id,
@@ -3990,26 +4060,27 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       return;
     }
     const sourceCard = get().cardsById[sourceId];
-    const fromRect = captureCardRect(sourceId);
-    const targetRect = captureCardRect(targetId);
 
     set((s) => ({
       mergeSourceId: null,
       mergingSourceIds: { ...s.mergingSourceIds, [sourceId]: true },
     }));
-    const deliverMs = emitMergeMotion(fromRect, targetRect);
-    markSelfMutation(deliverMs + 750);
+    markSelfMutation(1200, [targetId, sourceId]);
 
     try {
-      const [merged] = await Promise.all([
-        moteApi.mergeNotes(targetId, sourceId),
-        waitMs(deliverMs),
-      ]);
-      markSelfMutation(650);
+      cancelAndClearRetranscribeForNotes(get, set, [sourceId]);
+      const merged = await moteApi.mergeNotes(targetId, sourceId);
+      markSelfMutation(650, [targetId, sourceId]);
       clearAutoOrganizeStateForNote(sourceId);
-      audioPlayer.stopIfNote(sourceId);
       const summary = noteToSummary(merged.meta);
       const mergedRecs = merged.meta.recordings ?? [];
+      const curVaultPath = get().vaultPath;
+      audioPlayer.syncAfterMerge(sourceId, targetId, mergedRecs, (relPath) =>
+        resolveAudioUrl(relPath, curVaultPath),
+      );
+      if (get().generatingSummary?.noteId === sourceId) {
+        activeSummaryGenToken = 0;
+      }
       set((s) => {
         const nextMerging = { ...s.mergingSourceIds };
         delete nextMerging[sourceId];
@@ -4055,6 +4126,8 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
             s.focusModalNoteId === sourceId ? null : s.focusModalSessionKey,
           historyDrawerNoteId:
             s.historyDrawerNoteId === sourceId ? null : s.historyDrawerNoteId,
+          generatingSummary:
+            s.generatingSummary?.noteId === sourceId ? null : s.generatingSummary,
           trashCount: s.trashCount + 1,
           totalMatched: Math.max(0, s.totalMatched - 1),
           ...(pruneNavHistoryForDeletedNotes(
@@ -4088,19 +4161,34 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       get().showNotice(translate("card.splitWhileRecording"));
       return;
     }
-    const sourceRect = captureCardRect(id);
-    const cutMs = emitSplitMotion(sourceRect);
-    markSelfMutation(cutMs + 750);
+    markSelfMutation(1200, id);
 
     try {
-      const [[first, second]] = await Promise.all([
-        moteApi.splitNote(id, firstBody, secondBody),
-        waitMs(cutMs),
-      ]);
-      markSelfMutation(650);
+      const [first, second] = await moteApi.splitNote(id, firstBody, secondBody);
+      markSelfMutation(650, [first.meta.id, second.meta.id]);
       const firstSummary = noteToSummary(first.meta);
       const firstRecs = first.meta.recordings ?? [];
       const secondRecs = second.meta.recordings ?? [];
+      const firstRecIdSet = new Set(firstRecs.map((r) => r.id));
+
+      // 清理原卡上已不再属于第一张卡的后台重转写状态，保持音频与转写任务一致
+      for (const key of Object.keys(get().retranscribingByRecording)) {
+        if (!key.startsWith(`${id}:`)) continue;
+        const recId = key.slice(id.length + 1);
+        if (!firstRecIdSet.has(recId)) {
+          cancelAndClearRetranscribeForNotes(get, set, [id], recId);
+        }
+      }
+
+      const curVaultPath = get().vaultPath;
+      audioPlayer.syncAfterSplit(
+        id,
+        second.meta.id,
+        firstRecs,
+        secondRecs,
+        (relPath) => resolveAudioUrl(relPath, curVaultPath),
+      );
+
       const secondCard: StreamCard = {
         note: noteToSummary(second.meta),
         body: second.body,
@@ -4112,6 +4200,8 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         const nextRecMap = { ...s.noteRecordingsByNoteId };
         if (firstRecs.length > 0) {
           nextRecMap[id] = firstRecs;
+        } else {
+          delete nextRecMap[id];
         }
         if (secondRecs.length > 0) {
           nextRecMap[second.meta.id] = secondRecs;
@@ -4205,7 +4295,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
     let shouldRequeueAfter = false;
     try {
-      markSelfMutation();
+      markSelfMutation(900, noteId);
       const updated = await moteApi.aiOrganizeNote(noteId);
       const effectiveTitle =
         updated.meta.title_source === "user" ? updated.meta.title : "";
@@ -4501,9 +4591,12 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       null;
     const title = target?.title || translate("common.untitled");
     try {
-      markSelfMutation();
+      markSelfMutation(900, id);
       clearAutoOrganizeStateForNote(id);
       cancelAndClearRetranscribeForNotes(get, set, [id]);
+      if (get().generatingSummary?.noteId === id) {
+        activeSummaryGenToken = 0;
+      }
       await moteApi.trashNote(id);
       audioPlayer.stopIfNote(id);
       set((s) => {
@@ -4547,7 +4640,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
 
   async restoreNoteById(id) {
     try {
-      markSelfMutation();
+      markSelfMutation(900, id);
       const restored = await moteApi.restoreNote(id);
       const restoredSummary = noteToSummary(restored.meta);
       set((s) => {
@@ -4587,9 +4680,12 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       return;
     }
     try {
-      markSelfMutation();
+      markSelfMutation(900, id);
       clearAutoOrganizeStateForNote(id);
       cancelAndClearRetranscribeForNotes(get, set, [id]);
+      if (get().generatingSummary?.noteId === id) {
+        activeSummaryGenToken = 0;
+      }
       await moteApi.purgeNote(id);
       audioPlayer.stopIfNote(id);
       set((s) => {
@@ -4716,7 +4812,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     const ids = Object.keys(get().selectedTrashIds);
     if (ids.length === 0) return;
     try {
-      markSelfMutation();
+      markSelfMutation(900, ids);
       const count = await moteApi.restoreNotesBatch(ids);
       const idSet = new Set(ids);
       set((s) => {
@@ -4768,7 +4864,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       return;
     }
     try {
-      markSelfMutation();
+      markSelfMutation(900, ids);
       cancelAndClearRetranscribeForNotes(get, set, ids);
       const count = await moteApi.purgeNotesBatch(ids);
       const idSet = new Set(ids);
@@ -4915,7 +5011,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
     set({ undoToast: null });
     try {
-      markSelfMutation();
+      markSelfMutation(900, toast.noteId);
       await moteApi.restoreNote(toast.noteId);
       await get().refreshAll(true);
       pulseCard(set, toast.noteId);
@@ -4942,7 +5038,8 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
   },
 
   openSettings(tab = "general") {
-    const resolvedTab: SettingsTabId = tab === "voice" ? "ai" : tab;
+    const isVoiceShortcut = tab === "voice";
+    const resolvedTab: SettingsTabId = isVoiceShortcut ? "ai" : tab;
     set((s) => {
       const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
         view: s.view,
@@ -4953,14 +5050,20 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       });
       return {
         settingsOpen: true,
+        editingCardId: null,
         settingsInitialTab: resolvedTab,
+        settingsFocusSettingId: isVoiceShortcut ? "ai.asrSlot" : null,
+        settingsFocusNonce: isVoiceShortcut
+          ? s.settingsFocusNonce + 1
+          : s.settingsFocusNonce,
         ...(navPatch ?? {}),
       };
     });
   },
 
   setSettingsTab(tab) {
-    const resolvedTab: SettingsTabId = tab === "voice" ? "ai" : tab;
+    const isVoiceShortcut = tab === "voice";
+    const resolvedTab: SettingsTabId = isVoiceShortcut ? "ai" : tab;
     set((s) => {
       const navPatch = buildNextNavStack(s.navHistory, s.navHistoryIndex, {
         view: s.view,
@@ -4972,6 +5075,10 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       return {
         settingsOpen: true,
         settingsInitialTab: resolvedTab,
+        settingsFocusSettingId: isVoiceShortcut ? "ai.asrSlot" : null,
+        settingsFocusNonce: isVoiceShortcut
+          ? s.settingsFocusNonce + 1
+          : s.settingsFocusNonce,
         ...(navPatch ?? {}),
       };
     });
@@ -4988,6 +5095,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       });
       return {
         settingsOpen: false,
+        settingsFocusSettingId: null,
         ...(navPatch ?? {}),
       };
     });
@@ -5008,7 +5116,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       await (saveChainByNote.get(noteId) ?? Promise.resolve()).catch(() => {});
       pendingDraftByNote.delete(noteId);
 
-      markSelfMutation(1500);
+      markSelfMutation(1500, noteId);
       const updated = await moteApi.restoreNoteRevision({
         noteId,
         revisionId,
@@ -5055,7 +5163,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       await (saveChainByNote.get(noteId) ?? Promise.resolve()).catch(() => {});
       pendingDraftByNote.delete(noteId);
 
-      markSelfMutation(1500);
+      markSelfMutation(1500, noteId);
       const res = await moteApi.adoptNoteQuestionInsights(
         noteId,
         itemIds,
@@ -5199,15 +5307,33 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
   },
 
-  showNotice(message) {
+  showNotice(message, tone = "info") {
     const id = ++noticeSeq;
-    set({ noticeToast: { id, message } });
+    set({ noticeToast: { id, message, tone } });
     if (noticeTimer) clearTimeout(noticeTimer);
+    const durationMs = tone === "warning" || tone === "error" ? 5600 : 3200;
     noticeTimer = setTimeout(() => {
       if (get().noticeToast?.id === id) {
         set({ noticeToast: null });
       }
-    }, 3200);
+    }, durationMs);
+  },
+
+  async exportNoteToDocx(params) {
+    const res = await moteApi.exportNoteToDocx(params);
+    if (res.saved) {
+      const fileName = res.file_name || "document.docx";
+      const warning = res.fallback_warning?.trim();
+      if (warning) {
+        get().showNotice(
+          translate("export.fallbackWarning", { name: fileName, reason: warning }),
+          "warning",
+        );
+      } else {
+        get().showNotice(translate("ctx.exportedDocx", { name: fileName }));
+      }
+    }
+    return res;
   },
 
   async refreshAsrModelStatus() {
@@ -5586,7 +5712,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       },
     }));
     try {
-      markSelfMutation(1500);
+      markSelfMutation(1500, noteId);
       const res = await moteApi.retranscribeNoteRecording({
         noteId,
         recordingId,
@@ -5758,11 +5884,13 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     get().showNotice(translate("toast.preferencesCleared"));
   },
 
-  async saveMeetingTemplate(input) {
+  async saveMeetingTemplate(input, opts) {
     const saved = await moteApi.saveMeetingTemplate(input);
     templatesMutationVersion += 1;
     await get().refreshTemplates();
-    get().showNotice(translate("toast.templateSaved", { name: saved.name }));
+    if (!opts?.silentNotice) {
+      get().showNotice(translate("toast.templateSaved", { name: saved.name }));
+    }
     return saved;
   },
 
@@ -5770,6 +5898,15 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     const remaining = await moteApi.deleteMeetingTemplate(id);
     templatesMutationVersion += 1;
     set({ templates: remaining });
+    if (get().config?.recording_default_template === id) {
+      const nextDefault = remaining[0]?.id ?? "";
+      try {
+        await get().patchConfig({ recording_default_template: nextDefault });
+      } catch {
+        // 忽略偶发配置写入异常，保留剩余模板状态
+      }
+    }
+    void get().refreshLearnedPreferences();
     get().showNotice(translate("toast.templateDeleted"));
   },
 
@@ -5842,14 +5979,15 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         captureSystem: captureSystem && (perm ? perm.system_audio_supported : true),
       });
       activeRecordingMutationVersion += 1;
+      useVoiceLevelStore.getState().setLevels({
+        recordingId: nextState.recording_id,
+        mic_level: 0,
+        system_level: 0,
+        elapsed_secs: nextState.elapsed_secs ?? 0,
+      });
       set({
         activeRecording: nextState,
         liveSegments: [],
-        recordingLevels: {
-          mic_level: 0,
-          system_level: 0,
-          elapsed_secs: nextState.elapsed_secs ?? 0,
-        },
       });
       if (nextState.capture_mic && nextState.capture_system) {
         get().showNotice(translate("toast.dualRecordingStarted"));
@@ -5946,19 +6084,19 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     activeRecordingMutationVersion += 1;
     set({ activeRecording: { ...cur, status: "stopping" } });
     try {
-      markSelfMutation(1200);
+      markSelfMutation(1200, cur.note_id);
       const res = await moteApi.stopCardRecording();
       const summary = noteToSummary(res.note.meta);
       const recs = res.note.meta.recordings ?? [res.recording];
       const targetId = res.note.meta.id;
       activeRecordingMutationVersion += 1;
+      useVoiceLevelStore.getState().resetLevels();
       set((s) => {
         const prev = s.cardsById[targetId];
         const keepLocalBody =
           pendingDraftByNote.has(targetId) || s.editingCardId === targetId;
         return {
           activeRecording: null,
-          recordingLevels: { mic_level: 0, system_level: 0, elapsed_secs: 0 },
           liveSegments: [],
           noteRecordingsByNoteId: upsertLruRecord(
             s.noteRecordingsByNoteId,
@@ -6009,6 +6147,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       }
     } catch (err) {
       activeRecordingMutationVersion += 1;
+      useVoiceLevelStore.getState().resetLevels();
       set({ activeRecording: null });
       get().showNotice(err instanceof Error ? err.message : String(err));
     }
@@ -6035,7 +6174,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         sourcePath = picked.trim();
       }
 
-      markSelfMutation(1500);
+      markSelfMutation(1500, noteId);
       const res = await moteApi.importNoteRecording({ noteId, sourcePath });
       const summary = noteToSummary(res.note.meta);
       const recs = res.note.meta.recordings ?? [res.recording];
@@ -6164,7 +6303,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
 
   async deleteRecording(noteId, recordingId) {
     try {
-      markSelfMutation(900);
+      markSelfMutation(900, noteId);
       cancelAndClearRetranscribeForNotes(get, set, [noteId], recordingId);
       const updated = await moteApi.deleteNoteRecording({ noteId, recordingId });
       audioPlayer.stopIfMatching(noteId, recordingId);
@@ -6209,6 +6348,20 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     }
   },
 
+  cancelGenerateSummary(noteId) {
+    const cur = get().generatingSummary;
+    if (!cur) return;
+    if (noteId && cur.noteId !== noteId) return;
+    const prevReqId = cur.requestId;
+    summaryGenSeq += 1;
+    activeSummaryGenToken = 0;
+    set({ generatingSummary: null });
+    if (prevReqId) {
+      void moteApi.cancelMeetingSummary(prevReqId);
+    }
+    get().showNotice(translate("voice.summaryCancelled"));
+  },
+
   async generateSummary({
     noteId,
     recordingId,
@@ -6217,23 +6370,40 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
     writingStyle,
     includeUserNotes,
   }) {
-    if (get().generatingSummary) {
-      get().showNotice(translate("toast.summaryBusy"));
-      return null;
+    const existing = get().generatingSummary;
+    if (existing) {
+      const elapsed = existing.startedAt ? Date.now() - existing.startedAt : 0;
+      const isStale = elapsed > SUMMARY_STALE_TIMEOUT_MS;
+      // 同一张卡片重新发起或旧任务已超时卡死时，安全中止旧令牌并通知后端取消，彻底解除全局死锁与落盘覆盖
+      if (!isStale && existing.noteId !== noteId) {
+        get().showNotice(translate("toast.summaryBusy"));
+        return null;
+      }
+      if (existing.requestId) {
+        void moteApi.cancelMeetingSummary(existing.requestId);
+      }
     }
+    const myToken = ++summaryGenSeq;
+    const myRequestId = `sum-${Date.now()}-${myToken}`;
+    activeSummaryGenToken = myToken;
     set({
       generatingSummary: {
+        requestId: myRequestId,
         noteId,
         recordingId,
         templateId,
         preview: "",
+        startedAt: Date.now(),
       },
     });
     try {
       // 发起生成前先刷盘当前活跃编辑器的未落盘手记，确保大模型读取到最新内容
       await get().flushActiveEditorForNote(noteId);
+      if (activeSummaryGenToken !== myToken) {
+        return null;
+      }
 
-      markSelfMutation(1500);
+      markSelfMutation(1500, noteId);
       const updated = await moteApi.generateMeetingSummary({
         noteId,
         recordingId,
@@ -6241,7 +6411,13 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         applyMode: applyMode ?? "replace-summary-block",
         writingStyle: writingStyle ?? null,
         includeUserNotes: includeUserNotes ?? true,
+        requestId: myRequestId,
       });
+
+      // 若飞行期间用户已取消或已重新发起新一轮生成，静默丢弃过期结果，绝不覆写状态
+      if (activeSummaryGenToken !== myToken) {
+        return null;
+      }
 
       // 若生成期间用户继续编辑并产生未落盘草稿，合并新生成的 AI 文档与用户最新手记，绝不丢稿
       const pendingDraft = pendingDraftByNote.get(noteId);
@@ -6267,6 +6443,7 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
         shouldPersistMerged = true;
       }
 
+      activeSummaryGenToken = 0;
       const summary = noteToSummary(finalNote.meta);
       const recs = finalNote.meta.recordings ?? [];
       const nextNonce = ++focusBodySyncSeq;
@@ -6321,6 +6498,10 @@ export const useMoteStore = create<MoteStoreState>((set, get) => ({
       }
       return finalNote;
     } catch (err) {
+      if (activeSummaryGenToken !== myToken) {
+        return null;
+      }
+      activeSummaryGenToken = 0;
       set({ generatingSummary: null });
       const msg =
         err instanceof Error

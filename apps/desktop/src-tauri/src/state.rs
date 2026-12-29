@@ -93,7 +93,7 @@ pub fn decide_rerank_execution_policy(
     if !is_recording {
         return RerankExecutionPolicy {
             mode: RerankExecutionMode::LocalFullSpeed,
-            max_threads: Some(4),
+            max_threads: Some(mote_core::hardware::recommended_onnx_threads()),
             coarse_top_k: 25,
             unload_idle_asr_before: safe_mem_gb < IDLE_UNLOAD_ASR_FOR_RERANK_GB,
             unload_embedder_before_rerank: false,
@@ -105,7 +105,7 @@ pub fn decide_rerank_execution_policy(
     if safe_mem_gb >= RECORDING_RERANK_MIN_LOCAL_GB {
         RerankExecutionPolicy {
             mode: RerankExecutionMode::LocalRecordingThrottled,
-            max_threads: Some(2),
+            max_threads: Some(mote_core::hardware::recommended_recording_throttled_threads()),
             coarse_top_k: 15,
             unload_idle_asr_before: false,
             unload_embedder_before_rerank: safe_mem_gb < RECORDING_EMBEDDER_RELAY_THRESHOLD_GB,
@@ -569,6 +569,7 @@ pub struct AppState {
     pub recording: Arc<RecordingManager>,
     pub asr_manager: Mutex<Arc<LocalAsrManager>>,
     pub retranscribe_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    pub summary_cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     pub reindex_generation: Arc<AtomicU64>,
     pub reindex_cancel: Mutex<Arc<AtomicBool>>,
     pub chunk_backfill_cancel: Arc<AtomicBool>,
@@ -808,6 +809,26 @@ impl AppState {
     pub fn cancel_retranscribe(&self, key: &str) -> bool {
         if let Ok(map) = self.retranscribe_cancels.lock() {
             if let Some(flag) = map.get(key) {
+                flag.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn register_summary_cancel(&self, request_id: String) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.summary_cancels.lock() {
+            if let Some(prev) = map.insert(request_id, Arc::clone(&flag)) {
+                prev.store(true, Ordering::Release);
+            }
+        }
+        flag
+    }
+
+    pub fn cancel_summary(&self, request_id: &str) -> bool {
+        if let Ok(map) = self.summary_cancels.lock() {
+            if let Some(flag) = map.get(request_id) {
                 flag.store(true, Ordering::Release);
                 return true;
             }
@@ -1119,10 +1140,11 @@ mod tests {
 
     #[test]
     fn rerank_policy_idle_full_speed_and_low_memory_unloads_asr() {
-        // 场景 1a：未录音 + 内存充足（>= 4.0GB）-> 全速 4 线程、Top-25、不卸载 ASR、不提前卸 Reranker
+        // 场景 1a：未录音 + 内存充足（>= 4.0GB）-> 全速 P-core 线程、Top-25、不卸载 ASR、不提前卸 Reranker
+        let full_threads = mote_core::hardware::recommended_onnx_threads();
         let ample = decide_rerank_execution_policy(false, 6.5, true);
         assert_eq!(ample.mode, RerankExecutionMode::LocalFullSpeed);
-        assert_eq!(ample.max_threads, Some(4));
+        assert_eq!(ample.max_threads, Some(full_threads));
         assert_eq!(ample.coarse_top_k, 25);
         assert!(!ample.unload_idle_asr_before);
         assert!(!ample.unload_embedder_before_rerank);
@@ -1136,7 +1158,7 @@ mod tests {
         // 场景 1b：未录音 + 内存偏低（< 4.0GB）-> 依然全速，但先释放闲置 ASR
         let low = decide_rerank_execution_policy(false, 3.99, true);
         assert_eq!(low.mode, RerankExecutionMode::LocalFullSpeed);
-        assert_eq!(low.max_threads, Some(4));
+        assert_eq!(low.max_threads, Some(full_threads));
         assert_eq!(low.coarse_top_k, 25);
         assert!(low.unload_idle_asr_before);
         assert!(!low.unload_embedder_before_rerank);
@@ -1145,10 +1167,11 @@ mod tests {
 
     #[test]
     fn rerank_policy_recording_throttled_and_stage_relay() {
-        // 场景 2a：录音中 + 恰好 2.5GB -> 绝不碰 ASR，阶段接力先卸 Embedder，2 线程 Top-15，用完即卸
+        // 场景 2a：录音中 + 恰好 2.5GB -> 绝不碰 ASR，阶段接力先卸 Embedder，限流线程 Top-15，用完即卸
+        let throttled_threads = mote_core::hardware::recommended_recording_throttled_threads();
         let tight = decide_rerank_execution_policy(true, 2.5, true);
         assert_eq!(tight.mode, RerankExecutionMode::LocalRecordingThrottled);
-        assert_eq!(tight.max_threads, Some(2));
+        assert_eq!(tight.max_threads, Some(throttled_threads));
         assert_eq!(tight.coarse_top_k, 15);
         assert!(!tight.unload_idle_asr_before);
         assert!(tight.unload_embedder_before_rerank);
@@ -1161,10 +1184,10 @@ mod tests {
         assert!(mid.unload_reranker_after);
         assert!(!mid.unload_idle_asr_before);
 
-        // 场景 2c：录音中 + 内存充裕（>= 4.0GB）-> 绝不碰 ASR，静音限流 2 线程 Top-15，用完仍立刻卸载（录音期不保活 60s）
+        // 场景 2c：录音中 + 内存充裕（>= 4.0GB）-> 绝不碰 ASR，静音限流线程 Top-15，用完仍立刻卸载（录音期不保活 60s）
         let roomy = decide_rerank_execution_policy(true, 8.0, true);
         assert_eq!(roomy.mode, RerankExecutionMode::LocalRecordingThrottled);
-        assert_eq!(roomy.max_threads, Some(2));
+        assert_eq!(roomy.max_threads, Some(throttled_threads));
         assert_eq!(roomy.coarse_top_k, 15);
         assert!(!roomy.unload_idle_asr_before);
         assert!(!roomy.unload_embedder_before_rerank);

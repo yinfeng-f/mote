@@ -37,8 +37,8 @@ use crate::index::{
     IndexDb, NoteTopicBatchUpdate, PreTokenizedBatchItem, SharedVectorCache,
 };
 use crate::llm::{
-    AskContextBlock, AuditLlmReviewItem, CandidateStreamContext, ClassificationPromptPolicy,
-    LlmClient,
+    format_ask_context_blocks, AskContextBlock, AuditLlmReviewItem, CandidateStreamContext,
+    ChatMessage, ClassificationPromptPolicy, LlmClient,
 };
 use crate::local_asr::{format_transcript_markdown, parse_transcript_markdown};
 use crate::local_embed::LocalModelManager;
@@ -1420,16 +1420,18 @@ impl Vault {
         }
         note.meta.tags = tags.into_iter().collect();
 
-        let transcript_text = self.collect_note_transcript_text(&note.meta);
         let skip_embedding = allow_async_embedding
             && (self.embedder.is_remote() || self.embedder.is_dense_semantic());
 
-        // 若开启自动归类、未锁死且尚无主题：同步路径先算 1 次向量一算两用；异步路径交由 backfill_note_embedding 补算并归类
-        let precomputed_vec = if !skip_embedding
+        // 若开启自动归类、未锁死且尚无主题：同步路径读取 1 次逐字稿并计算 1 次向量（落盘与索引阶段复用，不二次读盘）；
+        // 异步路径（skip_embedding == true）跳过此处的向量推理与本地自动归类，仅在 persist_active_note_metadata_only 中读取逐字稿刷新 FTS5，
+        // 整篇/子块向量与自动归类交由后台 backfill_note_embedding 补算。
+        let (precomputed_vec, preloaded_transcript) = if !skip_embedding
             && self.auto_organize_enabled
             && !note.meta.topics_locked
             && note.meta.topics.is_empty()
         {
+            let transcript_text = self.collect_note_transcript_text(&note.meta);
             let taxonomy = self.load_taxonomy_cached()?;
             let embed_text = build_embed_text(&note.meta, &new_body, &transcript_text);
             let vec = if embed_text.trim().is_empty() {
@@ -1455,9 +1457,9 @@ impl Vault {
                 note.meta.topics = inferred;
                 note.meta.topic_sources = srcs;
             }
-            vec
+            (vec, Some(transcript_text))
         } else {
-            None
+            (None, None)
         };
 
         note.meta.updated_at = Local::now();
@@ -1468,7 +1470,11 @@ impl Vault {
             self.persist_active_note_metadata_only(&note)?;
             Ok((note, true))
         } else {
-            self.persist_active_note_with_vector(&note, precomputed_vec)?;
+            self.persist_active_note_with_vector(
+                &note,
+                precomputed_vec,
+                preloaded_transcript.as_deref(),
+            )?;
             Ok((note, false))
         }
     }
@@ -3045,11 +3051,11 @@ impl Vault {
     }
 
     fn persist_active_note(&self, note: &Note) -> Result<()> {
-        self.persist_active_note_with_vector(note, None)
+        self.persist_active_note_with_vector(note, None, None)
     }
 
-    /// 轻量元数据落盘：仅变更 Frontmatter 元数据（topics/tags/title/summary/topics_locked）时使用，
-    /// 零重复 Embedding 推理，且 100% 保留已有正文向量绝不误删。
+    /// 轻量元数据落盘：仅变更 Frontmatter 元数据（topics/tags/title/summary/topics_locked）或热保存跳过同步推理时使用，
+    /// 零重复 Embedding 推理，且 100% 保留已有正文向量绝不误删（仍读取逐字稿以维护 FTS5 全文索引）。
     fn persist_active_note_metadata_only(&self, note: &Note) -> Result<()> {
         let serialized = serialize_note_file(&note.meta, &note.body)?;
         let hash = sha256_hex(&serialized);
@@ -3073,25 +3079,33 @@ impl Vault {
         &self,
         note: &Note,
         precomputed_vec: Option<Vec<f32>>,
+        preloaded_transcript: Option<&str>,
     ) -> Result<()> {
         let serialized = serialize_note_file(&note.meta, &note.body)?;
         let hash = sha256_hex(&serialized);
         write_atomic(&note.path, serialized.as_bytes())?;
         self.register_suppressed_hash(&note.path, &hash);
-        let transcript_text = self.collect_note_transcript_text(&note.meta);
+        let owned_transcript;
+        let transcript_text = match preloaded_transcript {
+            Some(t) => t,
+            None => {
+                owned_transcript = self.collect_note_transcript_text(&note.meta);
+                owned_transcript.as_str()
+            }
+        };
         // 先轻量写元数据与 FTS5（不清除既有 note_chunks 缓存），再按 embed_hash 短路更新整篇向量与三区局部 Diff
         self.index.upsert_note_with_precomputed_vector(
             &note.meta,
             &note.body,
-            &transcript_text,
+            transcript_text,
             &hash,
             false,
             self.embedder.as_ref(),
             None,
             true,
         )?;
-        self.sync_doc_embedding_with_hash(&note.meta, &note.body, &transcript_text, precomputed_vec)?;
-        self.sync_note_chunks_for_active(&note.meta, &note.body, &transcript_text)?;
+        self.sync_doc_embedding_with_hash(&note.meta, &note.body, transcript_text, precomputed_vec)?;
+        self.sync_note_chunks_for_active(&note.meta, &note.body, transcript_text)?;
         Ok(())
     }
 
@@ -5386,172 +5400,161 @@ impl Vault {
         // 用本地向量做高纯度凝聚聚类，对 >= 2 篇的明确同类团一次性由云端 LLM 统一命名。
         if cfg.auto_create_stream_enabled && dims > 0 {
             if let Some(client) = llm_client.as_ref() {
+                #[derive(Clone, Copy)]
                 enum PoolSource {
                     ExistingChange(usize),
                     UncategorizedStay(usize),
                 }
-                let mut pool: Vec<(PoolSource, String, String, Vec<f32>)> = Vec::new();
-                for (ci, pm) in pending_changes.iter().enumerate() {
-                    if !pm.change.new_topics.is_empty() {
-                        continue;
-                    }
-                    if let Some(&row) = id_to_vec_row.get(&pm.change.note_id) {
-                        let slice = &vec_snapshot.data[row * dims..(row + 1) * dims];
-                        if dot_product(slice, slice) > 1e-10 {
-                            pool.push((
-                                PoolSource::ExistingChange(ci),
-                                pm.change.title.clone(),
-                                pm.llm_excerpt.clone(),
-                                slice.to_vec(),
-                            ));
-                        }
-                    }
-                }
-                for (ui, (uid, utitle, _usnip, uexc, _uforb)) in
-                    uncategorized_stay_pool.iter().enumerate()
-                {
-                    if let Some(&row) = id_to_vec_row.get(uid) {
-                        let slice = &vec_snapshot.data[row * dims..(row + 1) * dims];
-                        if dot_product(slice, slice) > 1e-10 {
-                            pool.push((
-                                PoolSource::UncategorizedStay(ui),
-                                utitle.clone(),
-                                uexc.clone(),
-                                slice.to_vec(),
-                            ));
-                        }
-                    }
-                }
 
-                if pool.len() >= 2 {
-                    let cluster_threshold = cal.assign_threshold.max(0.55);
-                    let mut clusters: Vec<(Vec<usize>, Vec<f32>)> = Vec::new();
-                    for (p_idx, (_, _, _, pvec)) in pool.iter().enumerate() {
-                        let mut best_c: Option<(usize, f64)> = None;
-                        for (c_idx, (_, centroid)) in clusters.iter().enumerate() {
-                            let sim = dot_product(pvec, centroid);
-                            if sim >= cluster_threshold
-                                && best_c.map(|(_, s)| sim > s).unwrap_or(true)
-                            {
-                                best_c = Some((c_idx, sim));
+                // 在局部借用块内完成受上限保护的增量质心聚团与 LLM 样本拼接，避免克隆 title/excerpt 与向量切片
+                let (multi_clusters, cluster_samples): (Vec<Vec<PoolSource>>, Vec<Vec<String>>) = {
+                    let mut pool: Vec<(PoolSource, &str, &str, &[f32])> = Vec::new();
+                    for (ci, pm) in pending_changes.iter().enumerate() {
+                        if !pm.change.new_topics.is_empty() {
+                            continue;
+                        }
+                        if let Some(&row) = id_to_vec_row.get(&pm.change.note_id) {
+                            let slice = &vec_snapshot.data[row * dims..(row + 1) * dims];
+                            if dot_product(slice, slice) > 1e-10 {
+                                pool.push((
+                                    PoolSource::ExistingChange(ci),
+                                    pm.change.title.as_str(),
+                                    pm.llm_excerpt.as_str(),
+                                    slice,
+                                ));
                             }
                         }
-                        if let Some((c_idx, _)) = best_c {
-                            clusters[c_idx].0.push(p_idx);
-                            let mut sum = vec![0.0f32; dims];
-                            for &member_p in &clusters[c_idx].0 {
-                                for (dst, &x) in sum.iter_mut().zip(pool[member_p].3.iter()) {
-                                    *dst += x;
-                                }
+                    }
+                    for (ui, (uid, utitle, _usnip, uexc, _uforb)) in
+                        uncategorized_stay_pool.iter().enumerate()
+                    {
+                        if let Some(&row) = id_to_vec_row.get(uid) {
+                            let slice = &vec_snapshot.data[row * dims..(row + 1) * dims];
+                            if dot_product(slice, slice) > 1e-10 {
+                                pool.push((
+                                    PoolSource::UncategorizedStay(ui),
+                                    utitle.as_str(),
+                                    uexc.as_str(),
+                                    slice,
+                                ));
                             }
-                            l2_normalize(&mut sum);
-                            clusters[c_idx].1 = sum;
-                        } else {
-                            clusters.push((vec![p_idx], pvec.clone()));
                         }
                     }
 
-                    let multi_clusters: Vec<Vec<usize>> = clusters
-                        .into_iter()
-                        .map(|(members, _)| members)
-                        .filter(|m| m.len() >= 2)
-                        .take(12)
-                        .collect();
+                    if pool.len() >= 2 {
+                        const EARLY_ACCEPT_SIM: f64 = 0.85;
+                        const MAX_EMERGING_CLUSTERS: usize = 256;
+                        let cluster_threshold = cal.assign_threshold.max(0.55);
+                        let early_accept_sim = cluster_threshold.max(EARLY_ACCEPT_SIM);
+                        let vectors: Vec<&[f32]> = pool.iter().map(|p| p.3).collect();
+                        let grouped = cluster_emerging_vectors(
+                            &vectors,
+                            cluster_threshold,
+                            early_accept_sim,
+                            MAX_EMERGING_CLUSTERS,
+                        );
 
-                    if !multi_clusters.is_empty() {
-                        on_progress(ClassificationAuditProgress {
-                            stage: "discovering_streams".to_string(),
-                            processed: 0,
-                            total: multi_clusters.len(),
-                            message: format!(
-                                "正在为 {} 组同类待归类笔记评估新建瀑布流…",
-                                multi_clusters.len()
-                            ),
-                        });
+                        let mut mc = Vec::new();
+                        let mut samples = Vec::new();
+                        for member_indices in grouped.into_iter().take(12) {
+                            let sample_lines: Vec<String> = member_indices
+                                .iter()
+                                .take(6)
+                                .map(|&pi| {
+                                    format!(
+                                        "{}：{}",
+                                        truncate_chars(pool[pi].1, 24),
+                                        truncate_chars(pool[pi].2, 60)
+                                    )
+                                })
+                                .collect();
+                            let sources: Vec<PoolSource> =
+                                member_indices.into_iter().map(|pi| pool[pi].0).collect();
+                            mc.push(sources);
+                            samples.push(sample_lines);
+                        }
+                        (mc, samples)
+                    } else {
+                        (Vec::new(), Vec::new())
+                    }
+                };
 
-                        let cluster_samples: Vec<Vec<String>> = multi_clusters
-                            .iter()
-                            .map(|members| {
-                                members
-                                    .iter()
-                                    .take(6)
-                                    .map(|&pi| {
-                                        format!(
-                                            "{}：{}",
-                                            truncate_chars(&pool[pi].1, 24),
-                                            truncate_chars(&pool[pi].2, 60)
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .collect();
+                if !multi_clusters.is_empty() {
+                    on_progress(ClassificationAuditProgress {
+                        stage: "discovering_streams".to_string(),
+                        processed: 0,
+                        total: multi_clusters.len(),
+                        message: format!(
+                            "正在为 {} 组同类待归类笔记评估新建瀑布流…",
+                            multi_clusters.len()
+                        ),
+                    });
 
-                        if let Ok(cluster_names) = client.name_emerging_clusters_batch(
-                            &cluster_samples,
-                            &healthy_ctx_for_stage5,
-                            &policy,
-                        ) {
-                            used_llm = true;
-                            for (members, opt_name) in
-                                multi_clusters.into_iter().zip(cluster_names.into_iter())
+                    if let Ok(cluster_names) = client.name_emerging_clusters_batch(
+                        &cluster_samples,
+                        &healthy_ctx_for_stage5,
+                        &policy,
+                    ) {
+                        used_llm = true;
+                        for (members, opt_name) in
+                            multi_clusters.into_iter().zip(cluster_names.into_iter())
+                        {
+                            let Some(raw_name) = opt_name else {
+                                continue;
+                            };
+                            let clean = raw_name.trim().trim_start_matches('#').trim();
+                            if clean.is_empty()
+                                || is_placeholder_topic(clean)
+                                || is_generic_topic_name(clean)
+                                || is_offline_compound_topic_name(clean)
                             {
-                                let Some(raw_name) = opt_name else {
-                                    continue;
-                                };
-                                let clean = raw_name.trim().trim_start_matches('#').trim();
-                                if clean.is_empty()
-                                    || is_placeholder_topic(clean)
-                                    || is_generic_topic_name(clean)
-                                    || is_offline_compound_topic_name(clean)
-                                {
-                                    continue;
-                                }
-                                let key = canonical_topic_key(clean);
-                                let resolved_name = canonical_existing_map
-                                    .get(&key)
-                                    .cloned()
-                                    .unwrap_or_else(|| resolve_topic_alias(clean, &store).to_string());
-                                let cluster_len = members.len();
-                                for pi in members {
-                                    match pool[pi].0 {
-                                        PoolSource::ExistingChange(ci) => {
-                                            let pm = &mut pending_changes[ci];
-                                            if !pm.forbidden.contains(&resolved_name) {
-                                                pm.change.new_topics = vec![resolved_name.clone()];
-                                                pm.change.reason = format!(
-                                                    "同类聚团发现新瀑布流「{}」（共 {} 篇）",
-                                                    resolved_name, cluster_len
-                                                );
-                                            }
+                                continue;
+                            }
+                            let key = canonical_topic_key(clean);
+                            let resolved_name = canonical_existing_map
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or_else(|| resolve_topic_alias(clean, &store).to_string());
+                            let cluster_len = members.len();
+                            for source in members {
+                                match source {
+                                    PoolSource::ExistingChange(ci) => {
+                                        let pm = &mut pending_changes[ci];
+                                        if !pm.forbidden.contains(&resolved_name) {
+                                            pm.change.new_topics = vec![resolved_name.clone()];
+                                            pm.change.reason = format!(
+                                                "同类聚团发现新瀑布流「{}」（共 {} 篇）",
+                                                resolved_name, cluster_len
+                                            );
                                         }
-                                        PoolSource::UncategorizedStay(ui) => {
-                                            let (ref uid, ref utitle, ref usnip, ref uexc, ref uforb) =
-                                                uncategorized_stay_pool[ui];
-                                            if !uforb.contains(&resolved_name) {
-                                                kept_count = kept_count.saturating_sub(1);
-                                                pending_changes.push(PendingChangeMeta {
-                                                    change: NoteClassificationChange {
-                                                        note_id: uid.clone(),
-                                                        title: utitle.clone(),
-                                                        snippet: usnip.clone(),
-                                                        old_topics: Vec::new(),
-                                                        new_topics: vec![resolved_name.clone()],
-                                                        change_kind:
-                                                            AuditChangeKind::AssignUncategorized,
-                                                        reason: format!(
-                                                            "同类聚团发现新瀑布流「{}」（共 {} 篇）",
-                                                            resolved_name, cluster_len
-                                                        ),
-                                                        confidence: 0.88,
-                                                        default_selected: true,
-                                                        is_new_stream: false,
-                                                        new_stream_names: Vec::new(),
-                                                        touches_imported: false,
-                                                    },
-                                                    llm_excerpt: uexc.clone(),
-                                                    forbidden: uforb.iter().cloned().collect(),
-                                                });
-                                            }
+                                    }
+                                    PoolSource::UncategorizedStay(ui) => {
+                                        let (ref uid, ref utitle, ref usnip, ref uexc, ref uforb) =
+                                            uncategorized_stay_pool[ui];
+                                        if !uforb.contains(&resolved_name) {
+                                            kept_count = kept_count.saturating_sub(1);
+                                            pending_changes.push(PendingChangeMeta {
+                                                change: NoteClassificationChange {
+                                                    note_id: uid.clone(),
+                                                    title: utitle.clone(),
+                                                    snippet: usnip.clone(),
+                                                    old_topics: Vec::new(),
+                                                    new_topics: vec![resolved_name.clone()],
+                                                    change_kind:
+                                                        AuditChangeKind::AssignUncategorized,
+                                                    reason: format!(
+                                                        "同类聚团发现新瀑布流「{}」（共 {} 篇）",
+                                                        resolved_name, cluster_len
+                                                    ),
+                                                    confidence: 0.88,
+                                                    default_selected: true,
+                                                    is_new_stream: false,
+                                                    new_stream_names: Vec::new(),
+                                                    touches_imported: false,
+                                                },
+                                                llm_excerpt: uexc.clone(),
+                                                forbidden: uforb.iter().cloned().collect(),
+                                            });
                                         }
                                     }
                                 }
@@ -7869,8 +7872,59 @@ pub fn finalize_ask_plan<FRead, FStage>(
     options: &AskNotesExecutionOptions,
     reranker: &dyn Reranker,
     llm_client: Option<&LlmClient>,
+    read_note_content: FRead,
+    on_stage: FStage,
+) -> Result<AskNotesResponse>
+where
+    FRead: FnMut(&str) -> Option<(String, String)>,
+    FStage: FnMut(&str),
+{
+    finalize_ask_plan_inner(
+        plan,
+        options,
+        reranker,
+        llm_client,
+        read_note_content,
+        on_stage,
+        None,
+    )
+}
+
+/// 问答第二/三阶段流式版本：在 LLM 生成阶段调用 `stream_chat_completion` 实时推送增量文本（<1s TTFT），
+/// 返回值 `AskNotesResponse` 与非流式版本完全一致。
+pub fn finalize_ask_plan_streaming<FRead, FStage, FDelta>(
+    plan: PreparedAskRetrieval,
+    options: &AskNotesExecutionOptions,
+    reranker: &dyn Reranker,
+    llm_client: Option<&LlmClient>,
+    read_note_content: FRead,
+    on_stage: FStage,
+    mut on_delta: FDelta,
+) -> Result<AskNotesResponse>
+where
+    FRead: FnMut(&str) -> Option<(String, String)>,
+    FStage: FnMut(&str),
+    FDelta: FnMut(&str),
+{
+    finalize_ask_plan_inner(
+        plan,
+        options,
+        reranker,
+        llm_client,
+        read_note_content,
+        on_stage,
+        Some(&mut on_delta),
+    )
+}
+
+fn finalize_ask_plan_inner<FRead, FStage>(
+    plan: PreparedAskRetrieval,
+    options: &AskNotesExecutionOptions,
+    reranker: &dyn Reranker,
+    llm_client: Option<&LlmClient>,
     mut read_note_content: FRead,
     mut on_stage: FStage,
+    mut on_delta: Option<&mut dyn FnMut(&str)>,
 ) -> Result<AskNotesResponse>
 where
     FRead: FnMut(&str) -> Option<(String, String)>,
@@ -8096,7 +8150,29 @@ where
             })
             .collect();
 
-        match client.ask_notes_with_contexts(trimmed_q, &context_blocks) {
+        let llm_result = if let Some(delta_cb) = on_delta.as_deref_mut() {
+            let rendered_contexts = format_ask_context_blocks(&context_blocks);
+            let system_prompt = concat!(
+                "你是个人知识库助手 Mote。请严格依据提供的参考笔记（可能包含特定章节节选或 [逐字稿] 录音转录片段）用精炼、自然的中文回答用户问题。\n",
+                "规则：\n",
+                "1. 每个关键事实或观点后用 [1]、[2] 标注对应的引用编号；\n",
+                "2. 只依据提供的上下文作答，禁止编造不存在的事实；若上下文信息不足，请坦诚指出缺口；\n",
+                "3. 如引用来自 [逐字稿] 的口语内容，可提炼核心结论并忠实原意；结构清晰、直击要点，避免冗长客套话。"
+            );
+            let user_prompt = format!(
+                "用户问题：{}\n\n参考上下文：\n{}\n\n请基于以上内容给出带 [1][2] 引用的中文回答：",
+                trimmed_q, rendered_contexts
+            );
+            let messages = [
+                ChatMessage::system(system_prompt),
+                ChatMessage::user(user_prompt),
+            ];
+            client.stream_chat_completion(&messages, 60, delta_cb)
+        } else {
+            client.ask_notes_with_contexts(trimmed_q, &context_blocks)
+        };
+
+        match llm_result {
             Ok(answer) if !answer.trim().is_empty() => {
                 return Ok(AskNotesResponse {
                     answer,
@@ -8235,6 +8311,100 @@ fn ensure_meeting_topic_clue(meta: &mut NoteMeta, rejected: &HashSet<String>) {
         meta.topic_sources
             .insert(MEETING_TOPIC.to_string(), TopicSource::Ai);
     }
+}
+
+/// 阶段 5 待归类池增量质心聚团：
+/// - 内层簇扫描在命中高相似度（`>= early_accept_sim`，默认 `0.85`）时立即短路归簇；
+/// - 通过 `max_clusters` 限制活跃簇上限，满额后按轮转指针淘汰 `count == 1` 的旧孤立簇并原地复用 buffer
+///   （已成团的 `count >= 2` 簇受保护不被淘汰），避免万级分散未分类笔记退化为最坏 O(M^2 * D)；
+/// - 返回所有成员数 `>= 2` 的簇，按成员数降序稳定排列。
+fn cluster_emerging_vectors(
+    vectors: &[&[f32]],
+    cluster_threshold: f64,
+    early_accept_sim: f64,
+    max_clusters: usize,
+) -> Vec<Vec<usize>> {
+    if vectors.len() < 2 || max_clusters == 0 {
+        return Vec::new();
+    }
+    struct IncrementalCluster {
+        members: Vec<usize>,
+        sum: Vec<f32>,
+        centroid: Vec<f32>,
+        count: usize,
+    }
+
+    let early_threshold = early_accept_sim.max(cluster_threshold);
+    let mut clusters: Vec<IncrementalCluster> = Vec::with_capacity(vectors.len().min(max_clusters));
+    let mut evict_cursor = 0usize;
+
+    for (p_idx, &pvec) in vectors.iter().enumerate() {
+        let mut best_c: Option<(usize, f64)> = None;
+        for (c_idx, cluster) in clusters.iter().enumerate() {
+            let sim = dot_product(pvec, &cluster.centroid);
+            if sim >= cluster_threshold && best_c.map(|(_, s)| sim > s).unwrap_or(true) {
+                best_c = Some((c_idx, sim));
+                if sim >= early_threshold {
+                    break;
+                }
+            }
+        }
+        if let Some((c_idx, _)) = best_c {
+            let cluster = &mut clusters[c_idx];
+            cluster.members.push(p_idx);
+            cluster.count += 1;
+            for (dst, &x) in cluster.sum.iter_mut().zip(pvec.iter()) {
+                *dst += x;
+            }
+            // O(D) 增量更新归一化质心：复用既有 buffer，避免重遍历簇内全部成员
+            let inv_count = 1.0f32 / (cluster.count as f32);
+            for (dst, &s) in cluster.centroid.iter_mut().zip(cluster.sum.iter()) {
+                *dst = s * inv_count;
+            }
+            l2_normalize(&mut cluster.centroid);
+        } else if clusters.len() < max_clusters {
+            let sum = pvec.to_vec();
+            let mut centroid = sum.clone();
+            l2_normalize(&mut centroid);
+            clusters.push(IncrementalCluster {
+                members: vec![p_idx],
+                sum,
+                centroid,
+                count: 1,
+            });
+        } else {
+            // 达到簇上限：轮转淘汰一个 count == 1 的旧孤立簇并原地复用 buffer；若均已成团则跳过新建
+            let len = clusters.len();
+            let mut victim = None;
+            for step in 0..len {
+                let idx = (evict_cursor + step) % len;
+                if clusters[idx].count == 1 {
+                    victim = Some(idx);
+                    evict_cursor = (idx + 1) % len;
+                    break;
+                }
+            }
+            if let Some(idx) = victim {
+                let slot = &mut clusters[idx];
+                slot.members.clear();
+                slot.members.push(p_idx);
+                slot.count = 1;
+                slot.sum.clear();
+                slot.sum.extend_from_slice(pvec);
+                slot.centroid.clear();
+                slot.centroid.extend_from_slice(pvec);
+                l2_normalize(&mut slot.centroid);
+            }
+        }
+    }
+
+    let mut groups: Vec<Vec<usize>> = clusters
+        .into_iter()
+        .filter(|c| c.members.len() >= 2)
+        .map(|c| c.members)
+        .collect();
+    groups.sort_by(|a, b| b.len().cmp(&a.len()));
+    groups
 }
 
 #[cfg(test)]
@@ -9183,5 +9353,55 @@ mod rag_pipeline_tests {
             1,
             "after warming legacy metadata, backfill should only compute whole-doc vector (1 call) and reuse 100% of warmed chunks"
         );
+    }
+
+    #[test]
+    fn emerging_cluster_short_circuit_and_cluster_cap_bound_worst_case() {
+        // 1. 构造 64 维空间：先放 40 个互相正交/分散的孤立噪声，再放 1 组高相似真实主题（5 篇）
+        let dims = 64usize;
+        let mut storage: Vec<Vec<f32>> = Vec::new();
+        for i in 0..40 {
+            let mut v = vec![0.0f32; dims];
+            v[i % 50] = 1.0;
+            // 给第 30..40 个向量加微弱正交偏置确保它们两两相似度 < 0.55
+            if i >= 20 {
+                v[i % 50] = 0.0;
+                v[20 + (i - 20)] = 1.0;
+            }
+            l2_normalize(&mut v);
+            storage.push(v);
+        }
+        // 5 篇高相似度同类主题（落在未使用的维度 60..63）
+        for j in 0..5 {
+            let mut v = vec![0.0f32; dims];
+            v[60] = 0.96;
+            v[61] = 0.20 + (j as f32) * 0.01;
+            l2_normalize(&mut v);
+            storage.push(v);
+        }
+        let refs: Vec<&[f32]> = storage.iter().map(|v| v.as_slice()).collect();
+
+        // 上限设为 16（远小于 40 个离散噪声），验证不会退化并能通过淘汰旧孤立簇发现末尾 5 篇真实主题
+        let groups = cluster_emerging_vectors(&refs, 0.55, 0.85, 16);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0], vec![40, 41, 42, 43, 44]);
+
+        // 2. 高相似度提前归簇短路：两个几乎重合的簇均满足 >= 0.85，命中首个即归簇且输出按规模降序
+        let mut vecs2: Vec<Vec<f32>> = Vec::new();
+        for _ in 0..2 {
+            let mut v = vec![0.0f32; 8];
+            v[0] = 1.0;
+            vecs2.push(v);
+        }
+        for _ in 0..4 {
+            let mut v = vec![0.0f32; 8];
+            v[1] = 1.0;
+            vecs2.push(v);
+        }
+        let refs2: Vec<&[f32]> = vecs2.iter().map(|v| v.as_slice()).collect();
+        let groups2 = cluster_emerging_vectors(&refs2, 0.55, 0.85, 8);
+        assert_eq!(groups2.len(), 2);
+        assert_eq!(groups2[0].len(), 4);
+        assert_eq!(groups2[1].len(), 2);
     }
 }

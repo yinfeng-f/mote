@@ -747,24 +747,7 @@ impl Reranker for RemoteHttpReranker {
 // 长度排序动态分桶（Length-Sorted Dynamic Batching）
 // ============================================================================
 
-#[cfg_attr(not(feature = "local-onnx"), allow(dead_code))]
-fn estimate_pair_tokens(query: &str, doc: &str, max_length: usize) -> usize {
-    let count_est = |s: &str| -> usize {
-        let mut non_ascii = 0usize;
-        let mut ascii = 0usize;
-        for ch in s.chars() {
-            if ch.is_ascii() {
-                ascii += 1;
-            } else {
-                non_ascii += 1;
-            }
-        }
-        non_ascii + (ascii + 2) / 3
-    };
-    (count_est(query) + count_est(doc) + 4).clamp(8, max_length)
-}
-
-/// 对已按估算长度升序排列的 `(query, doc)` 对按 `max_items` 与 `max_padded_tokens` 动态分桶
+/// 对已按长度升序排列的 `(query, doc)` 对按 `max_items` 与 `max_padded_tokens` 动态分桶
 #[cfg_attr(not(feature = "local-onnx"), allow(dead_code))]
 pub(crate) fn plan_rerank_batches(
     sorted_lengths: &[usize],
@@ -800,8 +783,8 @@ pub(crate) fn plan_rerank_batches(
 #[cfg(feature = "local-onnx")]
 pub struct OnnxLocalReranker {
     model_id: String,
-    max_length: usize,
     intra_threads: usize,
+    pad_id: u32,
     need_token_type_ids: bool,
     int_inputs_are_i64: bool,
     tokenizer: Mutex<tokenizers::Tokenizer>,
@@ -811,10 +794,7 @@ pub struct OnnxLocalReranker {
 #[cfg(feature = "local-onnx")]
 impl OnnxLocalReranker {
     pub fn default_threads() -> usize {
-        thread::available_parallelism()
-            .map(|n| n.get().min(4))
-            .unwrap_or(2)
-            .max(1)
+        crate::hardware::recommended_onnx_threads()
     }
 
     pub fn load(
@@ -858,26 +838,15 @@ impl OnnxLocalReranker {
             }))
             .map_err(|e| MoteError::Llm(format!("配置 Reranker truncation 失败: {}", e)))?;
 
-        tokenizer.with_padding(Some(tokenizers::PaddingParams {
-            strategy: tokenizers::PaddingStrategy::BatchLongest,
-            pad_id,
-            ..Default::default()
-        }));
+        // 禁用 tokenizer 级整批 Padding：先批量分词获取精确 token 长度，再按精确分桶原地拼张量，避免长样本拖慢短样本。
+        tokenizer.with_padding(None);
 
         let env = crate::local_asr::shared_ort_environment()?;
         let intra_threads = max_threads
             .map(|t| t.clamp(1, 8))
             .unwrap_or_else(Self::default_threads);
 
-        let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
-        let session = ort::session::Session::builder(&env)
-            .map_err(|e| MoteError::Llm(format!("创建 Reranker SessionBuilder 失败: {}", e)))?
-            .with_intra_threads(intra_threads)
-            .map_err(|e| MoteError::Llm(format!("设置 Reranker 线程数失败: {}", e)))?
-            .with_memory_pattern(false)
-            .map_err(|e| MoteError::Llm(format!("关闭 Reranker memory pattern 失败: {}", e)))?
-            .with_execution_providers([cpu_ep])
-            .map_err(|e| MoteError::Llm(format!("配置 Reranker CPU EP 失败: {}", e)))?
+        let session = crate::local_asr::build_cpu_session_builder(&env, Some(intra_threads))?
             .commit_from_file(&onnx_path)
             .map_err(|e| {
                 MoteError::Llm(format!(
@@ -899,10 +868,13 @@ impl OnnxLocalReranker {
             }
         }
 
+        // 归还 ONNX protobuf 解析与图优化阶段释放的临时堆页，防止 Reranker 常驻内存虚高
+        crate::storage::release_unused_heap_memory();
+
         Ok(Self {
             model_id: model_id.to_string(),
-            max_length,
             intra_threads,
+            pad_id,
             need_token_type_ids,
             int_inputs_are_i64,
             tokenizer: Mutex::new(tokenizer),
@@ -914,35 +886,22 @@ impl OnnxLocalReranker {
         self.intra_threads
     }
 
-    fn score_batch(&self, query: &str, docs: &[String]) -> Result<Vec<f64>> {
-        if docs.is_empty() {
+    fn score_encoded_batch(
+        &self,
+        session: &mut ort::session::Session,
+        encodings: &[&tokenizers::Encoding],
+    ) -> Result<Vec<f64>> {
+        let batch_size = encodings.len();
+        if batch_size == 0 {
             return Ok(Vec::new());
         }
-        let pairs: Vec<(String, String)> =
-            docs.iter().map(|d| (query.to_string(), d.clone())).collect();
-
-        let encodings = {
-            let tok = self
-                .tokenizer
-                .lock()
-                .map_err(|_| MoteError::Llm("Reranker tokenizer 锁已损坏".into()))?;
-            tok.encode_batch(pairs, true)
-                .map_err(|e| MoteError::Llm(format!("Reranker 分词编码失败: {}", e)))?
-        };
-
-        let batch_size = encodings.len();
         let seq_len = encodings.iter().map(|e| e.len()).max().unwrap_or(0);
-        if batch_size == 0 || seq_len == 0 {
-            return Ok(vec![0.0; docs.len()]);
+        if seq_len == 0 {
+            return Ok(vec![0.0; batch_size]);
         }
 
-        let mut session = self
-            .session
-            .lock()
-            .map_err(|_| MoteError::Llm("Reranker ONNX session 锁已损坏".into()))?;
-
         let outputs = if self.int_inputs_are_i64 {
-            let mut input_ids = vec![0i64; batch_size * seq_len];
+            let mut input_ids = vec![self.pad_id as i64; batch_size * seq_len];
             let mut attention_mask = vec![0i64; batch_size * seq_len];
             let mut token_type_ids = if self.need_token_type_ids {
                 vec![0i64; batch_size * seq_len]
@@ -992,7 +951,7 @@ impl OnnxLocalReranker {
                 .run(inputs)
                 .map_err(|e| MoteError::Llm(format!("ONNX Reranker 推理失败: {}", e)))?
         } else {
-            let mut input_ids = vec![0i32; batch_size * seq_len];
+            let mut input_ids = vec![self.pad_id as i32; batch_size * seq_len];
             let mut attention_mask = vec![0i32; batch_size * seq_len];
             let mut token_type_ids = if self.need_token_type_ids {
                 vec![0i32; batch_size * seq_len]
@@ -1062,12 +1021,51 @@ impl OnnxLocalReranker {
 #[cfg_attr(not(feature = "local-onnx"), allow(dead_code))]
 fn extract_logits_from_flat(shape: &[i64], data: &[f32], batch_size: usize) -> Result<Vec<f64>> {
     match shape {
-        [b] if *b as usize == batch_size && data.len() >= batch_size => {
+        [b] => {
+            let b = usize::try_from(*b).map_err(|_| {
+                MoteError::Llm(format!(
+                    "不支持的 ONNX Reranker logits 维度 {:?}（期望 [{}] 或 [{}, n]）",
+                    shape, batch_size, batch_size
+                ))
+            })?;
+            if b != batch_size {
+                return Err(MoteError::Llm(format!(
+                    "不支持的 ONNX Reranker logits 维度 {:?}（期望 [{}] 或 [{}, n]）",
+                    shape, batch_size, batch_size
+                )));
+            }
+            if data.len() < batch_size {
+                return Err(MoteError::Llm(format!(
+                    "logits 数据长度不足: len={}, shape={:?}",
+                    data.len(),
+                    shape
+                )));
+            }
             Ok(data[..batch_size].iter().map(|&v| v as f64).collect())
         }
-        [b, w] if *b as usize == batch_size && *w >= 1 => {
-            let width = *w as usize;
-            if data.len() < batch_size * width {
+        [b, w] => {
+            let b = usize::try_from(*b).map_err(|_| {
+                MoteError::Llm(format!(
+                    "不支持的 ONNX Reranker logits 维度 {:?}（期望 [{}] 或 [{}, n]）",
+                    shape, batch_size, batch_size
+                ))
+            })?;
+            let width = usize::try_from(*w).map_err(|_| {
+                MoteError::Llm(format!(
+                    "不支持的 ONNX Reranker logits 维度 {:?}（期望 [{}] 或 [{}, n]）",
+                    shape, batch_size, batch_size
+                ))
+            })?;
+            if b != batch_size || width == 0 {
+                return Err(MoteError::Llm(format!(
+                    "不支持的 ONNX Reranker logits 维度 {:?}（期望 [{}] 或 [{}, n]）",
+                    shape, batch_size, batch_size
+                )));
+            }
+            let required = batch_size.checked_mul(width).ok_or_else(|| {
+                MoteError::Llm(format!("logits 输出元素数量溢出: shape={:?}", shape))
+            })?;
+            if data.len() < required {
                 return Err(MoteError::Llm(format!(
                     "logits 数据长度不足: len={}, shape={:?}",
                     data.len(),
@@ -1128,35 +1126,59 @@ impl Reranker for OnnxLocalReranker {
             .unwrap_or(DEFAULT_ONNX_BATCH_SIZE)
             .clamp(1, 32);
 
-        // 长度排序动态分桶：避免单条长文把整批短文拖入 Transformer O(L^2) 高额 Padding
-        let mut ordered: Vec<(usize, String, usize)> = candidates
+        // 先一次性分词得到真实 token 长度，再按精确长度升序排序 + 动态分桶，
+        // 避免字符粗估偏差与重复 clone，把 Transformer O(L^2) Padding 开销降到最低。
+        let formatted_docs: Vec<String> = candidates
+            .iter()
+            .map(|cand| format_candidate_for_model(cand, 3200))
+            .collect();
+        let encodings = {
+            let pairs: Vec<(&str, &str)> = formatted_docs
+                .iter()
+                .map(|doc| (query, doc.as_str()))
+                .collect();
+            let tok = self
+                .tokenizer
+                .lock()
+                .map_err(|_| MoteError::Llm("Reranker tokenizer 锁已损坏".into()))?;
+            tok.encode_batch(pairs, true)
+                .map_err(|e| MoteError::Llm(format!("Reranker 分词编码失败: {}", e)))?
+        };
+
+        let mut ordered: Vec<(usize, usize)> = encodings
             .iter()
             .enumerate()
-            .map(|(idx, cand)| {
-                let doc = format_candidate_for_model(cand, 3200);
-                let est = estimate_pair_tokens(query, &doc, self.max_length);
-                (idx, doc, est)
-            })
+            .map(|(idx, enc)| (idx, enc.len().max(1)))
             .collect();
-        ordered.sort_unstable_by_key(|&(_, _, est)| est);
+        ordered.sort_unstable_by_key(|&(_, len)| len);
 
-        let lengths: Vec<usize> = ordered.iter().map(|&(_, _, est)| est).collect();
+        let lengths: Vec<usize> = ordered.iter().map(|&(_, len)| len).collect();
         let ranges = plan_rerank_batches(&lengths, max_batch, DEFAULT_ONNX_MAX_PADDED_TOKENS);
 
         let mut results: Vec<RerankResult> = Vec::with_capacity(candidates.len());
-        for (start, end) in ranges {
-            let slice = &ordered[start..end];
-            let batch_docs: Vec<String> = slice.iter().map(|(_, d, _)| d.clone()).collect();
-            let logits = self.score_batch(query, &batch_docs)?;
-            for ((orig_idx, _, _), raw_logit) in slice.iter().zip(logits.into_iter()) {
-                let score = sigmoid_f64(raw_logit);
-                results.push(RerankResult {
-                    index: *orig_idx,
-                    id: candidates[*orig_idx].id.clone(),
-                    note_id: candidates[*orig_idx].note_id.clone(),
-                    score,
-                    raw_score: Some(raw_logit),
-                });
+        {
+            let mut session = self
+                .session
+                .lock()
+                .map_err(|_| MoteError::Llm("Reranker ONNX session 锁已损坏".into()))?;
+            let mut batch_refs: Vec<&tokenizers::Encoding> = Vec::with_capacity(max_batch);
+            for (start, end) in ranges {
+                let slice = &ordered[start..end];
+                batch_refs.clear();
+                for &(orig_idx, _) in slice {
+                    batch_refs.push(&encodings[orig_idx]);
+                }
+                let logits = self.score_encoded_batch(&mut session, &batch_refs)?;
+                for (&(orig_idx, _), raw_logit) in slice.iter().zip(logits.into_iter()) {
+                    let score = sigmoid_f64(raw_logit);
+                    results.push(RerankResult {
+                        index: orig_idx,
+                        id: candidates[orig_idx].id.clone(),
+                        note_id: candidates[orig_idx].note_id.clone(),
+                        score,
+                        raw_score: Some(raw_logit),
+                    });
+                }
             }
         }
 
@@ -2380,5 +2402,10 @@ mod tests {
             extract_logits_from_flat(&[2, 2], &[-1.0, 2.0, 3.0, 1.0], 2).unwrap(),
             vec![3.0, -2.0]
         );
+        // 负维度、零宽度与乘法溢出均须安全返回 Err
+        assert!(extract_logits_from_flat(&[-2], &[1.0, 2.0], 2).is_err());
+        assert!(extract_logits_from_flat(&[2, -1], &[1.0, 2.0], 2).is_err());
+        assert!(extract_logits_from_flat(&[2, 0], &[1.0, 2.0], 2).is_err());
+        assert!(extract_logits_from_flat(&[2, i64::MAX], &[1.0, 2.0], 2).is_err());
     }
 }

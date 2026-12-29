@@ -15,6 +15,7 @@ const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalo
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
   <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
   <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+  <Override PartName="/word/fontTable.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"/>
 </Types>"#;
 
 const ROOT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -26,14 +27,49 @@ const DOCUMENT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalo
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable" Target="fontTable.xml"/>
 </Relationships>"#;
+
+const FONT_TABLE_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:font w:name="Calibri">
+    <w:altName w:val="Helvetica Neue"/>
+    <w:charset w:val="00"/>
+    <w:family w:val="swiss"/>
+    <w:pitch w:val="variable"/>
+  </w:font>
+  <w:font w:name="Microsoft YaHei">
+    <w:altName w:val="PingFang SC"/>
+    <w:charset w:val="86"/>
+    <w:family w:val="swiss"/>
+    <w:pitch w:val="variable"/>
+  </w:font>
+  <w:font w:name="PingFang SC">
+    <w:altName w:val="Microsoft YaHei"/>
+    <w:charset w:val="86"/>
+    <w:family w:val="swiss"/>
+    <w:pitch w:val="variable"/>
+  </w:font>
+  <w:font w:name="Menlo">
+    <w:altName w:val="Consolas"/>
+    <w:charset w:val="00"/>
+    <w:family w:val="modern"/>
+    <w:pitch w:val="fixed"/>
+  </w:font>
+  <w:font w:name="Consolas">
+    <w:altName w:val="Menlo"/>
+    <w:charset w:val="00"/>
+    <w:family w:val="modern"/>
+    <w:pitch w:val="fixed"/>
+  </w:font>
+</w:fonts>"#;
 
 const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:docDefaults>
     <w:rPrDefault>
       <w:rPr>
-        <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC" w:cs="Calibri"/>
+        <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei" w:cs="Calibri"/>
         <w:color w:val="1F2937"/>
         <w:sz w:val="21"/>
         <w:szCs w:val="21"/>
@@ -181,7 +217,7 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes
       <w:spacing w:before="80" w:after="120" w:line="280" w:lineRule="auto"/>
     </w:pPr>
     <w:rPr>
-      <w:rFonts w:ascii="Menlo" w:hAnsi="Menlo" w:eastAsia="PingFang SC" w:cs="Menlo"/>
+      <w:rFonts w:ascii="Menlo" w:hAnsi="Menlo" w:eastAsia="Microsoft YaHei" w:cs="Consolas"/>
       <w:color w:val="1F2937"/>
       <w:sz w:val="19"/>
       <w:szCs w:val="19"/>
@@ -189,7 +225,7 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes
   </w:style>
 </w:styles>"#;
 
-const NUMBERING_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+const NUMBERING_XML_PREFIX: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:abstractNum w:abstractNumId="0">
     <w:multiLevelType w:val="hybridMultilevel"/>
@@ -199,7 +235,7 @@ const NUMBERING_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="
       <w:lvlText w:val="•"/>
       <w:lvlJc w:val="left"/>
       <w:pPr><w:ind w:left="420" w:hanging="240"/></w:pPr>
-      <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC"/></w:rPr>
+      <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei"/></w:rPr>
     </w:lvl>
     <w:lvl w:ilvl="1">
       <w:start w:val="1"/>
@@ -207,7 +243,7 @@ const NUMBERING_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="
       <w:lvlText w:val="◦"/>
       <w:lvlJc w:val="left"/>
       <w:pPr><w:ind w:left="840" w:hanging="240"/></w:pPr>
-      <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC"/></w:rPr>
+      <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei"/></w:rPr>
     </w:lvl>
     <w:lvl w:ilvl="2">
       <w:start w:val="1"/>
@@ -215,7 +251,7 @@ const NUMBERING_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="
       <w:lvlText w:val="▪"/>
       <w:lvlJc w:val="left"/>
       <w:pPr><w:ind w:left="1260" w:hanging="240"/></w:pPr>
-      <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="PingFang SC"/></w:rPr>
+      <w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Microsoft YaHei"/></w:rPr>
     </w:lvl>
   </w:abstractNum>
 
@@ -247,25 +283,41 @@ const NUMBERING_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="
   <w:num w:numId="1">
     <w:abstractNumId w:val="0"/>
   </w:num>
-  <w:num w:numId="2">
-    <w:abstractNumId w:val="1"/>
-  </w:num>
-</w:numbering>"#;
+"#;
+
+fn build_numbering_xml(ordered_list_count: u32) -> String {
+    let mut xml = String::from(NUMBERING_XML_PREFIX);
+    let total_ordered = ordered_list_count.max(1);
+    for idx in 0..total_ordered {
+        let num_id = 2 + idx;
+        xml.push_str(&format!(
+            concat!(
+                "  <w:num w:numId=\"{num_id}\">\n",
+                "    <w:abstractNumId w:val=\"1\"/>\n",
+                "    <w:lvlOverride w:ilvl=\"0\"><w:startOverride w:val=\"1\"/></w:lvlOverride>\n",
+                "  </w:num>\n"
+            ),
+            num_id = num_id
+        ));
+    }
+    xml.push_str("</w:numbering>");
+    xml
+}
 
 #[derive(Debug, Clone, Default)]
-struct RunStyle {
-    bold: bool,
-    italic: bool,
-    strike: bool,
-    code: bool,
-    link: bool,
-    muted: bool,
+pub(crate) struct RunStyle {
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) strike: bool,
+    pub(crate) code: bool,
+    pub(crate) link: bool,
+    pub(crate) muted: bool,
 }
 
 #[derive(Debug, Clone)]
-struct InlineRun {
-    text: String,
-    style: RunStyle,
+pub(crate) struct InlineRun {
+    pub(crate) text: String,
+    pub(crate) style: RunStyle,
 }
 
 /// 根据笔记标题生成安全的默认 `.docx` 文件名（不含路径）
@@ -319,7 +371,9 @@ pub fn render_markdown_to_docx_with_chrome(
 
     let content_types = build_content_types_xml(has_header, has_footer);
     let doc_rels = build_document_rels_xml(has_header, has_footer);
-    let document_xml = build_document_xml_with_refs(title, markdown_body, has_header, has_footer);
+    let (document_xml, ordered_list_count) =
+        build_document_xml_with_refs_and_counts(title, markdown_body, has_header, has_footer);
+    let numbering_xml = build_numbering_xml(ordered_list_count);
     let header_xml = header_clean.map(build_header_xml);
     let footer_xml = footer_clean.map(build_footer_xml);
 
@@ -328,7 +382,8 @@ pub fn render_markdown_to_docx_with_chrome(
         ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
         ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
         ("word/styles.xml", STYLES_XML.as_bytes()),
-        ("word/numbering.xml", NUMBERING_XML.as_bytes()),
+        ("word/fontTable.xml", FONT_TABLE_XML.as_bytes()),
+        ("word/numbering.xml", numbering_xml.as_bytes()),
         ("word/document.xml", document_xml.as_bytes()),
     ];
     if let Some(ref h) = header_xml {
@@ -370,7 +425,7 @@ fn build_document_rels_xml(has_header: bool, has_footer: bool) -> String {
     }
 }
 
-fn build_header_xml(text: &str) -> String {
+pub(crate) fn build_header_xml(text: &str) -> String {
     let mut paras = String::new();
     for line in text.replace("\r\n", "\n").lines().map(str::trim).filter(|l| !l.is_empty()) {
         paras.push_str(&format!(
@@ -381,7 +436,7 @@ fn build_header_xml(text: &str) -> String {
                 "      <w:jc w:val=\"right\"/>\n",
                 "      <w:spacing w:before=\"0\" w:after=\"60\"/>\n",
                 "    </w:pPr>\n",
-                "    <w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"PingFang SC\"/><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r>\n",
+                "    <w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r>\n",
                 "  </w:p>\n"
             ),
             text = escape_xml_text(line)
@@ -398,7 +453,7 @@ fn build_header_xml(text: &str) -> String {
     )
 }
 
-fn build_footer_xml(text: &str) -> String {
+pub(crate) fn build_footer_xml(text: &str) -> String {
     let mut paras = String::new();
     for line in text.replace("\r\n", "\n").lines().map(str::trim).filter(|l| !l.is_empty()) {
         paras.push_str(&format!(
@@ -409,7 +464,7 @@ fn build_footer_xml(text: &str) -> String {
                 "      <w:jc w:val=\"center\"/>\n",
                 "      <w:spacing w:before=\"60\" w:after=\"0\"/>\n",
                 "    </w:pPr>\n",
-                "    <w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"PingFang SC\"/><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r>\n",
+                "    <w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r>\n",
                 "  </w:p>\n"
             ),
             text = escape_xml_text(line)
@@ -435,15 +490,15 @@ fn strip_internal_markers(raw: &str) -> String {
 
 #[cfg_attr(not(test), allow(dead_code))]
 fn build_document_xml(title: &str, markdown_body: &str) -> String {
-    build_document_xml_with_refs(title, markdown_body, false, false)
+    build_document_xml_with_refs_and_counts(title, markdown_body, false, false).0
 }
 
-fn build_document_xml_with_refs(
+fn build_document_xml_with_refs_and_counts(
     title: &str,
     markdown_body: &str,
     has_header: bool,
     has_footer: bool,
-) -> String {
+) -> (String, u32) {
     let cleaned = strip_internal_markers(markdown_body);
     let lines: Vec<&str> = cleaned.lines().collect();
 
@@ -465,6 +520,10 @@ fn build_document_xml_with_refs(
 
     let mut i = 0usize;
     let mut rendered_any_block = !trimmed_title.is_empty() && !body_already_has_same_h1;
+    let mut in_ordered_list = false;
+    let mut saw_blank_since_ordered = false;
+    let mut ordered_list_count: u32 = 0;
+    let mut current_ordered_num_id: u32 = 2;
 
     while i < lines.len() {
         let raw_line = lines[i];
@@ -472,20 +531,26 @@ fn build_document_xml_with_refs(
 
         // 跳过空行与纯 HTML 注释行
         if trimmed.is_empty() || (trimmed.starts_with("<!--") && trimmed.ends_with("-->")) {
+            if in_ordered_list && trimmed.is_empty() {
+                saw_blank_since_ordered = true;
+            }
             i += 1;
             continue;
         }
 
-        // 1. 围栏代码块 ```
-        if trimmed.starts_with("```") {
+        // 1. 围栏代码块 ``` / ~~~
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_ordered_list = false;
+            saw_blank_since_ordered = false;
+            let fence = if trimmed.starts_with("~~~") { "~~~" } else { "```" };
             let mut code_lines = Vec::new();
             i += 1;
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
+            while i < lines.len() && !lines[i].trim().starts_with(fence) {
                 code_lines.push(lines[i]);
                 i += 1;
             }
             if i < lines.len() {
-                i += 1; // 跳过结束 ```
+                i += 1; // 跳过结束围栏
             }
             body.push_str(&render_code_block(&code_lines));
             rendered_any_block = true;
@@ -494,6 +559,8 @@ fn build_document_xml_with_refs(
 
         // 2. 水平分隔线 --- / *** / ___
         if is_horizontal_rule(trimmed) {
+            in_ordered_list = false;
+            saw_blank_since_ordered = false;
             body.push_str(
                 "<w:p><w:pPr><w:pBdr><w:bottom w:val=\"single\" w:sz=\"6\" w:space=\"4\" w:color=\"CBD5E1\"/></w:pBdr><w:spacing w:before=\"100\" w:after=\"160\"/></w:pPr></w:p>\n",
             );
@@ -504,6 +571,8 @@ fn build_document_xml_with_refs(
 
         // 3. 标题 # ~ ####
         if let Some((level, heading_text)) = parse_heading(trimmed) {
+            in_ordered_list = false;
+            saw_blank_since_ordered = false;
             let style = match level {
                 1 => "Heading1",
                 2 => "Heading2",
@@ -521,6 +590,8 @@ fn build_document_xml_with_refs(
             && i + 1 < lines.len()
             && is_table_delimiter_row(lines[i + 1].trim())
         {
+            in_ordered_list = false;
+            saw_blank_since_ordered = false;
             let header = split_table_cells(trimmed);
             i += 2;
             let mut rows = Vec::new();
@@ -535,6 +606,8 @@ fn build_document_xml_with_refs(
 
         // 5. 引用块 >
         if trimmed.starts_with('>') {
+            in_ordered_list = false;
+            saw_blank_since_ordered = false;
             let mut quote_lines = Vec::new();
             while i < lines.len() {
                 let t = lines[i].trim();
@@ -556,6 +629,8 @@ fn build_document_xml_with_refs(
 
         // 6. 任务列表项 - [ ] / - [x]
         if let Some((indent_level, checked, content)) = parse_task_item(raw_line) {
+            in_ordered_list = false;
+            saw_blank_since_ordered = false;
             body.push_str(&render_task_item(indent_level, checked, content));
             rendered_any_block = true;
             i += 1;
@@ -564,21 +639,31 @@ fn build_document_xml_with_refs(
 
         // 7. 无序列表项 - / * / +
         if let Some((indent_level, content)) = parse_unordered_item(raw_line) {
+            in_ordered_list = false;
+            saw_blank_since_ordered = false;
             body.push_str(&render_list_item(1, indent_level, content));
             rendered_any_block = true;
             i += 1;
             continue;
         }
 
-        // 8. 有序列表项 1. / 2.
-        if let Some((indent_level, content)) = parse_ordered_item(raw_line) {
-            body.push_str(&render_list_item(2, indent_level, content));
+        // 8. 有序列表项 1. / 2. —— 每个独立列表段分配专属 numId，避免跨章节继续编号 4. 5. 6.
+        if let Some((indent_level, item_num, content)) = parse_ordered_item(raw_line) {
+            if !in_ordered_list || (saw_blank_since_ordered && indent_level == 0 && item_num == 1) {
+                ordered_list_count += 1;
+                current_ordered_num_id = 1 + ordered_list_count;
+                in_ordered_list = true;
+            }
+            saw_blank_since_ordered = false;
+            body.push_str(&render_list_item(current_ordered_num_id, indent_level, content));
             rendered_any_block = true;
             i += 1;
             continue;
         }
 
-        // 9. 普通段落（合并连续非特殊文本行）
+        // 9. 普通段落（合并连续非特殊文本行：中文/全角相邻行不强插半角空格，英文词间保留空格）
+        in_ordered_list = false;
+        saw_blank_since_ordered = false;
         let mut para_lines = vec![trimmed];
         i += 1;
         while i < lines.len() {
@@ -586,6 +671,7 @@ fn build_document_xml_with_refs(
             let next = next_raw.trim();
             if next.is_empty()
                 || next.starts_with("```")
+                || next.starts_with("~~~")
                 || next.starts_with('>')
                 || is_horizontal_rule(next)
                 || parse_heading(next).is_some()
@@ -601,7 +687,7 @@ fn build_document_xml_with_refs(
             para_lines.push(next);
             i += 1;
         }
-        let merged = para_lines.join(" ");
+        let merged = join_paragraph_lines(&para_lines);
         body.push_str(&render_styled_paragraph("Normal", &merged, None));
         rendered_any_block = true;
     }
@@ -618,7 +704,7 @@ fn build_document_xml_with_refs(
         sect_refs.push_str("      <w:footerReference w:type=\"default\" r:id=\"rId4\"/>\n");
     }
 
-    format!(
+    let xml = format!(
         concat!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
             "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n",
@@ -634,7 +720,50 @@ fn build_document_xml_with_refs(
         ),
         body = body,
         sect_refs = sect_refs
+    );
+    (xml, ordered_list_count)
+}
+
+fn is_cjk_or_fullwidth(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3000}'..='\u{303F}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+            | '\u{2014}'
+            | '\u{2018}'..='\u{201F}'
+            | '\u{2026}'
     )
+}
+
+/// 合并连续段落文本行：中文/全角标点相邻处直接拼接不插半角空格，英文/数字词间保留单个半角空格。
+fn join_paragraph_lines(lines: &[&str]) -> String {
+    let mut merged = String::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if !merged.is_empty() {
+            let prev_last = merged.chars().last();
+            let next_first = line.chars().next();
+            let need_space = match (prev_last, next_first) {
+                (Some(p), Some(n)) => {
+                    !p.is_whitespace()
+                        && !n.is_whitespace()
+                        && !is_cjk_or_fullwidth(p)
+                        && !is_cjk_or_fullwidth(n)
+                }
+                _ => false,
+            };
+            if need_space {
+                merged.push(' ');
+            }
+        }
+        merged.push_str(line);
+    }
+    merged
 }
 
 fn leading_indent_level(raw_line: &str) -> u8 {
@@ -712,18 +841,19 @@ fn parse_unordered_item(raw_line: &str) -> Option<(u8, &str)> {
     Some((level, rest.trim()))
 }
 
-fn parse_ordered_item(raw_line: &str) -> Option<(u8, &str)> {
+fn parse_ordered_item(raw_line: &str) -> Option<(u8, u32, &str)> {
     let level = leading_indent_level(raw_line);
     let trimmed = raw_line.trim_start();
     let digit_len = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
     if digit_len == 0 || digit_len > 6 {
         return None;
     }
+    let item_num = trimmed[..digit_len].parse::<u32>().ok()?;
     let after_digits = &trimmed[digit_len..];
     let rest = after_digits
         .strip_prefix(". ")
         .or_else(|| after_digits.strip_prefix(") "))?;
-    Some((level, rest.trim()))
+    Some((level, item_num, rest.trim()))
 }
 
 fn looks_like_table_row(trimmed: &str) -> bool {
@@ -818,7 +948,7 @@ fn render_styled_paragraph(style_id: &str, markdown_text: &str, base_style: Opti
     out
 }
 
-fn render_list_item(num_id: u8, indent_level: u8, markdown_text: &str) -> String {
+fn render_list_item(num_id: u32, indent_level: u8, markdown_text: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{}\"/></w:numPr><w:spacing w:after=\"80\" w:line=\"336\" w:lineRule=\"auto\"/></w:pPr>",
@@ -957,7 +1087,7 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> String {
 const MAX_INLINE_DEPTH: usize = 16;
 
 /// 解析轻量行内 Markdown：`code`、**bold**、__bold__、~~strike~~、*italic*、[label](url)
-fn parse_inline_markdown(input: &str, base: RunStyle) -> Vec<InlineRun> {
+pub(crate) fn parse_inline_markdown(input: &str, base: RunStyle) -> Vec<InlineRun> {
     parse_inline_markdown_depth(input, base, 0)
 }
 
@@ -1098,7 +1228,7 @@ fn render_run(text: &str, style: &RunStyle) -> String {
     }
     if style.code {
         rpr.push_str(
-            "<w:rFonts w:ascii=\"Menlo\" w:hAnsi=\"Menlo\" w:eastAsia=\"PingFang SC\"/><w:sz w:val=\"19\"/><w:szCs w:val=\"19\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/>",
+            "<w:rFonts w:ascii=\"Menlo\" w:hAnsi=\"Menlo\" w:eastAsia=\"Microsoft YaHei\" w:cs=\"Consolas\"/><w:sz w:val=\"19\"/><w:szCs w:val=\"19\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/>",
         );
     }
     if style.link {
@@ -1698,7 +1828,13 @@ fn render_clean_md_table(rows: &[Vec<Vec<String>>]) -> String {
     for (idx, row) in rows.iter().enumerate() {
         let mut cells: Vec<String> = row
             .iter()
-            .map(|parts| parts.join(" ").replace('|', "\\|"))
+            .map(|parts| {
+                parts
+                    .join(" ")
+                    .replace("\r\n", " ")
+                    .replace(['\n', '\r'], " ")
+                    .replace('|', "\\|")
+            })
             .collect();
         cells.resize(col_count, String::new());
         md_lines.push(format!("| {} |", cells.join(" | ")));
@@ -1759,14 +1895,81 @@ pub(crate) fn extract_docx_runs_text(xml: &str) -> String {
     out
 }
 
-pub(crate) fn extract_attr_value<'a>(xml: &'a str, tag_prefix: &str, attr_name: &str) -> Option<&'a str> {
-    let tag_start = xml.find(tag_prefix)?;
-    let tag_end = xml[tag_start..].find('>')? + tag_start;
-    let tag = &xml[tag_start..=tag_end];
-    let attr_needle = format!("{}=\"", attr_name);
-    let val_start = tag.find(&attr_needle)? + attr_needle.len();
-    let val_end = tag[val_start..].find('"')? + val_start;
-    Some(&tag[val_start..val_end])
+pub(crate) fn extract_attr_value<'a>(
+    xml: &'a str,
+    tag_prefix: &str,
+    attr_name: &str,
+) -> Option<&'a str> {
+    let tag_name = tag_prefix.strip_prefix('<').unwrap_or(tag_prefix);
+    if tag_name.is_empty() || attr_name.is_empty() {
+        return None;
+    }
+    let tag_start = find_tag_start(xml, tag_name)?;
+    let bytes = xml.as_bytes();
+    let mut i = tag_start + 1 + tag_name.len();
+
+    while i < bytes.len() {
+        // 跳过前导空白，并要求每个属性名前必须存在空白边界
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        if i == ws_start {
+            return None;
+        }
+
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'=' | b'>' | b'/')
+        {
+            i += 1;
+        }
+        let current_name = &xml[name_start..i];
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let quote = bytes[i];
+        if quote != b'"' && quote != b'\'' {
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'>' | b'/')
+            {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let val_end = i;
+        i += 1;
+
+        if current_name == attr_name {
+            return Some(&xml[val_start..val_end]);
+        }
+    }
+    None
 }
 
 /// 单趟扫描反转义 XML 命名与数字实体，杜绝 `&amp;lt;` 双重反转义为 `<`。
@@ -2015,5 +2218,130 @@ mod tests {
         let many_cols: Vec<String> = (0..100).map(|i| format!("C{}", i)).collect();
         let tbl_xml = render_table(&many_cols, &[]);
         assert!(tbl_xml.contains(r#"<w:gridCol w:w="120"/>"#));
+    }
+
+    #[test]
+    fn multi_section_ordered_lists_get_distinct_num_ids_and_restart_numbering() {
+        let md = concat!(
+            "## 第一章\n",
+            "1. 第一项\n",
+            "2. 第二项\n\n",
+            "## 第二章\n",
+            "1. 新章节第一项\n",
+            "2. 新章节第二项\n\n",
+            "普通段落打断列表。\n\n",
+            "1. 第三段列表第一项\n"
+        );
+        let (doc_xml, ordered_count) =
+            build_document_xml_with_refs_and_counts("多章节列表", md, false, false);
+        assert_eq!(ordered_count, 3);
+        assert!(doc_xml.contains(r#"<w:numId w:val="2"/>"#));
+        assert!(doc_xml.contains(r#"<w:numId w:val="3"/>"#));
+        assert!(doc_xml.contains(r#"<w:numId w:val="4"/>"#));
+
+        let numbering_xml = build_numbering_xml(ordered_count);
+        assert!(numbering_xml.contains(r#"<w:num w:numId="2">"#));
+        assert!(numbering_xml.contains(r#"<w:num w:numId="3">"#));
+        assert!(numbering_xml.contains(r#"<w:num w:numId="4">"#));
+        assert_eq!(
+            numbering_xml
+                .matches(r#"<w:startOverride w:val="1"/>"#)
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn paragraph_line_join_preserves_cjk_adjacency_and_english_word_spaces() {
+        let md = concat!(
+            "第一行中文内容\n",
+            "紧接着第二行中文。\n\n",
+            "Hello world\n",
+            "from Mote desktop\n\n",
+            "采用混合部署\n",
+            "方案支持 TLS 1.3\n",
+            "protocol encryption\n"
+        );
+        let doc_xml = build_document_xml("段落合并测试", md);
+        assert!(doc_xml.contains("第一行中文内容紧接着第二行中文。"));
+        assert!(!doc_xml.contains("第一行中文内容 紧接着第二行中文"));
+        assert!(doc_xml.contains("Hello world from Mote desktop"));
+        assert!(doc_xml.contains("采用混合部署方案支持 TLS 1.3 protocol encryption"));
+    }
+
+    #[test]
+    fn styles_and_font_table_support_cross_platform_cjk_fallback() {
+        assert!(STYLES_XML.contains(r#"w:eastAsia="Microsoft YaHei""#));
+        assert!(FONT_TABLE_XML.contains(r#"<w:font w:name="Microsoft YaHei">"#));
+        assert!(FONT_TABLE_XML.contains(r#"<w:altName w:val="PingFang SC"/>"#));
+        let bytes = render_markdown_to_docx("跨平台字体测试", "正文内容");
+        let entries = crate::docx_template::read_zip_entries(&bytes).unwrap();
+        assert!(entries.iter().any(|(n, _)| n == "word/fontTable.xml"));
+        let ct = String::from_utf8_lossy(
+            &entries
+                .iter()
+                .find(|(n, _)| n == "[Content_Types].xml")
+                .unwrap()
+                .1,
+        )
+        .into_owned();
+        assert!(ct.contains("/word/fontTable.xml"));
+    }
+
+    #[test]
+    fn extract_attr_value_enforces_boundaries_and_supports_single_and_double_quotes() {
+        // 1. 标签边界校验：`<w:pStyle` 不能误命中 `<w:pStyleExtra`
+        let xml_tag_boundary =
+            r#"<w:pStyleExtra w:val="Wrong"/><w:pStyle w:val="Heading1"/>"#;
+        assert_eq!(
+            extract_attr_value(xml_tag_boundary, "<w:pStyle", "w:val"),
+            Some("Heading1")
+        );
+        assert_eq!(
+            extract_attr_value(r#"<w:pStyleExtra w:val="Wrong"/>"#, "<w:pStyle", "w:val"),
+            None
+        );
+
+        // 2. 属性名前导空白边界校验：`xw:val` / `myval` 不能误命中 `w:val` / `val`
+        let xml_attr_boundary = r#"<w:pStyle xw:val="Wrong" w:val="Heading2"/>"#;
+        assert_eq!(
+            extract_attr_value(xml_attr_boundary, "<w:pStyle", "w:val"),
+            Some("Heading2")
+        );
+        assert_eq!(
+            extract_attr_value(r#"<w:pStyle xw:val="Wrong"/>"#, "<w:pStyle", "w:val"),
+            None
+        );
+        // 紧贴前一属性闭合引号且无空白分隔的畸形属性被拒绝
+        assert_eq!(
+            extract_attr_value(r#"<w:pStyle a="1"w:val="Bad"/>"#, "<w:pStyle", "w:val"),
+            None
+        );
+
+        // 3. 同时支持单引号与双引号，且前一个属性值内的假属性串不干扰解析
+        let xml_single = r#"<w:headerReference w:note="w:type='fake'" w:type='default' r:id='rId9'/>"#;
+        assert_eq!(
+            extract_attr_value(xml_single, "<w:headerReference", "w:type"),
+            Some("default")
+        );
+        assert_eq!(
+            extract_attr_value(xml_single, "<w:headerReference", "r:id"),
+            Some("rId9")
+        );
+
+        // 4. 等号两侧允许空白、空属性值与属性值内含 `>`
+        let xml_edge = r#"<Relationship Type = 'http://example/header' Target = "" Note="a>b" Id="rId1"/>"#;
+        assert_eq!(
+            extract_attr_value(xml_edge, "<Relationship", "Type"),
+            Some("http://example/header")
+        );
+        assert_eq!(
+            extract_attr_value(xml_edge, "<Relationship", "Target"),
+            Some("")
+        );
+        assert_eq!(
+            extract_attr_value(xml_edge, "<Relationship", "Id"),
+            Some("rId1")
+        );
     }
 }

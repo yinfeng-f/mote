@@ -1,7 +1,11 @@
 import type { SettingsTabId } from "@/store/useMoteStore";
 import type { TranslationKey } from "@/i18n";
 
-export type SettingsExpandGroup = "shortcuts" | "howItWorks" | "fineRules";
+export type SettingsExpandGroup =
+  | "shortcuts"
+  | "behaviorRules"
+  | "fineRules"
+  | "advancedEngines";
 export type TemplatesSubTabTarget = "templates" | "styles" | "memory";
 
 export type ActiveSettingsTabId = Exclude<SettingsTabId, "voice">;
@@ -148,6 +152,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     labelKey: "rules.allowModifyManualTitle",
     hintKey: "rules.allowModifyManualOffDesc",
     keywords: ["manual", "lock", "audit", "protect", "手动", "锁定", "保护", "体检", "覆盖"],
+    expandGroup: "behaviorRules",
   },
   {
     id: "rules.treatImportedAsManual",
@@ -157,6 +162,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     labelKey: "rules.treatImportedAsManualTitle",
     hintKey: "rules.treatImportedAsManualOnDesc",
     keywords: ["import", "imported", "manual", "lock", "导入", "保护", "手动"],
+    expandGroup: "behaviorRules",
   },
   {
     id: "rules.autoCreateStream",
@@ -166,6 +172,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     labelKey: "rules.autoCreateStreamTitle",
     hintKey: "rules.autoCreateStreamOnDesc",
     keywords: ["stream", "create", "new", "auto", "新建", "自动建流", "瀑布流"],
+    expandGroup: "behaviorRules",
   },
   {
     id: "rules.splitMixed",
@@ -175,6 +182,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     labelKey: "rules.splitMixedTitle",
     hintKey: "rules.splitMixedOnDesc",
     keywords: ["split", "mixed", "audit", "拆分", "混杂", "体检"],
+    expandGroup: "behaviorRules",
   },
   {
     id: "rules.shortFallback",
@@ -184,16 +192,7 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     labelKey: "rules.shortFallbackTitle",
     hintKey: "rules.shortFallbackQuickDesc",
     keywords: ["short", "fallback", "quick notes", "uncategorized", "短记", "随手记", "未分类", "兜底"],
-  },
-  {
-    id: "rules.howItWorks",
-    tab: "vault",
-    tabLabelKey: "settings.tab.vault",
-    sectionKey: "rules.sectionTitle",
-    labelKey: "rules.howItWorksTitle",
-    hintKey: "rules.howItWorksSummary",
-    keywords: ["how", "works", "explain", "demo", "原理", "说明", "图解"],
-    expandGroup: "howItWorks",
+    expandGroup: "behaviorRules",
   },
   {
     id: "rules.fineRules",
@@ -266,19 +265,21 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     id: "ai.embedSlot",
     tab: "ai",
     tabLabelKey: "settings.tab.ai",
-    sectionKey: "settings.models.assignmentSection",
+    sectionKey: "settings.models.advancedEnginesTitle",
     labelKey: "settings.models.embedSlotLabel",
     hintKey: "settings.models.embedSlotHint",
     keywords: ["embedding", "embed", "vector", "onnx", "bge", "gemma", "qwen", "semantic", "向量", "语义搜索"],
+    expandGroup: "advancedEngines",
   },
   {
     id: "ai.rerankSlot",
     tab: "ai",
     tabLabelKey: "settings.tab.ai",
-    sectionKey: "settings.models.assignmentSection",
+    sectionKey: "settings.models.advancedEnginesTitle",
     labelKey: "settings.models.rerankSlotLabel",
     hintKey: "settings.models.rerankSlotHint",
     keywords: ["rerank", "rank", "precision", "重排", "精排", "问答"],
+    expandGroup: "advancedEngines",
   },
   {
     id: "ai.asrSlot",
@@ -293,18 +294,20 @@ export const SETTINGS_SEARCH_INDEX: readonly SettingsSearchItem[] = [
     id: "ai.hfMirror",
     tab: "ai",
     tabLabelKey: "settings.tab.ai",
-    sectionKey: "settings.ai.infraSection",
+    sectionKey: "settings.models.advancedEnginesTitle",
     labelKey: "settings.ai.hfMirrorLabel",
     hintKey: "settings.ai.hfMirrorHint",
     keywords: ["mirror", "huggingface", "hf", "proxy", "download", "china", "镜像", "代理", "下载源", "国内"],
+    expandGroup: "advancedEngines",
   },
   {
     id: "ai.modelCache",
     tab: "ai",
     tabLabelKey: "settings.tab.ai",
-    sectionKey: "settings.ai.infraSection",
+    sectionKey: "settings.models.advancedEnginesTitle",
     labelKey: "settings.eco.modelCacheTitle",
     keywords: ["cache", "models", "dir", "disk", "folder", "缓存", "模型目录", "路径"],
+    expandGroup: "advancedEngines",
   },
 
   // ── 文档模板（Doc Templates）────────────────────────────────

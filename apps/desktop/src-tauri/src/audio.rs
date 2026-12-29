@@ -77,6 +77,8 @@ pub struct RecordingErrorEvent {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MeetingSummaryDeltaEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub note_id: String,
     pub recording_id: String,
     pub template_id: String,
@@ -1326,14 +1328,21 @@ impl AsrTranscriptionHook for LocalAsrHook {
         language: String,
         on_segment: Box<dyn Fn(TranscriptSegment) + Send + Sync>,
     ) -> Result<Box<dyn AsrStreamSession>, String> {
-        let mut vad_me = self
+        let mut vad_pair = self
             .manager
-            .create_vad_stream()
-            .unwrap_or_else(|_| SileroVadStream::energy_fallback(0.015, VadConfig::default()));
-        let mut vad_other = self
-            .manager
-            .create_vad_stream()
-            .unwrap_or_else(|_| SileroVadStream::energy_fallback(0.015, VadConfig::default()));
+            .create_vad_streams_with_config(2, VadConfig::default())
+            .unwrap_or_else(|_| {
+                vec![
+                    SileroVadStream::energy_fallback(0.015, VadConfig::default()),
+                    SileroVadStream::energy_fallback(0.015, VadConfig::default()),
+                ]
+            });
+        let mut vad_other = vad_pair
+            .pop()
+            .unwrap_or_else(|| SileroVadStream::energy_fallback(0.015, VadConfig::default()));
+        let mut vad_me = vad_pair
+            .pop()
+            .unwrap_or_else(|| SileroVadStream::energy_fallback(0.015, VadConfig::default()));
 
         let (vad_tx, vad_rx) = bounded::<VadInputChunk>(256);
         let (job_tx, job_rx) = bounded::<AsrJob>(64);
@@ -1731,17 +1740,18 @@ impl Drop for StopResetGuard<'_> {
 /// 覆盖从前端停止录音到笔记 Frontmatter 落盘完成的整个窗口，确保 `graceful_shutdown` 绝不腰斩落盘。
 pub struct FinishingAttachmentGuard {
     manager: Arc<RecordingManager>,
+    token: u64,
 }
 
 impl Drop for FinishingAttachmentGuard {
     fn drop(&mut self) {
-        let mut count = self
+        let mut active = self
             .manager
             .finishing_attachments
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *count = count.saturating_sub(1);
-        if *count == 0 {
+        active.retain(|(tok, _)| *tok != self.token);
+        if active.is_empty() {
             self.manager.finishing_cv.notify_all();
         }
     }
@@ -1750,7 +1760,8 @@ impl Drop for FinishingAttachmentGuard {
 pub struct RecordingManager {
     slot: Mutex<RecordingSlot>,
     slot_cv: Condvar,
-    finishing_attachments: Mutex<usize>,
+    finishing_attachments: Mutex<Vec<(u64, Option<String>)>>,
+    finishing_seq: std::sync::atomic::AtomicU64,
     finishing_cv: Condvar,
 }
 
@@ -1765,33 +1776,47 @@ impl RecordingManager {
         Self {
             slot: Mutex::new(RecordingSlot::Idle),
             slot_cv: Condvar::new(),
-            finishing_attachments: Mutex::new(0),
+            finishing_attachments: Mutex::new(Vec::new()),
+            finishing_seq: std::sync::atomic::AtomicU64::new(1),
             finishing_cv: Condvar::new(),
         }
     }
 
     /// 登记一笔在途录音停止/挂载操作；返回的 RAII 守卫在挂载完成或提前出错退出时自动释放并唤醒停机等待。
+    /// 若当前已有活跃录音会话，同时记录其 `note_id`，消除 stop 返回后至 `attach_recording_fast` 落盘间的保护空窗。
     pub fn begin_finishing_attachment(self: &Arc<Self>) -> FinishingAttachmentGuard {
-        let mut count = self
+        let note_id = self
+            .slot
+            .lock()
+            .ok()
+            .and_then(|guard| match &*guard {
+                RecordingSlot::Idle => None,
+                RecordingSlot::Starting { note_id } => Some(note_id.clone()),
+                RecordingSlot::Active(sess) => Some(sess.note_id.clone()),
+                RecordingSlot::Stopping { note_id, .. } => Some(note_id.clone()),
+            });
+        let token = self.finishing_seq.fetch_add(1, Ordering::Relaxed);
+        let mut active = self
             .finishing_attachments
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *count = count.saturating_add(1);
+        active.push((token, note_id));
         FinishingAttachmentGuard {
             manager: Arc::clone(self),
+            token,
         }
     }
 
     /// 供 `graceful_shutdown` 调用：阻塞等待所有在途 `stop_card_recording -> attach_recording` 挂载落盘完成。
     pub fn wait_for_finishing_attachments(&self) {
-        let mut count = self
+        let mut active = self
             .finishing_attachments
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        while *count > 0 {
-            count = self
+        while !active.is_empty() {
+            active = self
                 .finishing_cv
-                .wait(count)
+                .wait(active)
                 .unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -1839,22 +1864,37 @@ impl RecordingManager {
         }
         self.finishing_attachments
             .lock()
-            .map(|c| *c > 0)
+            .map(|list| !list.is_empty())
             .unwrap_or(false)
     }
 
-    /// 指定笔记是否正处于启动中、录制中或停止落盘中（阻止误删）
+    /// 指定笔记是否正处于启动中、录制中或停止落盘挂载中（阻止误删/拆分/合并）
     pub fn is_note_busy(&self, note_id: &str) -> Result<bool, String> {
-        let guard = self
-            .slot
+        let slot_busy = {
+            let guard = self
+                .slot
+                .lock()
+                .map_err(|_| "录音管理器状态锁异常".to_string())?;
+            match &*guard {
+                RecordingSlot::Idle => false,
+                RecordingSlot::Starting { note_id: nid } => nid == note_id,
+                RecordingSlot::Active(sess) => sess.note_id == note_id,
+                RecordingSlot::Stopping { note_id: nid, .. } => nid == note_id,
+            }
+        };
+        if slot_busy {
+            return Ok(true);
+        }
+        let finishing_busy = self
+            .finishing_attachments
             .lock()
-            .map_err(|_| "录音管理器状态锁异常".to_string())?;
-        Ok(match &*guard {
-            RecordingSlot::Idle => false,
-            RecordingSlot::Starting { note_id: nid } => nid == note_id,
-            RecordingSlot::Active(sess) => sess.note_id == note_id,
-            RecordingSlot::Stopping { note_id: nid, .. } => nid == note_id,
-        })
+            .map_err(|_| "录音管理器状态锁异常".to_string())?
+            .iter()
+            .any(|(_, nid)| match nid.as_deref() {
+                Some(id) => id == note_id,
+                None => true,
+            });
+        Ok(finishing_busy)
     }
 
     /// 指定录音 ID 是否正处于录制中或停止落盘中（阻止删除或重转）

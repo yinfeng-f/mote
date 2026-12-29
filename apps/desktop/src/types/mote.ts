@@ -148,6 +148,7 @@ export interface AskCitation {
 }
 
 export interface AskNotesStageEvent {
+  request_id?: string | null;
   stage: "retrieving" | "reranking" | "generating" | string;
   detail?: string | null;
 }
@@ -851,6 +852,7 @@ export interface RecordingErrorEvent {
 }
 
 export interface MeetingSummaryDeltaEvent {
+  request_id?: string | null;
   note_id: string;
   recording_id: string;
   template_id: string;
@@ -909,6 +911,13 @@ export interface ExportDocxResult {
   saved: boolean;
   path?: string | null;
   file_name?: string | null;
+  fallback_warning?: string | null;
+}
+
+export interface RefineTemplateResult {
+  output_structure: string;
+  system_prompt: string;
+  summary: string;
 }
 
 export type WritingStyle = string;

@@ -349,6 +349,17 @@ export function StreamConstellationGraph({
   const transfersRef = useRef<ActiveTransfer[]>([]);
   const litCacheRef = useRef<Set<string>>(new Set());
   const lastTransferIdRef = useRef<number>(0);
+  const lastActivityAtRef = useRef<number>(
+    typeof performance !== "undefined" ? performance.now() : 0,
+  );
+  const hasMovingBodiesRef = useRef<boolean>(false);
+  const wakeUpRef = useRef<(() => void) | null>(null);
+
+  const markActivity = useCallback(() => {
+    lastActivityAtRef.current =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
+    wakeUpRef.current?.();
+  }, []);
 
   // 最新 React props 镜像给 Canvas 循环直接读取
   const propsRef = useRef({
@@ -507,7 +518,7 @@ export function StreamConstellationGraph({
   }, [resetSignal, resetCamera]);
 
   // 核心单帧绘制函数
-  const drawFrame = useCallback((advanceTime: boolean) => {
+  const drawFrame = useCallback((advanceTime: boolean, dtSeconds = 0.016) => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
     if (!canvas || !container) return;
@@ -530,11 +541,14 @@ export function StreamConstellationGraph({
     const p = propsRef.current;
     const light = !p.isDark;
     const staticMode = p.reducedMotion;
+    const safeDt = Math.min(0.1, Math.max(0.004, dtSeconds));
+    const frameScale = safeDt / 0.016;
 
     if (advanceTime && !staticMode) {
-      animTimeRef.current += 0.016;
-      smoothMouseRef.current.x += (mouseNormRef.current.x - smoothMouseRef.current.x) * 0.06;
-      smoothMouseRef.current.y += (mouseNormRef.current.y - smoothMouseRef.current.y) * 0.06;
+      animTimeRef.current += safeDt;
+      const mouseLerp = Math.min(1, 0.06 * frameScale);
+      smoothMouseRef.current.x += (mouseNormRef.current.x - smoothMouseRef.current.x) * mouseLerp;
+      smoothMouseRef.current.y += (mouseNormRef.current.y - smoothMouseRef.current.y) * mouseLerp;
     } else if (staticMode) {
       smoothMouseRef.current.x = 0;
       smoothMouseRef.current.y = 0;
@@ -551,10 +565,15 @@ export function StreamConstellationGraph({
     const ry = Math.min(h * 0.74, 480);
 
     const bodiesMap = bodiesMapRef.current;
+    let movingBodies = false;
+    const bodyLerp = Math.min(1, 0.16 * frameScale);
     for (const st of p.streams) {
       const body = bodiesMap.get(st.name);
       if (!body) continue;
-      if (dragNodeRef.current === body) continue;
+      if (dragNodeRef.current === body) {
+        movingBodies = true;
+        continue;
+      }
       const tx = cx + body.nx * rx;
       const ty = cy + body.ny * ry;
       if (!body.initialized || staticMode) {
@@ -562,10 +581,19 @@ export function StreamConstellationGraph({
         body.y = ty;
         body.initialized = true;
       } else {
-        body.x += (tx - body.x) * 0.16;
-        body.y += (ty - body.y) * 0.16;
+        const dx = tx - body.x;
+        const dy = ty - body.y;
+        if (Math.abs(dx) > 0.35 || Math.abs(dy) > 0.35) {
+          body.x += dx * bodyLerp;
+          body.y += dy * bodyLerp;
+          movingBodies = true;
+        } else {
+          body.x = tx;
+          body.y = ty;
+        }
       }
     }
+    hasMovingBodiesRef.current = movingBodies;
 
     const worldToScreen = (wx: number, wy: number) => ({
       x: wx * pan.scale + (pan.x - sm.x * 8),
@@ -1029,10 +1057,17 @@ export function StreamConstellationGraph({
     ctx.restore();
   }, []);
 
-  // 主渲染循环（严格响应 document.hidden 与 reducedMotion，杜绝内存与 CPU 泄漏）
+  // 主渲染循环（响应 document.hidden、窗口失焦暂停、低频降帧与静止休眠保护，杜绝空烧 60fps GPU）
   useEffect(() => {
     let rafId: number | null = null;
     let active = true;
+    let windowFocused =
+      typeof document === "undefined" ? true : document.hasFocus();
+    let lastRenderAt = performance.now();
+
+    const ACTIVE_FULL_FPS_MS = 2800;
+    const IDLE_SLEEP_MS = 14000;
+    const LOW_POWER_INTERVAL_MS = 66; // ~15fps 轻呼吸
 
     const stopLoop = () => {
       if (rafId !== null) {
@@ -1041,23 +1076,69 @@ export function StreamConstellationGraph({
       }
     };
 
-    const tick = () => {
-      if (!active || document.hidden) {
+    const hasOngoingEffects = () => {
+      const p = propsRef.current;
+      return (
+        Boolean(dragNodeRef.current) ||
+        panningRef.current ||
+        p.climbPlaying ||
+        hasMovingBodiesRef.current ||
+        ripplesRef.current.length > 0 ||
+        transfersRef.current.length > 0 ||
+        meteorsRef.current.length > 0
+      );
+    };
+
+    const tick = (now: number) => {
+      if (!active || document.hidden || !windowFocused) {
         rafId = null;
         return;
       }
-      drawFrame(true);
+
+      const idleMs = now - lastActivityAtRef.current;
+      const busy = hasOngoingEffects();
+
+      // 静止超 14 秒且无交互/悬停/进行中动画时进入零开销休眠，下次交互立即唤醒
+      if (!busy && !hoveredNodeRef.current && idleMs > IDLE_SLEEP_MS) {
+        rafId = null;
+        return;
+      }
+
+      // 静止超过 2.8 秒后降频至 ~15fps 温和呼吸，大幅降低 macOS WKWebView GPU 占用
+      const minInterval = busy || idleMs <= ACTIVE_FULL_FPS_MS ? 0 : LOW_POWER_INTERVAL_MS;
+      const elapsed = now - lastRenderAt;
+      if (minInterval > 0 && elapsed < minInterval) {
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+
+      const dtSeconds = elapsed / 1000;
+      lastRenderAt = now;
+      drawFrame(true, dtSeconds);
       rafId = requestAnimationFrame(tick);
     };
 
     const startOrPaint = () => {
-      if (!active || document.hidden) return;
+      if (!active || document.hidden || !windowFocused) return;
       if (reducedMotion) {
         stopLoop();
         drawFrame(false);
         return;
       }
       if (rafId === null) {
+        lastRenderAt = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    wakeUpRef.current = () => {
+      if (!active || document.hidden || !windowFocused) return;
+      if (reducedMotion) {
+        drawFrame(false);
+        return;
+      }
+      if (rafId === null) {
+        lastRenderAt = performance.now();
         rafId = requestAnimationFrame(tick);
       }
     };
@@ -1066,19 +1147,45 @@ export function StreamConstellationGraph({
       if (document.hidden) {
         stopLoop();
       } else {
+        lastActivityAtRef.current = performance.now();
         startOrPaint();
       }
     };
 
-    startOrPaint();
+    const onBlur = () => {
+      windowFocused = false;
+      stopLoop();
+    };
+
+    const onFocus = () => {
+      windowFocused = true;
+      lastActivityAtRef.current = performance.now();
+      startOrPaint();
+    };
+
+    // 首帧立即绘制（即使初始未聚焦也保证画布不是空白）
+    if (!windowFocused && !document.hidden) {
+      drawFrame(false);
+    } else {
+      lastActivityAtRef.current = performance.now();
+      startOrPaint();
+    }
+
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
 
     const container = containerRef.current;
     let observer: ResizeObserver | null = null;
     if (container) {
       observer = new ResizeObserver(() => {
-        if (!document.hidden && reducedMotion) {
-          drawFrame(false);
+        if (!document.hidden) {
+          lastActivityAtRef.current = performance.now();
+          if (reducedMotion || !windowFocused) {
+            drawFrame(false);
+          } else {
+            startOrPaint();
+          }
         }
       });
       observer.observe(container);
@@ -1086,20 +1193,30 @@ export function StreamConstellationGraph({
 
     return () => {
       active = false;
+      wakeUpRef.current = null;
       stopLoop();
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
       observer?.disconnect();
     };
   }, [drawFrame, reducedMotion]);
 
-  // reducedMotion 静态模式下，数据/筛选/主题变化时立即重绘单帧
+  // 数据/筛选/主题/特效变化时唤醒循环（静态模式下立即重绘单帧）
   useEffect(() => {
-    if (reducedMotion && !document.hidden) {
+    if (document.hidden) return;
+    if (reducedMotion) {
       drawFrame(false);
+    } else {
+      markActivity();
+      if (!document.hasFocus()) {
+        drawFrame(false);
+      }
     }
   }, [
     reducedMotion,
     drawFrame,
+    markActivity,
     streams,
     selectedTopics,
     query,
@@ -1107,6 +1224,8 @@ export function StreamConstellationGraph({
     waterfallOpen,
     isDark,
     climbCutoffDate,
+    climbPlaying,
+    transferEffect,
     resetSignal,
   ]);
 
@@ -1139,6 +1258,7 @@ export function StreamConstellationGraph({
     };
 
     const onMouseMove = (e: MouseEvent) => {
+      markActivity();
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -1222,6 +1342,7 @@ export function StreamConstellationGraph({
 
     const onMouseDown = (e: MouseEvent) => {
       if (e.button !== 0) return;
+      markActivity();
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -1303,6 +1424,7 @@ export function StreamConstellationGraph({
 
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      markActivity();
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -1331,11 +1453,12 @@ export function StreamConstellationGraph({
       canvas.removeEventListener("wheel", onWheel);
       window.removeEventListener("mouseup", onMouseUp);
     };
-  }, [drawFrame]);
+  }, [drawFrame, markActivity]);
 
   const handleZoomBy = (factor: number) => {
     const container = containerRef.current;
     if (!container) return;
+    markActivity();
     const rect = container.getBoundingClientRect();
     const cx = rect.width / 2;
     const cy = rect.height / 2;
@@ -1371,14 +1494,14 @@ export function StreamConstellationGraph({
 
       {/* 万篇笔记 Top 30 主序星轻提示 */}
       {isTruncated && (
-        <div className="pointer-events-none absolute top-3.5 left-1/2 z-10 -translate-x-1/2 rounded-full border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/82 px-3 py-1 text-[11px] text-[var(--mote-text-secondary)] shadow-sm backdrop-blur-md">
+        <div className="pointer-events-none absolute top-3.5 left-1/2 z-10 -translate-x-1/2 rounded-full border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/92 px-3 py-1 text-[11px] text-[var(--mote-text-secondary)] shadow-sm">
           {copy.top30Notice(streams.length, totalStreamCount)}
         </div>
       )}
 
       {/* 拖拽合并松手提示 */}
       {draggingName && mergeTargetName && (
-        <div className="pointer-events-none absolute top-12 left-1/2 z-20 -translate-x-1/2 rounded-full border border-amber-500/50 bg-[var(--mote-card-fresh)]/92 px-3.5 py-1 text-[11.5px] font-medium text-[var(--mote-text)] shadow-lg backdrop-blur-md">
+        <div className="pointer-events-none absolute top-12 left-1/2 z-20 -translate-x-1/2 rounded-full border border-amber-500/50 bg-[var(--mote-card-fresh)]/95 px-3.5 py-1 text-[11.5px] font-medium text-[var(--mote-text)] shadow-lg">
           {copy.mergeConfirmTitle(draggingName, mergeTargetName)}
         </div>
       )}
@@ -1387,7 +1510,7 @@ export function StreamConstellationGraph({
       {hoverInfo && !draggingName && (
         <div
           style={{ left: hoverInfo.x, top: hoverInfo.y }}
-          className="pointer-events-none absolute z-20 max-w-[232px] rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-card-fresh)]/90 px-3 py-2 text-[11.5px] shadow-xl backdrop-blur-xl"
+          className="pointer-events-none absolute z-20 max-w-[232px] rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-card-fresh)]/95 px-3 py-2 text-[11.5px] shadow-xl"
         >
           <div className="flex items-center gap-1.5 font-semibold text-[var(--mote-text)]">
             <span
@@ -1433,12 +1556,12 @@ export function StreamConstellationGraph({
       )}
 
       {/* 左下角克制微提示 */}
-      <div className="pointer-events-none absolute bottom-3.5 left-3.5 z-10 hidden rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/75 px-3 py-1.5 text-[11px] text-[var(--mote-text-muted)] backdrop-blur-md sm:block">
+      <div className="pointer-events-none absolute bottom-3.5 left-3.5 z-10 hidden rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/90 px-3 py-1.5 text-[11px] text-[var(--mote-text-muted)] sm:block">
         {copy.graphHint}
       </div>
 
       {/* 右下角缩放与复位微控 */}
-      <div className="absolute right-3.5 bottom-3.5 z-10 flex items-center gap-0.5 rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/82 p-1 shadow-md backdrop-blur-md">
+      <div className="absolute right-3.5 bottom-3.5 z-10 flex items-center gap-0.5 rounded-xl border border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/92 p-1 shadow-md">
         <button
           type="button"
           onClick={() => handleZoomBy(1.16)}

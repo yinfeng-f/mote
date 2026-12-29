@@ -105,6 +105,11 @@ export function ClassificationAuditModal() {
     return report.changes.filter((c) => c.change_kind === activeTab);
   }, [report, activeTab]);
 
+  const visibleChanges = useMemo(
+    () => filteredChanges.slice(0, visibleLimit),
+    [filteredChanges, visibleLimit],
+  );
+
   if (!open) return null;
 
   const totalProposed =
@@ -113,9 +118,9 @@ export function ClassificationAuditModal() {
   const selectedMergeCount = selectedMergeKeys.size;
   const totalSelected = selectedChangeCount + selectedMergeCount;
 
-  const allFilteredSelected =
-    filteredChanges.length > 0 &&
-    filteredChanges.every((c) => selectedIds.has(c.note_id));
+  const allVisibleSelected =
+    visibleChanges.length > 0 &&
+    visibleChanges.every((c) => selectedIds.has(c.note_id));
 
   const toggleNote = (noteId: string) => {
     setSelectedIds((prev) => {
@@ -126,13 +131,13 @@ export function ClassificationAuditModal() {
     });
   };
 
-  const toggleAllFiltered = () => {
+  const toggleAllVisible = () => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (allFilteredSelected) {
-        for (const c of filteredChanges) next.delete(c.note_id);
+      if (allVisibleSelected) {
+        for (const c of visibleChanges) next.delete(c.note_id);
       } else {
-        for (const c of filteredChanges) next.add(c.note_id);
+        for (const c of visibleChanges) next.add(c.note_id);
       }
       return next;
     });
@@ -297,56 +302,54 @@ export function ClassificationAuditModal() {
                 </div>
               )}
 
-              {/* 顶部 4 格统计账单 */}
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                <StatCard
-                  label={t("audit.statKept")}
-                  value={report.summary.kept_count + report.summary.locked_count}
-                  hint={
-                    report.summary.locked_count > 0
-                      ? t("audit.statLockedHint", {
-                          count: report.summary.locked_count,
-                        })
-                      : t("audit.statKeptHint")
-                  }
-                  tone="green"
-                />
-                <StatCard
-                  label={t("audit.statFix")}
-                  value={
-                    report.summary.fix_misplaced_count +
-                    report.summary.remove_noise_count
-                  }
-                  hint={t("audit.statFixHint")}
-                  tone="amber"
-                />
-                <StatCard
-                  label={t("audit.statAssign")}
-                  value={report.summary.assign_uncategorized_count}
-                  hint={t("audit.statAssignHint")}
-                  tone="accent"
-                />
-                <StatCard
-                  label={t("audit.statMerge")}
-                  value={report.summary.merge_streams_count}
-                  hint={t("audit.statMergeHint")}
-                  tone="neutral"
-                />
-              </div>
-
-              {/* 引擎模式徽章 */}
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--mote-border)] bg-[var(--mote-paper)]/70 px-3 py-2 text-[11.5px] text-[var(--mote-text-secondary)]">
-                <span className="inline-flex items-center gap-1.5">
-                  <Sparkles className="h-3.5 w-3.5 text-[var(--mote-accent)]" />
-                  <span>
-                    {report.summary.used_llm
-                      ? t("audit.engineWithLlm")
-                      : t("audit.engineLocalOnly")}
+              {/* 顶部极简单行统计摘要 */}
+              <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 rounded-xl border border-[var(--mote-border)] bg-[var(--mote-paper)]/75 px-3.5 py-2 text-[11.5px]">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                    <span>{t("audit.statKept")}</span>
+                    <strong className="font-semibold tabular-nums">
+                      {report.summary.kept_count + report.summary.locked_count}
+                    </strong>
                   </span>
-                </span>
-                <span className="tabular-nums text-[var(--mote-text-muted)]">
-                  {t("audit.scannedTotal", { total: report.summary.total_notes })}
-                </span>
+                  <span className="text-[var(--mote-border-strong)]">·</span>
+                  <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400">
+                    <span>{t("audit.statFix")}</span>
+                    <strong className="font-semibold tabular-nums">
+                      {report.summary.fix_misplaced_count +
+                        report.summary.remove_noise_count}
+                    </strong>
+                  </span>
+                  <span className="text-[var(--mote-border-strong)]">·</span>
+                  <span className="inline-flex items-center gap-1 text-[var(--mote-accent)]">
+                    <span>{t("audit.statAssign")}</span>
+                    <strong className="font-semibold tabular-nums">
+                      {report.summary.assign_uncategorized_count}
+                    </strong>
+                  </span>
+                  <span className="text-[var(--mote-border-strong)]">·</span>
+                  <span className="inline-flex items-center gap-1 text-[var(--mote-text-secondary)]">
+                    <span>{t("audit.statMerge")}</span>
+                    <strong className="font-semibold tabular-nums text-[var(--mote-text)]">
+                      {report.summary.merge_streams_count}
+                    </strong>
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 text-[11px] text-[var(--mote-text-muted)]">
+                  <span
+                    title={
+                      report.summary.used_llm
+                        ? t("audit.engineWithLlm")
+                        : t("audit.engineLocalOnly")
+                    }
+                    className="inline-flex items-center gap-1"
+                  >
+                    <Sparkles className="h-3 w-3 text-[var(--mote-accent)]" />
+                    <span className="tabular-nums">
+                      {t("audit.scannedTotal", { total: report.summary.total_notes })}
+                    </span>
+                  </span>
+                </div>
               </div>
 
               {totalProposed === 0 ? (
@@ -473,17 +476,22 @@ export function ClassificationAuditModal() {
 
                         <button
                           type="button"
-                          onClick={toggleAllFiltered}
+                          onClick={toggleAllVisible}
                           className="rounded-md px-2 py-1 text-[11.5px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
                         >
-                          {allFilteredSelected
+                          {allVisibleSelected
                             ? t("audit.deselectAll")
                             : t("audit.selectAll")}
+                          <span className="ml-1 tabular-nums text-[var(--mote-text-muted)]">
+                            {filteredChanges.length > visibleChanges.length
+                              ? `(${visibleChanges.length}/${filteredChanges.length})`
+                              : `(${visibleChanges.length})`}
+                          </span>
                         </button>
                       </div>
 
                       <div className="space-y-2">
-                        {filteredChanges.slice(0, visibleLimit).map((item) => {
+                        {visibleChanges.map((item) => {
                           const checked = selectedIds.has(item.note_id);
                           const badge = kindMeta(item.change_kind);
                           return (
@@ -669,39 +677,6 @@ export function ClassificationAuditModal() {
             )}
           </div>
         </div>
-      </div>
-    </div>
-  );
-}
-
-function StatCard({
-  label,
-  value,
-  hint,
-  tone,
-}: {
-  label: string;
-  value: number;
-  hint: string;
-  tone: "green" | "amber" | "accent" | "neutral";
-}) {
-  const toneCls =
-    tone === "green"
-      ? "border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-600 dark:text-emerald-400"
-      : tone === "amber"
-        ? "border-amber-500/25 bg-amber-500/[0.06] text-amber-600 dark:text-amber-400"
-        : tone === "accent"
-          ? "border-[var(--mote-accent)]/25 bg-[var(--mote-accent-soft)]/55 text-[var(--mote-accent)]"
-          : "border-[var(--mote-border)] bg-[var(--mote-paper)]/60 text-[var(--mote-text)]";
-
-  return (
-    <div className={`rounded-xl border px-3 py-2.5 ${toneCls}`}>
-      <div className="text-[11px] font-medium opacity-85">{label}</div>
-      <div className="mt-0.5 text-[20px] font-semibold leading-tight tabular-nums">
-        {value}
-      </div>
-      <div className="mt-0.5 truncate text-[10.5px] text-[var(--mote-text-muted)]">
-        {hint}
       </div>
     </div>
   );

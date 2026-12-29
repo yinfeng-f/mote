@@ -23,11 +23,15 @@ use mote_core::model::{RecordingMeta, TranscriptSegment};
 use mote_core::organize::{analyze_body, infer_note_kind, load_taxonomy_store};
 use mote_core::storage::write_atomic;
 use mote_core::styles::{self, SaveWritingStyleInput, WritingStyleItem};
+use mote_core::docx_template::DocxTemplateLayout;
 use mote_core::templates::{
-    self, apply_summary_to_body, generate_meeting_summary_streaming_with_options,
-    DocumentGenerationOptions, MeetingTemplate, SaveTemplateInput, SummaryApplyMode,
+    self, apply_summary_to_body, extract_summary_block_only,
+    generate_meeting_summary_streaming_with_options, DocumentGenerationOptions, MeetingTemplate,
+    RefineTemplateResult, SaveTemplateInput, SummaryApplyMode,
 };
-use mote_core::vault::{finalize_ask_plan, retrieve_ask_plan, AskNotesExecutionOptions};
+use mote_core::vault::{
+    finalize_ask_plan, finalize_ask_plan_streaming, retrieve_ask_plan, AskNotesExecutionOptions,
+};
 use mote_core::{
     detect_system_hardware, parse_natural_query as parse_natural_query_core, ApplyAuditNoteChange,
     ApplyAuditResult, AskNotesResponse, ClassificationAuditReport, ClassificationRules,
@@ -48,16 +52,18 @@ use crate::audio::{
     self, ActiveRecordingState, AudioPermissionStatus, LocalAsrHook, MeetingSummaryDeltaEvent,
     StartRecordingParams,
 };
-use crate::ecosystem::{self, EcosystemStatus, InstallSkillResult};
+use crate::ecosystem::{self, EcosystemStatus, InstallCliResult, InstallSkillResult};
 use crate::shortcuts;
 use crate::state::{
     decide_rerank_execution_policy, emit_vault_changed, maybe_unload_embedder_for_local_asr_with,
     open_vault_bundle, resolve_degraded_reranker, AppState, RerankExecutionMode,
     SharedVaultHandles, VaultRuntime,
 };
+use crate::tray;
 use crate::updater::{self, AppInfoDto, UpdateStateDto};
 
 const SUMMARY_DELTA_THROTTLE: StdDuration = StdDuration::from_millis(40);
+const ASK_DELTA_THROTTLE: StdDuration = StdDuration::from_millis(40);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AppStateDto {
@@ -525,6 +531,8 @@ pub async fn split_note(
     first_body: String,
     second_body: String,
 ) -> Result<(Note, Note), String> {
+    // 拆分会改写原笔记并拆出新笔记，严格禁止操作正在录音的卡片
+    ensure_not_recording_note(&state, &id)?;
     let history = state.history.clone();
     let (pair, needs_async_embed) = run_with_runtime(&state, move |rt| {
         let prev = rt.vault.get_note(&id).ok();
@@ -769,6 +777,35 @@ pub struct ExportDocxResult {
     pub saved: bool,
     pub path: Option<String>,
     pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_warning: Option<String>,
+}
+
+/// 在导出 `.docx` 前按 `export_scope`（`"generated"` / `"notes"` / `"all"`）严格裁剪正文，
+/// 防止仅传 `note_id` 时将私下备忘手记泄露到对外交付的 Word 文档中。
+fn clip_body_for_export_scope(
+    body: &str,
+    scope_norm: &str,
+    strict_generated_from_note: bool,
+) -> String {
+    match scope_norm {
+        "generated" => {
+            if let Some(summary_only) = extract_summary_block_only(body) {
+                summary_only
+            } else if strict_generated_from_note {
+                // 后端按 note_id 读取纯手记笔记且无生成区块标记/无生成记录时，严禁将私下备忘原文当作 AI 文档导出
+                String::new()
+            } else {
+                // 兼容前端已提前裁剪正文，或用户以 ReplaceBody 覆盖生成（不含 summary marker）的场景
+                body.replace(mote_core::SUMMARY_START_MARKER, "")
+                    .replace(mote_core::SUMMARY_END_MARKER, "")
+                    .trim()
+                    .to_string()
+            }
+        }
+        "notes" => templates::extract_user_notes_without_summary(body),
+        _ => body.to_string(),
+    }
 }
 
 fn ensure_docx_extension(mut path: PathBuf) -> PathBuf {
@@ -783,6 +820,54 @@ fn ensure_docx_extension(mut path: PathBuf) -> PathBuf {
         path = PathBuf::from(os);
     }
     path
+}
+
+/// 在写盘瞬间以 `O_CREAT | O_EXCL`（`create_new(true)`）原子占位并写入不重名 `.docx`，
+/// 彻底消除并发导出 TOCTOU 竞态与悬空符号链接覆写风险。
+fn write_unique_docx_in_dir(dir: &Path, default_filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let initial = ensure_docx_extension(dir.join(default_filename));
+    let file_name = initial
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mote-export.docx")
+        .to_string();
+    let stem = if file_name.len() >= 5 && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".docx") {
+        file_name[..file_name.len() - 5].to_string()
+    } else {
+        file_name.clone()
+    };
+
+    for idx in 0..=10_000usize {
+        let candidate = if idx == 0 {
+            initial.clone()
+        } else {
+            dir.join(format!("{} ({}).docx", stem, idx))
+        };
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("写入 Word 文档失败: {}", err));
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("创建 Word 导出文件失败: {}", err)),
+        }
+    }
+
+    let fallback = dir.join(format!("{}-{}.docx", stem, Local::now().timestamp_millis()));
+    mote_core::storage::write_atomic(&fallback, bytes)
+        .map_err(|e| format!("写入 Word 文档失败: {}", e))?;
+    Ok(fallback)
 }
 
 #[cfg(target_os = "macos")]
@@ -994,6 +1079,8 @@ fn sync_hotwords_into_app_state(app: &AppHandle, terms: &[String]) -> bool {
 }
 
 /// 将指定笔记（或前端传入的最新草稿内容）导出为排版规范的 Word 文档（`.docx`）
+/// 默认直接保存至系统「下载」目录（自动避重名），仅当 `save_as == Some(true)` 时弹出系统另存为对话框。
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn export_note_to_docx(
     app: AppHandle,
@@ -1004,6 +1091,7 @@ pub async fn export_note_to_docx(
     reveal_in_finder: Option<bool>,
     export_scope: Option<String>,
     template_id: Option<String>,
+    save_as: Option<bool>,
 ) -> Result<ExportDocxResult, String> {
     let note_id_clean = note_id
         .as_deref()
@@ -1012,8 +1100,9 @@ pub async fn export_note_to_docx(
         .map(ToOwned::to_owned);
     let (vault_path_for_learn, config_for_learn) = state.snapshot_vault_and_config()?;
 
-    let (resolved_title, resolved_body) = match (title, body) {
-        (Some(t), Some(b)) => (t, b),
+    let body_was_provided = body.is_some();
+    let (resolved_title, resolved_body, note_has_generated_record) = match (title, body) {
+        (Some(t), Some(b)) => (t, b, true),
         (opt_t, opt_b) => {
             let id = note_id_clean
                 .clone()
@@ -1024,56 +1113,91 @@ pub async fn export_note_to_docx(
             })
             .await
             .map_err(|e| format!("读取待导出笔记异常: {}", e))??;
+            let has_gen_rec = note
+                .meta
+                .recordings
+                .iter()
+                .any(|r| r.template_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
             (
                 opt_t.unwrap_or(note.meta.title),
                 opt_b.unwrap_or(note.body),
+                has_gen_rec,
             )
         }
     };
 
-    if resolved_title.trim().is_empty() && resolved_body.trim().is_empty() {
-        return Err("当前笔记内容为空，无法导出 Word 文档".to_string());
-    }
-
-    let default_filename = mote_core::sanitize_docx_filename(&resolved_title);
-
-    // 1. 弹出系统原生保存对话框（macOS 基于 panel.begin 异步回调，彻底不阻塞主线程 RunLoop 与 tokio blocking 池）
-    let target_path_opt: Option<PathBuf> = {
-        #[cfg(target_os = "macos")]
-        {
-            mac_dialog::show_save_docx_panel(&default_filename, "导出为 Word 文档", "导出")
-                .await?
-                .map(PathBuf::from)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = &app;
-            let base_dir = dirs::desktop_dir()
-                .or_else(dirs::download_dir)
-                .or_else(dirs::home_dir)
-                .unwrap_or_else(|| PathBuf::from("."));
-            Some(base_dir.join(&default_filename))
-        }
-    };
-
-    let Some(target_path) = target_path_opt else {
-        return Ok(ExportDocxResult {
-            saved: false,
-            path: None,
-            file_name: None,
-        });
-    };
-
-    // 确保扩展名为 .docx（追加而非 set_extension，避免截断 `v1.2 纪要` 等含小数点文件名）
-    let target_path = ensure_docx_extension(target_path);
-
-    let should_reveal = reveal_in_finder.unwrap_or(true);
-    let path_for_write = target_path.clone();
-    let body_for_learn = resolved_body.clone();
     let scope_norm = export_scope
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_else(|| "all".to_string());
+    let raw_body_has_summary_marker = resolved_body.contains(mote_core::SUMMARY_START_MARKER);
+    let strict_generated_from_note = !body_was_provided && !note_has_generated_record;
+    let scoped_body =
+        clip_body_for_export_scope(&resolved_body, &scope_norm, strict_generated_from_note);
+
+    if matches!(scope_norm.as_str(), "generated" | "notes") && scoped_body.trim().is_empty() {
+        return Err(match scope_norm.as_str() {
+            "notes" => "当前笔记没有可导出的手记内容".to_string(),
+            _ => "当前笔记尚未生成可导出的 AI 文档内容".to_string(),
+        });
+    }
+    if resolved_title.trim().is_empty() && scoped_body.trim().is_empty() {
+        return Err("当前笔记内容为空，无法导出 Word 文档".to_string());
+    }
+
+    let default_filename = mote_core::sanitize_docx_filename(&resolved_title);
+    let use_save_as_panel = save_as == Some(true);
+
+    enum ExportDestination {
+        ExplicitPath(PathBuf),
+        UniqueInDir { dir: PathBuf, default_filename: String },
+    }
+
+    // 1. 默认直落系统「下载」目录（写盘时原子避重名）；仅当 save_as == Some(true) 时弹出系统另存为对话框
+    let dest_opt: Option<ExportDestination> = if use_save_as_panel {
+        #[cfg(target_os = "macos")]
+        {
+            mac_dialog::show_save_docx_panel(&default_filename, "导出为 Word 文档", "导出")
+                .await?
+                .map(|p| ExportDestination::ExplicitPath(ensure_docx_extension(PathBuf::from(p))))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &app;
+            let base_dir = dirs::download_dir()
+                .or_else(dirs::desktop_dir)
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let _ = fs::create_dir_all(&base_dir);
+            Some(ExportDestination::UniqueInDir {
+                dir: base_dir,
+                default_filename: default_filename.clone(),
+            })
+        }
+    } else {
+        let downloads_dir = dirs::download_dir()
+            .or_else(dirs::desktop_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        fs::create_dir_all(&downloads_dir)
+            .map_err(|e| format!("创建下载目录失败 ({}): {}", downloads_dir.display(), e))?;
+        Some(ExportDestination::UniqueInDir {
+            dir: downloads_dir,
+            default_filename: default_filename.clone(),
+        })
+    };
+
+    let Some(export_dest) = dest_opt else {
+        return Ok(ExportDocxResult {
+            saved: false,
+            path: None,
+            file_name: None,
+            fallback_warning: None,
+        });
+    };
+
+    let should_reveal = reveal_in_finder.unwrap_or(true);
+    let body_for_learn = scoped_body.clone();
     let vault_for_chrome = vault_path_for_learn.clone();
     let note_id_for_chrome = note_id_clean.clone();
     let explicit_tpl_id = template_id
@@ -1085,12 +1209,14 @@ pub async fn export_note_to_docx(
     let include_template_chrome = scope_norm != "notes" || explicit_tpl_id.is_some();
 
     // 2. 渲染 .docx 字节并原子写盘：
-    //    - 若关联模板保存了原版 Word 表格样式母版（.mote/templates/<id>.docx），优先执行 100% 保真回填；
-    //    - 否则按标准商务排版渲染，并自动写入模板配置的原生页眉/页脚。
-    tauri::async_runtime::spawn_blocking(move || {
+    //    - 若关联模板保存了原版 Word 表格样式母版（.mote/templates/<id>.docx），优先执行 100% 保真回填，
+    //      并透传模板设置的 header_text / footer_text 覆盖；
+    //    - 若母版加载或回填失败，透明回退标准商务排版并向前端返回 `fallback_warning`。
+    let (target_path, fallback_warning) = tauri::async_runtime::spawn_blocking(move || {
         let mut header_text: Option<String> = None;
         let mut footer_text: Option<String> = None;
         let mut resolved_tpl_id: Option<String> = explicit_tpl_id;
+        let mut fallback_warning: Option<String> = None;
 
         if include_template_chrome && resolved_tpl_id.is_none() {
             if let Some(ref nid) = note_id_for_chrome {
@@ -1108,30 +1234,50 @@ pub async fn export_note_to_docx(
         let mut master_filled_bytes: Option<Vec<u8>> = None;
         if include_template_chrome {
             if let Some(ref tpl_id) = resolved_tpl_id {
-                if let Ok(Some((master_bytes, layout))) =
-                    templates::load_template_docx_master(&vault_for_chrome, tpl_id)
-                {
-                    match mote_core::fill_docx_template_from_markdown(
-                        &master_bytes,
-                        &layout,
-                        &resolved_title,
-                        &resolved_body,
-                    ) {
-                        Ok(filled) => {
-                            master_filled_bytes = Some(filled);
-                        }
-                        Err(e) => {
-                            eprintln!(
-                                "[mote][docx] 原版 Word 母版回填失败，自动回退标准排版导出: {}",
-                                e
-                            );
+                let mut tpl_expects_master = false;
+                if let Ok(tpl) = templates::get_template(&vault_for_chrome, tpl_id) {
+                    header_text = tpl.header_text;
+                    footer_text = tpl.footer_text;
+                    tpl_expects_master = tpl.has_docx_template;
+                }
+
+                match templates::load_template_docx_master(&vault_for_chrome, tpl_id) {
+                    Ok(Some((master_bytes, layout))) => {
+                        match mote_core::docx_template::fill_docx_template_from_markdown_with_chrome(
+                            &master_bytes,
+                            &layout,
+                            &resolved_title,
+                            &scoped_body,
+                            header_text.as_deref(),
+                            footer_text.as_deref(),
+                        ) {
+                            Ok(filled) => {
+                                master_filled_bytes = Some(filled);
+                            }
+                            Err(e) => {
+                                let warn_msg = format!(
+                                    "原版 Word 样式母版回填失败（{}），已自动回退为标准 Word 排版导出。",
+                                    e
+                                );
+                                eprintln!("[mote][docx] {}", warn_msg);
+                                fallback_warning = Some(warn_msg);
+                            }
                         }
                     }
-                }
-                if master_filled_bytes.is_none() {
-                    if let Ok(tpl) = templates::get_template(&vault_for_chrome, tpl_id) {
-                        header_text = tpl.header_text;
-                        footer_text = tpl.footer_text;
+                    Ok(None) => {
+                        if tpl_expects_master {
+                            let warn_msg = "未找到该模板关联的原版 Word 母版文件，已自动回退为标准 Word 排版导出。".to_string();
+                            eprintln!("[mote][docx] {}", warn_msg);
+                            fallback_warning = Some(warn_msg);
+                        }
+                    }
+                    Err(e) => {
+                        let warn_msg = format!(
+                            "读取原版 Word 样式母版失败（{}），已自动回退为标准 Word 排版导出。",
+                            e
+                        );
+                        eprintln!("[mote][docx] {}", warn_msg);
+                        fallback_warning = Some(warn_msg);
                     }
                 }
             }
@@ -1140,30 +1286,39 @@ pub async fn export_note_to_docx(
         let bytes = master_filled_bytes.unwrap_or_else(|| {
             mote_core::render_markdown_to_docx_with_chrome(
                 &resolved_title,
-                &resolved_body,
+                &scoped_body,
                 header_text.as_deref(),
                 footer_text.as_deref(),
             )
         });
-        mote_core::storage::write_atomic(&path_for_write, &bytes)
-            .map_err(|e| format!("写入 Word 文档失败: {}", e))?;
+        let written_path = match export_dest {
+            ExportDestination::ExplicitPath(p) => {
+                mote_core::storage::write_atomic(&p, &bytes)
+                    .map_err(|e| format!("写入 Word 文档失败: {}", e))?;
+                p
+            }
+            ExportDestination::UniqueInDir {
+                dir,
+                default_filename,
+            } => write_unique_docx_in_dir(&dir, &default_filename, &bytes)?,
+        };
 
         if should_reveal {
             #[cfg(target_os = "macos")]
             {
                 let _ = std::process::Command::new("/usr/bin/open")
                     .arg("-R")
-                    .arg(&path_for_write)
+                    .arg(&written_path)
                     .status();
             }
             #[cfg(target_os = "windows")]
             {
                 let _ = std::process::Command::new("explorer")
-                    .arg(format!("/select,{}", path_for_write.display()))
+                    .arg(format!("/select,{}", written_path.display()))
                     .status();
             }
         }
-        Ok::<(), String>(())
+        Ok::<(PathBuf, Option<String>), String>((written_path, fallback_warning))
     })
     .await
     .map_err(|e| format!("导出 Word 文档任务异常: {}", e))??;
@@ -1173,7 +1328,7 @@ pub async fn export_note_to_docx(
     let should_trigger_learning = match scope_norm.as_str() {
         "notes" => false,
         "generated" => true,
-        _ => body_for_learn.contains(mote_core::SUMMARY_START_MARKER),
+        _ => raw_body_has_summary_marker,
     };
 
     if should_trigger_learning {
@@ -1234,6 +1389,7 @@ pub async fn export_note_to_docx(
         saved: true,
         path: Some(target_path.to_string_lossy().to_string()),
         file_name,
+        fallback_warning,
     })
 }
 
@@ -1616,15 +1772,18 @@ pub async fn parse_natural_query(
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AskNotesStageEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     pub stage: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
-fn emit_ask_stage(app: &AppHandle, stage: &str, detail: Option<String>) {
+fn emit_ask_stage(app: &AppHandle, request_id: &str, stage: &str, detail: Option<String>) {
     let _ = app.emit(
         "ask-notes-stage",
         &AskNotesStageEvent {
+            request_id: (!request_id.is_empty()).then(|| request_id.to_string()),
             stage: stage.to_string(),
             detail,
         },
@@ -1661,7 +1820,7 @@ impl Drop for RerankerUnloadGuard {
 }
 
 /// 统一「问笔记」命令：两段式脱离 ReadPool 连接 + 三模型端侧内存协调（ASR > Reranker/Embedding）
-/// + `"ask-notes-stage"` 实时阶段事件推送。
+/// + `"ask-notes-stage"` 实时阶段事件 + `"ask-notes-delta"` ~40ms 节流流式推流（<1s TTFT）。
 #[tauri::command]
 pub async fn ask_notes(
     app: AppHandle,
@@ -1669,6 +1828,7 @@ pub async fn ask_notes(
     question: String,
     limit: Option<usize>,
     topics: Option<Vec<String>>,
+    request_id: Option<String>,
 ) -> Result<AskNotesResponse, String> {
     let (vault_path, config, embedder, reranker, read_pool) = state.snapshot_ask_context()?;
     let is_recording = state.is_recording_active();
@@ -1683,10 +1843,24 @@ pub async fn ask_notes(
         .into_iter()
         .map(|raw| raw.trim().trim_start_matches('#').trim().to_string())
         .find(|s| !s.is_empty());
+    let req_id = request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_default();
 
     tauri::async_runtime::spawn_blocking(move || {
         let trimmed_q = question.trim();
         if trimmed_q.is_empty() {
+            let _ = app.emit(
+                "ask-notes-delta",
+                serde_json::json!({
+                    "request_id": req_id,
+                    "delta": "",
+                    "done": true
+                }),
+            );
             return Ok(AskNotesResponse {
                 answer: "请输入你想向笔记库提出的问题。".to_string(),
                 used_llm: false,
@@ -1727,13 +1901,13 @@ pub async fn ask_notes(
         };
 
         // 2. 第一阶段：在 ReadPool 连接内执行问句净化与宽召回，完成后立刻归还只读连接
-        emit_ask_stage(&app, "retrieving", None);
+        emit_ask_stage(&app, &req_id, "retrieving", None);
         let plan = read_pool.with_conn(|db| {
             retrieve_ask_plan(db, trimmed_q, &exec_options, embedder.as_ref()).map_err(map_err)
         })?;
 
         if plan.candidates.is_empty() {
-            return finalize_ask_plan(
+            let resp = finalize_ask_plan(
                 plan,
                 &exec_options,
                 reranker.as_ref(),
@@ -1741,7 +1915,16 @@ pub async fn ask_notes(
                 |_| None,
                 |_| {},
             )
-            .map_err(map_err);
+            .map_err(map_err)?;
+            let _ = app.emit(
+                "ask-notes-delta",
+                serde_json::json!({
+                    "request_id": req_id,
+                    "delta": "",
+                    "done": true
+                }),
+            );
+            return Ok(resp);
         }
 
         // 3. 阶段接力：录音期内存偏紧时，先释放 Embedder 再加载本地 ONNX Reranker
@@ -1791,7 +1974,13 @@ pub async fn ask_notes(
         };
 
         let app_for_stage = app.clone();
-        let response = finalize_ask_plan(
+        let req_id_for_stage = req_id.clone();
+        let app_for_delta = app.clone();
+        let req_id_for_delta = req_id.clone();
+        let mut delta_buf = String::new();
+        let mut last_emit: Option<Instant> = None;
+
+        let response = finalize_ask_plan_streaming(
             plan,
             &exec_options,
             effective_reranker.as_ref(),
@@ -1802,10 +1991,48 @@ pub async fn ask_notes(
                     // 重排已结束，进入 LLM 生成前立刻卸载录音期本地 Reranker
                     unload_guard.unload_now();
                 }
-                emit_ask_stage(&app_for_stage, stage, None);
+                emit_ask_stage(&app_for_stage, &req_id_for_stage, stage, None);
+            },
+            |delta| {
+                if delta.is_empty() {
+                    return;
+                }
+                delta_buf.push_str(delta);
+                if last_emit.is_none_or(|t| t.elapsed() >= ASK_DELTA_THROTTLE) {
+                    let chunk = std::mem::take(&mut delta_buf);
+                    let _ = app_for_delta.emit(
+                        "ask-notes-delta",
+                        serde_json::json!({
+                            "request_id": req_id_for_delta,
+                            "delta": chunk,
+                            "done": false
+                        }),
+                    );
+                    last_emit = Some(Instant::now());
+                }
             },
         )
         .map_err(map_err)?;
+
+        // 冲刷最后残余增量缓冲并发送流式结束信号
+        if !delta_buf.is_empty() {
+            let _ = app.emit(
+                "ask-notes-delta",
+                serde_json::json!({
+                    "request_id": req_id,
+                    "delta": delta_buf,
+                    "done": false
+                }),
+            );
+        }
+        let _ = app.emit(
+            "ask-notes-delta",
+            serde_json::json!({
+                "request_id": req_id,
+                "delta": "",
+                "done": true
+            }),
+        );
 
         unload_guard.unload_now();
         Ok(response)
@@ -2065,7 +2292,7 @@ pub async fn mark_stream_source(
 
 fn ensure_not_recording_note(state: &State<'_, AppState>, note_id: &str) -> Result<(), String> {
     if state.recording.is_note_busy(note_id)? {
-        return Err("该卡片正在录制或保存录音中，请等待结束后再删除".to_string());
+        return Err("该卡片正在录制或保存录音中，请等待结束后再操作".to_string());
     }
     Ok(())
 }
@@ -2076,7 +2303,7 @@ fn ensure_not_recording_notes(
 ) -> Result<(), String> {
     for id in note_ids {
         if state.recording.is_note_busy(id)? {
-            return Err("所选卡片正在录制或保存录音中，请等待结束后再删除".to_string());
+            return Err("所选卡片正在录制或保存录音中，请等待结束后再操作".to_string());
         }
     }
     Ok(())
@@ -2415,6 +2642,11 @@ pub async fn save_config(
 
     let (old_vault_path, old_config) = state.snapshot_vault_and_config()?;
     let path_changed = normalized_vault != old_vault_path;
+    if path_changed && state.recording.is_busy() {
+        return Err(
+            "当前正在录制或保存会议录音，请等待录音结束后再切换笔记库目录".to_string(),
+        );
+    }
     let active_topic_days_changed = config.active_topic_days != old_config.active_topic_days;
     let (embedding_client_changed, embedding_reindex_needed) =
         classify_embedding_config_change(&old_config, &config);
@@ -3060,6 +3292,21 @@ pub async fn install_skill(target: Option<String>) -> Result<InstallSkillResult,
         .map_err(|e| format!("安装 Skill 任务异常: {}", e))?
 }
 
+/// 一键安装 `mote` CLI（优先软链到 `/usr/local/bin/mote`，权限不足时回退 `~/.local/bin/mote`）
+#[tauri::command]
+pub async fn install_cli_command() -> Result<InstallCliResult, String> {
+    tauri::async_runtime::spawn_blocking(ecosystem::install_cli_command)
+        .await
+        .map_err(|e| format!("安装 CLI 任务异常: {}", e))
+}
+
+/// 同步系统托盘菜单与 tooltip 语言（支持 `"zh"` / `"en"` / `"system"`）
+#[tauri::command]
+pub fn set_tray_language(app: AppHandle, language: String) -> Result<(), String> {
+    tray::set_tray_language(&app, &language);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn test_embedding_connection(
     base_url: String,
@@ -3115,6 +3362,18 @@ pub async fn fetch_llm_models(
 #[tauri::command]
 pub fn hide_quick_capture(app: AppHandle) -> Result<(), String> {
     shortcuts::hide_quick_capture(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn show_quick_capture(app: AppHandle) -> Result<(), String> {
+    shortcuts::show_quick_capture(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_quick_capture_blur_locked(locked: bool) -> Result<(), String> {
+    shortcuts::set_quick_capture_blur_locked(locked);
     Ok(())
 }
 
@@ -4102,6 +4361,68 @@ pub async fn distill_template_from_sample(
 }
 
 #[tauri::command]
+pub async fn refine_meeting_template(
+    state: State<'_, AppState>,
+    name: String,
+    category: String,
+    instruction: String,
+    output_structure: String,
+    system_prompt: String,
+    docx_layout: Option<DocxTemplateLayout>,
+) -> Result<RefineTemplateResult, String> {
+    let (_vault_path, config) = state.snapshot_vault_and_config()?;
+    let client = LlmClient::from_config(&config).ok_or_else(|| {
+        "尚未配置 LLM API，请前往「设置 → 归类与 AI」配置 Base URL 与模型后再使用 AI 微调模板"
+            .to_string()
+    })?;
+    tauri::async_runtime::spawn_blocking(move || {
+        templates::refine_template_with_instruction(
+            &client,
+            &name,
+            &category,
+            &instruction,
+            &output_structure,
+            &system_prompt,
+            docx_layout.as_ref(),
+        )
+        .map_err(map_err)
+    })
+    .await
+    .map_err(|e| format!("AI 微调模板任务异常: {}", e))?
+}
+
+struct SummaryCancelGuard {
+    map: Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
+    key: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for SummaryCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.map.lock() {
+            if let Some(current) = map.get(&self.key) {
+                if Arc::ptr_eq(current, &self.flag) {
+                    map.remove(&self.key);
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_meeting_summary(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<bool, String> {
+    let trimmed = request_id.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    Ok(state.cancel_summary(trimmed))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
 pub async fn generate_meeting_summary(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -4111,6 +4432,7 @@ pub async fn generate_meeting_summary(
     apply_mode: Option<String>,
     writing_style: Option<String>,
     include_user_notes: Option<bool>,
+    request_id: Option<String>,
 ) -> Result<Note, String> {
     let (vault_path, config) = state.snapshot_vault_and_config()?;
     if !config.has_llm_config() {
@@ -4119,6 +4441,21 @@ pub async fn generate_meeting_summary(
                 .to_string(),
         );
     }
+
+    let req_id_opt = request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let cancel_key = req_id_opt
+        .clone()
+        .unwrap_or_else(|| format!("summary-{}-{}", note_id, Local::now().timestamp_millis()));
+    let cancel_flag = state.register_summary_cancel(cancel_key.clone());
+    let _cancel_guard = SummaryCancelGuard {
+        map: Arc::clone(&state.summary_cancels),
+        key: cancel_key,
+        flag: Arc::clone(&cancel_flag),
+    };
 
     let explicit_style = writing_style
         .as_deref()
@@ -4182,16 +4519,21 @@ pub async fn generate_meeting_summary(
 
     // 2. 在后台线程执行 SSE 流式 LLM 生成，并按 40ms 合批节流推送 `meeting-summary-delta`
     let app_ev = app.clone();
+    let ev_req_id = req_id_opt.clone();
     let ev_note_id = note_id.clone();
     let ev_rec_id = resolved_recording_id.clone();
     let ev_tpl_id = template.id.clone();
     let tpl_for_gen = template.clone();
     let style_for_gen = resolved_style_item.clone();
+    let cancel_for_gen = Arc::clone(&cancel_flag);
 
     let summary_md = tauri::async_runtime::spawn_blocking(move || {
+        if cancel_for_gen.load(Ordering::Acquire) {
+            return Err("已取消文档生成".to_string());
+        }
         let client = LlmClient::new(base_url, api_key, model);
         let mut delta_buf = String::new();
-        let mut last_emit = Instant::now() - SUMMARY_DELTA_THROTTLE;
+        let mut last_emit: Option<Instant> = None;
 
         let gen_opts = DocumentGenerationOptions {
             meeting_date: Some(meeting_date.as_str()),
@@ -4208,15 +4550,16 @@ pub async fn generate_meeting_summary(
             &raw_transcript,
             &gen_opts,
             &mut |delta| {
-                if delta.is_empty() {
+                if delta.is_empty() || cancel_for_gen.load(Ordering::Acquire) {
                     return;
                 }
                 delta_buf.push_str(delta);
-                if last_emit.elapsed() >= SUMMARY_DELTA_THROTTLE {
+                if last_emit.is_none_or(|t| t.elapsed() >= SUMMARY_DELTA_THROTTLE) {
                     let chunk = std::mem::take(&mut delta_buf);
                     let _ = app_ev.emit(
                         "meeting-summary-delta",
                         MeetingSummaryDeltaEvent {
+                            request_id: ev_req_id.clone(),
                             note_id: ev_note_id.clone(),
                             recording_id: ev_rec_id.clone(),
                             template_id: ev_tpl_id.clone(),
@@ -4224,17 +4567,22 @@ pub async fn generate_meeting_summary(
                             done: false,
                         },
                     );
-                    last_emit = Instant::now();
+                    last_emit = Some(Instant::now());
                 }
             },
         )
         .map_err(map_err);
+
+        if cancel_for_gen.load(Ordering::Acquire) {
+            return Err("已取消文档生成".to_string());
+        }
 
         // 冲刷最后一块残余缓冲
         if !delta_buf.is_empty() {
             let _ = app_ev.emit(
                 "meeting-summary-delta",
                 MeetingSummaryDeltaEvent {
+                    request_id: ev_req_id.clone(),
                     note_id: ev_note_id.clone(),
                     recording_id: ev_rec_id.clone(),
                     template_id: ev_tpl_id.clone(),
@@ -4248,6 +4596,11 @@ pub async fn generate_meeting_summary(
     })
     .await
     .map_err(|e| format!("会议纪要流式生成任务异常: {}", e))??;
+
+    // 落盘前再次校验取消标志，防止已取消的旧任务覆盖磁盘与新生成文档
+    if cancel_flag.load(Ordering::Acquire) {
+        return Err("已取消文档生成".to_string());
+    }
 
     // 3. 重新读取最新笔记正文并无损合入生成文档区块（防止生成期间用户手写补充丢失），
     //    并在同一 runtime 锁内用当前 rt.vault_path 保序投递历史修订记录。
@@ -4320,6 +4673,7 @@ pub async fn generate_meeting_summary(
     let _ = app.emit(
         "meeting-summary-delta",
         MeetingSummaryDeltaEvent {
+            request_id: req_id_opt,
             note_id: note_id.clone(),
             recording_id: resolved_recording_id,
             template_id: template.id,
@@ -4986,6 +5340,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn write_unique_docx_in_dir_avoids_overwrite_and_dangling_symlink_collisions() {
+        let dir = std::env::temp_dir().join(format!("mote-docx-unique-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p0 = write_unique_docx_in_dir(&dir, "周会纪要.docx", b"first").unwrap();
+        assert_eq!(p0, dir.join("周会纪要.docx"));
+        assert_eq!(fs::read(&p0).unwrap(), b"first");
+
+        let p1 = write_unique_docx_in_dir(&dir, "周会纪要.docx", b"second").unwrap();
+        assert_eq!(p1, dir.join("周会纪要 (1).docx"));
+        assert_eq!(fs::read(&p1).unwrap(), b"second");
+
+        // 悬空符号链接也应视为已占用，避免覆写
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("周会纪要 (2).docx");
+            std::os::unix::fs::symlink("/nonexistent/target.docx", &dangling).unwrap();
+            let p2 = write_unique_docx_in_dir(&dir, "周会纪要", b"third").unwrap();
+            assert_eq!(p2, dir.join("周会纪要 (3).docx"));
+            assert_eq!(fs::read(&p2).unwrap(), b"third");
+        }
+        #[cfg(not(unix))]
+        {
+            let p2 = write_unique_docx_in_dir(&dir, "周会纪要", b"third").unwrap();
+            assert_eq!(p2, dir.join("周会纪要 (2).docx"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn mac_dialog_async_oneshot_delivers_value_without_blocking() {
@@ -5094,5 +5480,41 @@ mod tests {
 
         // 5. 无变化
         assert_eq!(classify_embedding_config_change(&old, &old), (false, false));
+    }
+
+    #[test]
+    fn clip_body_for_export_scope_prevents_private_notes_leak_on_generated_export() {
+        let full_note = format!(
+            "{}\n## 会议结论\n- 确认一期交付范围\n{}\n\n私下备忘：底价最多让利 15%，绝不发给客户",
+            mote_core::SUMMARY_START_MARKER,
+            mote_core::SUMMARY_END_MARKER
+        );
+
+        let gen_only = clip_body_for_export_scope(&full_note, "generated", true);
+        assert!(gen_only.contains("确认一期交付范围"));
+        assert!(!gen_only.contains("私下备忘"));
+        assert!(!gen_only.contains("15%"));
+
+        let notes_only = clip_body_for_export_scope(&full_note, "notes", true);
+        assert!(notes_only.contains("私下备忘"));
+        assert!(!notes_only.contains("确认一期交付范围"));
+
+        let all = clip_body_for_export_scope(&full_note, "all", true);
+        assert!(all.contains("确认一期交付范围"));
+        assert!(all.contains("私下备忘"));
+
+        // 后端按 note_id 读取纯手记（无 summary marker 且无生成记录）时，strict_generated_from_note=true 必须拦截返回空串
+        let pure_private_notes = "私下备忘：客户预算紧张，不要透露底价";
+        assert_eq!(
+            clip_body_for_export_scope(pure_private_notes, "generated", true),
+            ""
+        );
+
+        // 前端已提前裁剪好（无 marker）时，generated 模式应无损透传
+        let pre_clipped = "## 会议结论\n- 纯净生成正文";
+        assert_eq!(
+            clip_body_for_export_scope(pre_clipped, "generated", false),
+            pre_clipped
+        );
     }
 }

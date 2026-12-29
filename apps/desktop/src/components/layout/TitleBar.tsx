@@ -4,8 +4,6 @@ import {
   Plus,
   MoreHorizontal,
   Settings,
-  Sun,
-  Moon,
   ShieldCheck,
   Trash2,
   ChevronDown,
@@ -23,7 +21,9 @@ import {
 import { hasUnignoredUpdate, useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
 import { isImeComposing } from "@/lib/ime";
-import { getViewTopics, type ThemePreference } from "@/types/mote";
+import { getViewTopics } from "@/types/mote";
+
+const EMPTY_STREAMS: string[] = [];
 
 interface StreamMenuOption {
   kind: "all" | "explorer" | "topic";
@@ -67,7 +67,6 @@ export const TitleBar = React.memo(function TitleBar({
   const renameStream = useMoteStore((s) => s.renameStream);
   const setQuickSearchOpen = useMoteStore((s) => s.setQuickSearchOpen);
   const openSettings = useMoteStore((s) => s.openSettings);
-  const setThemePreference = useMoteStore((s) => s.setThemePreference);
   const startClassificationAudit = useMoteStore((s) => s.startClassificationAudit);
 
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -77,19 +76,6 @@ export const TitleBar = React.memo(function TitleBar({
   const [confirmDeleteStream, setConfirmDeleteStream] = useState<string | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [systemPrefersDark, setSystemPrefersDark] = useState(() =>
-    typeof window !== "undefined" &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches,
-  );
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
-    setSystemPrefersDark(mq.matches);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
-  }, []);
 
   const switcherRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -112,7 +98,7 @@ export const TitleBar = React.memo(function TitleBar({
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [menuOpen, switcherOpen]);
 
-  const pinnedStreams = config?.pinned_streams ?? [];
+  const pinnedStreams = config?.pinned_streams ?? EMPTY_STREAMS;
   const currentTopic = useMemo(() => getViewTopics(view)[0] ?? null, [view]);
 
   const totalStreamCount = useMemo(() => {
@@ -310,24 +296,6 @@ export const TitleBar = React.memo(function TitleBar({
           ? t("common.trash")
           : (currentTopic ?? t("common.all"));
 
-  const currentCount =
-    view.kind === "all"
-      ? taxonomy?.total_notes
-      : view.kind === "explorer"
-        ? totalStreamCount
-        : view.kind === "trash"
-          ? undefined
-          : currentTopic
-            ? options.find((o) => o.kind === "topic" && o.name === currentTopic)?.count
-            : undefined;
-
-  const currentTheme: ThemePreference = config?.theme ?? "system";
-  const isEffectiveDark =
-    currentTheme === "dark" ||
-    (currentTheme === "system" && systemPrefersDark);
-  const nextTheme: ThemePreference = isEffectiveDark ? "light" : "dark";
-  const themeLabel = isEffectiveDark ? t("theme.dark") : t("theme.light");
-
   return (
     <header
       data-tauri-drag-region
@@ -380,14 +348,6 @@ export const TitleBar = React.memo(function TitleBar({
             <span className="max-w-[260px] truncate text-[13px] font-medium text-[var(--mote-text)]">
               {currentLabel}
             </span>
-
-            {typeof currentCount === "number" && (
-              <span className="shrink-0 text-[11.5px] font-normal tabular-nums text-[var(--mote-text-muted)]">
-                {view.kind === "explorer"
-                  ? t("titlebar.explorerCount", { count: currentCount })
-                  : currentCount}
-              </span>
-            )}
           </div>
         ) : (
         <div className="relative" ref={switcherRef}>
@@ -402,11 +362,6 @@ export const TitleBar = React.memo(function TitleBar({
             }`}
           >
             <span className="max-w-[180px] truncate">{currentLabel}</span>
-            {typeof currentCount === "number" && (
-              <span className="text-[11.5px] font-normal tabular-nums text-[var(--mote-text-muted)]">
-                {currentCount}
-              </span>
-            )}
             <ChevronDown
               className={`h-3.5 w-3.5 text-[var(--mote-text-muted)] transition-transform duration-150 ${
                 switcherOpen ? "rotate-180" : ""
@@ -519,9 +474,6 @@ export const TitleBar = React.memo(function TitleBar({
                             </button>
                           ) : (
                             <>
-                              <span className="mr-0.5 text-[11px] tabular-nums text-[var(--mote-text-muted)]">
-                                {opt.count}
-                              </span>
                               {opt.kind === "topic" && (
                                 <>
                                   <button
@@ -611,7 +563,7 @@ export const TitleBar = React.memo(function TitleBar({
         )}
       </div>
 
-      {/* 右侧：有新版本时的更新提示 / 搜索 / 外观切换 / 更多 */}
+      {/* 右侧：有新版本时的更新提示 / 搜索 / 更多 */}
       <div className="flex shrink-0 items-center gap-1">
         {hasUpdateBadge && availableVersion && (
           <button
@@ -648,19 +600,6 @@ export const TitleBar = React.memo(function TitleBar({
           className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
         >
           <Search className="h-3.5 w-3.5" strokeWidth={1.8} />
-        </button>
-
-        <button
-          type="button"
-          onClick={() => void setThemePreference(nextTheme)}
-          title={t("theme.toggleTooltip", { label: themeLabel })}
-          className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-        >
-          {isEffectiveDark ? (
-            <Moon className="h-3.5 w-3.5" strokeWidth={1.7} />
-          ) : (
-            <Sun className="h-3.5 w-3.5" strokeWidth={1.7} />
-          )}
         </button>
 
         <div className="relative" ref={menuRef}>

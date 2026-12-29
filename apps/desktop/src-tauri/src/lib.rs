@@ -283,6 +283,7 @@ pub fn run() {
                 recording,
                 asr_manager: Mutex::new(asr_manager),
                 retranscribe_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                summary_cancels: Arc::new(Mutex::new(std::collections::HashMap::new())),
                 reindex_generation: Arc::new(AtomicU64::new(0)),
                 reindex_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
                 chunk_backfill_cancel,
@@ -297,8 +298,8 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 let label = window.label();
                 if label == "main" || label == "quick-capture" {
                     // 拦截关闭事件改为隐藏驻留菜单栏，确保全局快捷键与速记浮窗 50ms 随时可用
@@ -306,6 +307,15 @@ pub fn run() {
                     let _ = window.hide();
                 }
             }
+            WindowEvent::Focused(false) => {
+                if window.label() == "quick-capture"
+                    && !shortcuts::should_ignore_quick_capture_blur()
+                {
+                    // 速记浮窗失焦后自动收起（仅隐藏不销毁），避免遮挡其他应用且保留热唤起
+                    let _ = window.hide();
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_app_state,
@@ -351,6 +361,8 @@ pub fn run() {
             commands::save_config,
             commands::get_ecosystem_status,
             commands::install_skill,
+            commands::install_cli_command,
+            commands::set_tray_language,
             commands::get_model_status,
             commands::download_model,
             commands::delete_model,
@@ -362,6 +374,8 @@ pub fn run() {
             commands::test_llm_connection,
             commands::fetch_llm_models,
             commands::hide_quick_capture,
+            commands::show_quick_capture,
+            commands::set_quick_capture_blur_locked,
             commands::get_asr_model_status,
             commands::download_asr_model,
             commands::delete_asr_model,
@@ -388,7 +402,9 @@ pub fn run() {
             commands::reset_builtin_template,
             commands::extract_sample_document_text,
             commands::distill_template_from_sample,
+            commands::refine_meeting_template,
             commands::generate_meeting_summary,
+            commands::cancel_meeting_summary,
             commands::list_writing_styles,
             commands::save_writing_style,
             commands::delete_writing_style,

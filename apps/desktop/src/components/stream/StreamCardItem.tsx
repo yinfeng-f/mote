@@ -23,7 +23,9 @@ import {
   Columns2,
   NotebookPen,
   FileText,
+  FileSpreadsheet,
   History,
+  MoreHorizontal,
 } from "lucide-react";
 import {
   openContextMenu,
@@ -297,21 +299,39 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
   const isGeneratingSummary = useMoteStore(
     (s) => s.generatingSummary?.noteId === noteId,
   );
-  const cachedRecCount = useMoteStore(
-    (s) => s.noteRecordingsByNoteId[noteId]?.length ?? 0,
+  const cachedRecordings = useMoteStore(
+    (s) => s.noteRecordingsByNoteId[noteId],
   );
+  const cachedRecCount = cachedRecordings?.length ?? 0;
+  const templates = useMoteStore((s) => s.templates);
   const hasAudio = Boolean(
     card.note.has_audio || (card.note.recording_count ?? 0) > 0 || cachedRecCount > 0,
   );
+  const boundTemplateId = useMemo(() => {
+    if (!cachedRecordings || cachedRecordings.length === 0) return null;
+    for (let i = cachedRecordings.length - 1; i >= 0; i -= 1) {
+      const tid = cachedRecordings[i]?.template_id;
+      if (tid) return tid;
+    }
+    return null;
+  }, [cachedRecordings]);
+  const docxMasterTemplates = useMemo(() => {
+    const list = templates.filter((tpl) => tpl.has_docx_template);
+    if (!boundTemplateId) return list;
+    return [...list].sort((a, b) => {
+      if (a.id === boundTemplateId) return -1;
+      if (b.id === boundTemplateId) return 1;
+      return 0;
+    });
+  }, [templates, boundTemplateId]);
 
   const [draft, setDraft] = useState(card.body);
   const [activeSection, setActiveSection] = useState<"generated" | "notes">("generated");
-  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [focused, setFocused] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState((card.note.title ?? "").trim());
   const [timePopoverOpen, setTimePopoverOpen] = useState(false);
-  const [summaryPopoverOpen, setSummaryPopoverOpen] = useState(false);
   const [confirmPurge, setConfirmPurge] = useState(false);
   const [relatedExpanded, setRelatedExpanded] = useState(false);
   const [topicPickerOpen, setTopicPickerOpen] = useState(false);
@@ -381,7 +401,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
   const prevDisplayTitleRef = useRef((card.note.title ?? "").trim());
   const cardRef = useRef<HTMLElement | null>(null);
   const timePopoverRef = useRef<HTMLDivElement | null>(null);
-  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const previewRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const pendingCursorRef = useRef<number | null>(null);
@@ -503,6 +523,22 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
   const flushPendingSaveRef = useRef(flushPendingSave);
   flushPendingSaveRef.current = flushPendingSave;
 
+  // 0ms 秒开全屏：无标题编辑时先同步入队正文草稿再秒开全屏；
+  // 若正处于标题编辑态，则先等待 flushPendingSave 提交完标题与正文再开全屏，杜绝旧快照回写覆盖全屏新编辑
+  const openFocusInstant = () => {
+    const hasPendingTitle =
+      editingTitleRef.current ||
+      (titleInputRef.current && document.activeElement === titleInputRef.current);
+    if (hasPendingTitle) {
+      void flushPendingSave().then(() => {
+        void useMoteStore.getState().openFocusModal(noteId);
+      });
+      return;
+    }
+    void flushPendingSave();
+    void useMoteStore.getState().openFocusModal(noteId);
+  };
+
   // 卡片处于编辑态时向 store 注册活跃编辑器刷盘钩子，防止生成文档等操作读到未落盘手记
   useEffect(() => {
     if (!isEditing) return;
@@ -524,7 +560,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
     await useMoteStore.getState().triggerAiOrganize(noteId);
   };
 
-  // 合并打包后平滑收拢源卡占位，避免 820ms 移除时下方卡片瞬间跳动
+  // 合并后极轻 140ms 收拢源卡占位（与无阻塞合卡一致）
   useLayoutEffect(() => {
     const el = cardRef.current;
     if (!isBeingMerged || !el) return;
@@ -532,17 +568,17 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
     el.style.height = `${initialH}px`;
     el.style.overflow = "hidden";
     el.style.boxSizing = "border-box";
-    const timer = window.setTimeout(() => {
+    const rafId = window.requestAnimationFrame(() => {
       if (!cardRef.current) return;
       cardRef.current.style.transition =
-        "height 420ms cubic-bezier(0.22, 1, 0.36, 1), padding-top 420ms cubic-bezier(0.22, 1, 0.36, 1), padding-bottom 420ms cubic-bezier(0.22, 1, 0.36, 1), margin-top 420ms cubic-bezier(0.22, 1, 0.36, 1)";
+        "height 140ms cubic-bezier(0.22, 1, 0.36, 1), padding-top 140ms cubic-bezier(0.22, 1, 0.36, 1), padding-bottom 140ms cubic-bezier(0.22, 1, 0.36, 1), margin-top 140ms cubic-bezier(0.22, 1, 0.36, 1)";
       cardRef.current.style.height = "0px";
       cardRef.current.style.paddingTop = "0px";
       cardRef.current.style.paddingBottom = "0px";
       cardRef.current.style.marginTop = "0px";
-    }, 280);
+    });
     return () => {
-      window.clearTimeout(timer);
+      window.cancelAnimationFrame(rafId);
       if (el) {
         el.style.transition = "";
         el.style.height = "";
@@ -579,7 +615,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
   }, [noteId]);
 
   useEffect(() => {
-    if (!timePopoverOpen && !exportMenuOpen) return;
+    if (!timePopoverOpen && !moreMenuOpen) return;
     const onDown = (e: MouseEvent) => {
       if (
         timePopoverOpen &&
@@ -589,16 +625,27 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         setTimePopoverOpen(false);
       }
       if (
-        exportMenuOpen &&
-        exportMenuRef.current &&
-        !exportMenuRef.current.contains(e.target as Node)
+        moreMenuOpen &&
+        moreMenuRef.current &&
+        !moreMenuRef.current.contains(e.target as Node)
       ) {
-        setExportMenuOpen(false);
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.key === "Escape") {
+        setTimePopoverOpen(false);
+        setMoreMenuOpen(false);
       }
     };
     document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [timePopoverOpen, exportMenuOpen]);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [timePopoverOpen, moreMenuOpen]);
 
   const handleDraftChange = (nextBody: string) => {
     setDraft(nextBody);
@@ -628,8 +675,12 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
     handleDraftChange(nextSlice);
   };
 
-  const runExportDocx = async (scope: DocxExportScope) => {
-    setExportMenuOpen(false);
+  const runExportDocx = async (
+    scope: DocxExportScope,
+    saveAs = false,
+    templateId?: string | null,
+  ) => {
+    setMoreMenuOpen(false);
     const store = useMoteStore.getState();
     const fullBody = latestBodyRef.current;
     const exportTitle = (
@@ -648,20 +699,43 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
     }
     try {
       await flushPendingSave();
-      const res = await moteApi.exportNoteToDocx({
+      await store.exportNoteToDocx({
         noteId,
         title: exportTitle,
         body: exportBody,
         revealInFinder: true,
         exportScope: resolvedScope,
+        templateId: templateId ?? null,
+        saveAs,
       });
-      if (res.saved) {
-        store.showNotice(
-          t("ctx.exportedDocx", { name: res.file_name || "document.docx" }),
-        );
-      }
     } catch (err) {
       store.showNotice(t("ctx.exportDocxFailed", { err: String(err) }));
+    }
+  };
+
+  const handleCopyFull = async () => {
+    const store = useMoteStore.getState();
+    const body = latestBodyRef.current;
+    const customTitle =
+      card.note.title_source !== "auto" ? (card.note.title ?? "").trim() : "";
+    const firstLine = body.trimStart().split("\n")[0]?.replace(/^#{1,3}\s+/, "").trim() ?? "";
+    const textToCopy =
+      customTitle && firstLine !== customTitle ? `# ${customTitle}\n\n${body}` : body;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      store.showNotice(t("ctx.copiedMarkdown"));
+    } catch {
+      store.showNotice(t("ctx.copyFailed"));
+    }
+  };
+
+  const handleRevealInFinder = async () => {
+    const store = useMoteStore.getState();
+    try {
+      await flushPendingSave();
+      await moteApi.revealNoteInFinder(noteId, false);
+    } catch (err) {
+      store.showNotice(t("ctx.revealFailed", { err: String(err) }));
     }
   };
 
@@ -927,31 +1001,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
 
     const canSplit = !isRecordingThis && splitCardBody(latestBodyRef.current).ok;
 
-    const handleCopyFull = async () => {
-      const body = latestBodyRef.current;
-      const customTitle =
-        card.note.title_source !== "auto" ? (card.note.title ?? "").trim() : "";
-      const firstLine = body.trimStart().split("\n")[0]?.replace(/^#{1,3}\s+/, "").trim() ?? "";
-      const textToCopy =
-        customTitle && firstLine !== customTitle ? `# ${customTitle}\n\n${body}` : body;
-      try {
-        await navigator.clipboard.writeText(textToCopy);
-        store.showNotice(t("ctx.copiedMarkdown"));
-      } catch {
-        store.showNotice(t("ctx.copyFailed"));
-      }
-    };
-
     const curSections = parseNoteSections(latestBodyRef.current);
-
-    const handleRevealInFinder = async () => {
-      try {
-        await flushPendingSave();
-        await moteApi.revealNoteInFinder(noteId, false);
-      } catch (err) {
-        store.showNotice(t("ctx.revealFailed", { err: String(err) }));
-      }
-    };
 
     const exportEntries: ContextMenuEntry[] = curSections.hasBoth
       ? [
@@ -960,21 +1010,21 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
             id: "export-docx-generated",
             label: t("ctx.exportDocxGenerated"),
             icon: <Sparkles className="h-3.5 w-3.5" />,
-            onSelect: () => runExportDocx("generated"),
+            onSelect: () => runExportDocx("generated", e.altKey),
           },
           {
             type: "item",
             id: "export-docx-notes",
             label: t("ctx.exportDocxNotes"),
             icon: <NotebookPen className="h-3.5 w-3.5" />,
-            onSelect: () => runExportDocx("notes"),
+            onSelect: () => runExportDocx("notes", e.altKey),
           },
           {
             type: "item",
             id: "export-docx-all",
             label: t("ctx.exportDocxAll"),
             icon: <FileDown className="h-3.5 w-3.5" />,
-            onSelect: () => runExportDocx("all"),
+            onSelect: () => runExportDocx("all", e.altKey),
           },
         ]
       : [
@@ -984,7 +1034,10 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
             label: t("ctx.exportDocx"),
             icon: <FileDown className="h-3.5 w-3.5" />,
             onSelect: () =>
-              runExportDocx(curSections.hasGeneratedContent ? "generated" : "notes"),
+              runExportDocx(
+                curSections.hasGeneratedContent ? "generated" : "notes",
+                e.altKey,
+              ),
           },
         ];
 
@@ -998,9 +1051,8 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         ) : (
           <Maximize2 className="h-3.5 w-3.5" />
         ),
-        onSelect: async () => {
-          await flushPendingSave();
-          return store.openFocusModal(noteId);
+        onSelect: () => {
+          openFocusInstant();
         },
       },
       {
@@ -1147,7 +1199,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
         }
       }}
       className={`mote-waterfall-card group relative px-5 hover:z-20 ${
-        timePopoverOpen || summaryPopoverOpen || exportMenuOpen ? "z-30" : "z-0"
+        timePopoverOpen || moreMenuOpen ? "z-30" : "z-0"
       } ${isBeingMerged ? "pointer-events-none opacity-0" : ""} ${
         compact ? "py-2.5" : "py-4"
       } mote-card-patina-${patina} ${isEditing ? "mote-card-editing" : ""} ${
@@ -1242,7 +1294,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
 
           <div
             className={`flex items-center gap-0.5 transition-opacity duration-150 ${
-              isEditing || isTrash || isRecordingThis
+              isEditing || isTrash || isRecordingThis || moreMenuOpen
                 ? "opacity-100"
                 : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
             }`}
@@ -1288,6 +1340,20 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
               )
             ) : (
               <>
+                {/* 精简顶栏：仅保留 2 个高频直达图标（放大 + 录音）+ 单一 ··· 溢出菜单 */}
+                <button
+                  type="button"
+                  title={t("card.focusTooltip")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openFocusInstant();
+                  }}
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                >
+                  <Maximize2 className="h-3.5 w-3.5" />
+                </button>
+
                 <button
                   type="button"
                   title={
@@ -1318,170 +1384,253 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
                   <Mic className={`h-3.5 w-3.5 ${isRecordingThis ? "anim-breathe" : ""}`} />
                 </button>
 
-                <button
-                  type="button"
-                  title={t("card.focusTooltip")}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void flushPendingSave().then(() =>
-                      useMoteStore.getState().openFocusModal(noteId),
-                    );
-                  }}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-                >
-                  <Maximize2 className="h-3.5 w-3.5" />
-                </button>
-
-                <div
-                  className="relative"
-                  onMouseEnter={() => setSummaryPopoverOpen(true)}
-                  onMouseLeave={() => setSummaryPopoverOpen(false)}
-                >
+                <div className="relative" ref={moreMenuRef}>
                   <button
                     type="button"
-                    aria-label={t("card.aiOrganizeAria")}
-                    disabled={organizing}
+                    title={t("titlebar.moreTooltip")}
+                    aria-label={t("titlebar.moreTooltip")}
+                    aria-expanded={moreMenuOpen}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={(e) => {
                       e.stopPropagation();
-                      void handleAiOrganize();
-                    }}
-                    className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-accent)] disabled:opacity-40"
-                  >
-                    <Sparkles
-                      className={`h-3.5 w-3.5 ${organizing ? "anim-breathe text-[var(--mote-accent)]" : ""}`}
-                    />
-                  </button>
-
-                  {summaryPopoverOpen && (
-                    <div className="anim-qc-enter pointer-events-none absolute right-0 top-7 z-40 w-64 rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] px-3 py-2.5 text-left shadow-[var(--mote-shadow-float)]">
-                      {organizing ? (
-                        <div className="text-[11.5px] text-[var(--mote-accent)]">
-                          {t("card.aiOrganizing")}
-                        </div>
-                      ) : card.note.summary?.trim() ? (
-                        <>
-                          <div className="mb-1 text-[10.5px] font-medium tracking-wide text-[var(--mote-text-muted)]">
-                            {t("card.summaryLabel")}
-                          </div>
-                          <p className="text-[12px] leading-relaxed text-[var(--mote-text-secondary)]">
-                            {card.note.summary.trim()}
-                          </p>
-                        </>
-                      ) : (
-                        <div className="text-[11.5px] text-[var(--mote-text-muted)]">
-                          {t("card.aiOrganizeHint")}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  title={t("card.mergeTooltip")}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void flushPendingSave().then(() => {
-                      useMoteStore.getState().startMergeFrom(noteId);
-                    });
-                  }}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-                >
-                  <GitMerge className="h-3.5 w-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  title={t("card.splitTooltip")}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void handleSplitQuick();
-                  }}
-                  className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-                >
-                  <Scissors className="h-3.5 w-3.5" />
-                </button>
-
-                <div className="relative" ref={exportMenuRef}>
-                  <button
-                    type="button"
-                    title={t("card.exportDocxTooltip")}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (sections.hasBoth) {
-                        setExportMenuOpen((o) => !o);
-                      } else {
-                        void runExportDocx(
-                          sections.hasGeneratedContent ? "generated" : "notes",
-                        );
+                      const nextOpen = !moreMenuOpen;
+                      if (nextOpen) {
+                        const store = useMoteStore.getState();
+                        if (store.templates.length === 0) {
+                          void store.refreshTemplates();
+                        }
+                        if (hasAudio && !store.noteRecordingsByNoteId[noteId]) {
+                          void store.loadNoteRecordings(noteId);
+                        }
                       }
+                      setMoreMenuOpen(nextOpen);
                     }}
                     className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                      exportMenuOpen
-                        ? "bg-[var(--mote-active)] text-[var(--mote-accent)]"
-                        : "text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-accent)]"
+                      moreMenuOpen
+                        ? "bg-[var(--mote-active)] text-[var(--mote-text)]"
+                        : "text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
                     }`}
                   >
-                    <FileDown className="h-3.5 w-3.5" />
+                    <MoreHorizontal className="h-3.5 w-3.5" />
                   </button>
 
-                  {exportMenuOpen && sections.hasBoth && (
+                  {moreMenuOpen && (
                     <div
+                      role="menu"
                       onClick={(e) => e.stopPropagation()}
                       onMouseDown={(e) => e.stopPropagation()}
-                      className="anim-qc-enter absolute right-0 top-7 z-40 w-48 overflow-hidden rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] p-1 shadow-[var(--mote-shadow-float)]"
+                      className="anim-qc-enter absolute right-0 top-7 z-40 w-56 overflow-hidden rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] p-1 text-left shadow-[var(--mote-shadow-float)]"
                     >
+                      {card.note.summary?.trim() && (
+                        <div className="mb-1 border-b border-[var(--mote-border)] px-2.5 py-1.5">
+                          <div className="mb-0.5 text-[10px] font-medium text-[var(--mote-text-muted)]">
+                            {t("card.summaryLabel")}
+                          </div>
+                          <p className="line-clamp-2 text-[11px] leading-relaxed text-[var(--mote-text-secondary)]">
+                            {card.note.summary.trim()}
+                          </p>
+                        </div>
+                      )}
+
                       <button
                         type="button"
-                        onClick={() => void runExportDocx("generated")}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                        role="menuitem"
+                        disabled={organizing}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void handleAiOrganize();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)] disabled:opacity-45"
                       >
-                        <Sparkles className="h-3 w-3 shrink-0 text-[var(--mote-accent)]" />
-                        <span>{t("ctx.exportDocxGenerated")}</span>
+                        <Sparkles
+                          className={`h-3.5 w-3.5 shrink-0 ${organizing ? "anim-breathe text-[var(--mote-accent)]" : "text-[var(--mote-text-secondary)]"}`}
+                        />
+                        <span className="truncate">
+                          {organizing ? t("card.aiOrganizing") : t("ctx.aiOrganize")}
+                        </span>
                       </button>
+
                       <button
                         type="button"
-                        onClick={() => void runExportDocx("notes")}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void flushPendingSave().then(() => {
+                            useMoteStore.getState().openHistoryDrawer(noteId);
+                          });
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
                       >
-                        <NotebookPen className="h-3 w-3 shrink-0 text-[var(--mote-text-secondary)]" />
-                        <span>{t("ctx.exportDocxNotes")}</span>
+                        <History className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
+                        <span className="truncate">{t("ctx.viewHistory")}</span>
                       </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void handleCopyFull();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                      >
+                        <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
+                        <span className="truncate">{t("ctx.copyFull")}</span>
+                      </button>
+
                       <div className="my-1 border-t border-[var(--mote-border)]" />
+
+                      {sections.hasBoth ? (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={(e) => void runExportDocx("generated", e.altKey)}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                          >
+                            <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--mote-accent)]" />
+                            <span className="truncate">{t("ctx.exportDocxGenerated")}</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={(e) => void runExportDocx("notes", e.altKey)}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                          >
+                            <NotebookPen className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
+                            <span className="truncate">{t("ctx.exportDocxNotes")}</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={(e) => void runExportDocx("all", e.altKey)}
+                            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                          >
+                            <FileText className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">{t("ctx.exportDocxAll")}</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={(e) =>
+                            void runExportDocx(
+                              sections.hasGeneratedContent ? "generated" : "notes",
+                              e.altKey,
+                            )
+                          }
+                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                        >
+                          <FileDown className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
+                          <span className="truncate">{t("ctx.exportDocx")}</span>
+                        </button>
+                      )}
+
+                      {docxMasterTemplates.length > 0 && (
+                        <>
+                          <div className="my-1 border-t border-[var(--mote-border)]" />
+                          <div className="px-2.5 py-1 text-[10px] font-medium text-[var(--mote-text-muted)]">
+                            {t("export.applyWordMaster")}
+                          </div>
+                          {docxMasterTemplates.map((tpl) => {
+                            const isBound = tpl.id === boundTemplateId;
+                            return (
+                              <button
+                                key={tpl.id}
+                                type="button"
+                                role="menuitem"
+                                onClick={(e) =>
+                                  void runExportDocx(
+                                    sections.hasGeneratedContent ? "generated" : "notes",
+                                    e.altKey,
+                                    tpl.id,
+                                  )
+                                }
+                                className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                                  <span className="truncate">{tpl.name}</span>
+                                </span>
+                                <span
+                                  className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] ${
+                                    isBound
+                                      ? "bg-[var(--mote-accent-soft)] text-[var(--mote-accent)]"
+                                      : "bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                                  }`}
+                                >
+                                  {isBound
+                                    ? t("export.boundBadge")
+                                    : t("export.masterBadge")}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </>
+                      )}
+
+                      <div className="my-1 border-t border-[var(--mote-border)]" />
+
                       <button
                         type="button"
-                        onClick={() => void runExportDocx("all")}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11.5px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void flushPendingSave().then(() => {
+                            useMoteStore.getState().startMergeFrom(noteId);
+                          });
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
                       >
-                        <FileText className="h-3 w-3 shrink-0" />
-                        <span>{t("ctx.exportDocxAll")}</span>
+                        <GitMerge className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
+                        <span className="truncate">{t("ctx.mergeCard")}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void handleSplitQuick();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                      >
+                        <Scissors className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
+                        <span className="truncate">{t("ctx.splitCard")}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void handleRevealInFinder();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                      >
+                        <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
+                        <span className="truncate">{t("ctx.revealInFinder")}</span>
+                      </button>
+
+                      <div className="my-1 border-t border-[var(--mote-border)]" />
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isRecordingThis}
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          void useMoteStore.getState().trashNoteById(noteId);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] text-[var(--mote-danger)] transition-colors hover:bg-[var(--mote-danger-soft)] disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">{t("card.trashTooltip")}</span>
                       </button>
                     </div>
                   )}
                 </div>
-
-                <button
-                  type="button"
-                  aria-disabled={isRecordingThis}
-                  title={isRecordingThis ? t("card.trashWhileRecording") : t("card.trashTooltip")}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void useMoteStore.getState().trashNoteById(noteId);
-                  }}
-                  className={`flex h-6 w-6 items-center justify-center rounded-md ${
-                    isRecordingThis
-                      ? "cursor-not-allowed text-[var(--mote-text-muted)] opacity-35"
-                      : "text-[var(--mote-text-muted)] hover:bg-[var(--mote-danger-soft)] hover:text-[var(--mote-danger)]"
-                  }`}
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
               </>
             )}
           </div>
@@ -1597,9 +1746,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
             type="button"
             title={t("card.compareSideBySideTooltip")}
             onClick={() => {
-              void flushPendingSave().then(() =>
-                useMoteStore.getState().openFocusModal(noteId),
-              );
+              openFocusInstant();
             }}
             className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-accent-soft)] hover:text-[var(--mote-accent)]"
           >
@@ -1636,9 +1783,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
               ) {
                 e.preventDefault();
                 textareaRef.current?.blur();
-                void flushPendingSave().then(() =>
-                  useMoteStore.getState().openFocusModal(noteId),
-                );
+                openFocusInstant();
               }
             }}
             className="block w-full resize-none overflow-hidden bg-transparent text-[14.5px] leading-[1.72] text-[var(--mote-text)] caret-[var(--mote-accent)] outline-none"
@@ -1736,6 +1881,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
               body={visibleBody}
               vaultPath={vaultPath}
               noteId={noteId}
+              collapsedPreview={collapsed}
               readOnly={isTrash}
               onToggleTask={handleToggleTaskInPreview}
             />
@@ -1771,7 +1917,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
             title={t("card.focusReadWrite")}
             onClick={(e) => {
               e.stopPropagation();
-              void useMoteStore.getState().openFocusModal(noteId);
+              openFocusInstant();
             }}
             className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-accent-soft)] hover:text-[var(--mote-accent)]"
           >
@@ -1978,7 +2124,7 @@ const StreamCardItemInner = React.memo(function StreamCardItemInner({
           title={t("card.focusWriteView")}
           onClick={(e) => {
             e.stopPropagation();
-            void useMoteStore.getState().openFocusModal(noteId);
+            openFocusInstant();
           }}
           className="absolute right-2.5 top-2 hidden h-6 w-6 items-center justify-center rounded-md text-[var(--mote-text-muted)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)] group-hover:flex"
         >

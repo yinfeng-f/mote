@@ -110,10 +110,14 @@ export function closeContextMenu(): void {
 export function ContextMenuHost() {
   const menu = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
+  const [pos, setPos] = useState<{
+    left: number;
+    top: number;
+    measuredMenu: ContextMenuState | null;
+  }>({
     left: 0,
     top: 0,
-    ready: false,
+    measuredMenu: null,
   });
   const [activeId, setActiveId] = useState<string | null>(null);
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
@@ -139,9 +143,16 @@ export function ContextMenuHost() {
     setConfirmingId(null);
   }, [menu]);
 
-  // 测量菜单尺寸并做视口边界翻转
+  // 测量菜单尺寸并做视口边界翻转（重新打开或切换菜单时同步重置 ready，防止闪现旧坐标）
   useLayoutEffect(() => {
-    if (!menu) return;
+    if (!menu) {
+      setPos((prev) =>
+        prev.measuredMenu === null
+          ? prev
+          : { left: 0, top: 0, measuredMenu: null },
+      );
+      return;
+    }
     const el = menuRef.current;
     const margin = 8;
     const vw = window.innerWidth;
@@ -158,7 +169,7 @@ export function ContextMenuHost() {
     if (top + height + margin > vh) {
       top = Math.max(margin, menu.y - height);
     }
-    setPos({ left, top, ready: true });
+    setPos({ left, top, measuredMenu: menu });
   }, [menu]);
 
   // 外部点击、滚动、失焦、窗口缩放、键盘导航
@@ -183,6 +194,7 @@ export function ContextMenuHost() {
       if (isImeComposing(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         closeContextMenu();
         return;
       }
@@ -228,6 +240,8 @@ export function ContextMenuHost() {
 
   if (!menu) return null;
 
+  const isPosReady = pos.measuredMenu === menu;
+
   return (
     <div
       ref={menuRef}
@@ -236,7 +250,7 @@ export function ContextMenuHost() {
       style={{
         left: pos.left,
         top: pos.top,
-        visibility: pos.ready ? "visible" : "hidden",
+        visibility: isPosReady ? "visible" : "hidden",
       }}
       className="anim-qc-enter fixed z-[90] min-w-[192px] max-w-[264px] select-none rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] p-1 shadow-[var(--mote-shadow-float)]"
     >

@@ -5,7 +5,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, m, useReducedMotion } from "motion/react";
 import {
   Archive,
   ArrowRight,
@@ -490,7 +490,7 @@ export function StreamExplorerView({
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-[var(--mote-paper)] text-[var(--mote-text)]">
       {/* ========== 1. 顶部工具栏（紧凑单行，绝不遮挡星海） ========== */}
-      <header className="relative z-30 shrink-0 border-b border-[var(--mote-border)] bg-[var(--mote-surface)]/85 backdrop-blur-xl">
+      <header className="relative z-30 shrink-0 border-b border-[var(--mote-border)] bg-[var(--mote-surface)]/96">
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
           {/* 左侧：实时检索与选流框（输入流名可回车/点击直接加入组合筛选，也支持正文关键词检索） */}
           <div className="flex min-w-0 items-center gap-2.5">
@@ -578,7 +578,7 @@ export function StreamExplorerView({
 
               {/* 搜索匹配的瀑布流快速定位下拉 */}
               {showSearchStreamDropdown && (
-                <div className="absolute top-[calc(100%+6px)] left-0 z-50 w-[276px] overflow-hidden rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface)]/95 p-1.5 shadow-2xl backdrop-blur-xl">
+                <div className="absolute top-[calc(100%+6px)] left-0 z-50 w-[276px] overflow-hidden rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] p-1.5 shadow-2xl">
                   <div className="flex items-center justify-between px-2 py-1 text-[10.5px] text-[var(--mote-text-muted)]">
                     <span>
                       {locale === "zh"
@@ -770,7 +770,7 @@ export function StreamExplorerView({
         {/* 拖拽合并行内轻确认条 */}
         <AnimatePresence initial={false}>
           {pendingMerge && (
-            <motion.div
+            <m.div
               initial={reducedMotion ? false : { opacity: 0, height: 0 }}
               animate={{ opacity: 1, height: "auto" }}
               exit={reducedMotion ? undefined : { opacity: 0, height: 0 }}
@@ -814,7 +814,7 @@ export function StreamExplorerView({
                   </button>
                 </div>
               </div>
-            </motion.div>
+            </m.div>
           )}
         </AnimatePresence>
       </header>
@@ -870,13 +870,13 @@ export function StreamExplorerView({
             <AnimatePresence>
 
               {activePopover === "time" && (
-                <motion.section
+                <m.section
                   key="time-popover"
                   initial={reducedMotion ? false : { opacity: 0, y: -10, scale: 0.98 }}
                   animate={{ opacity: 1, y: 0, scale: 1 }}
                   exit={reducedMotion ? undefined : { opacity: 0, y: -8, scale: 0.98 }}
                   transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-                  className="absolute top-3.5 left-1/2 z-30 w-[min(620px,calc(100%-28px))] -translate-x-1/2 rounded-2xl border border-[var(--mote-border-strong)] bg-[var(--mote-card-fresh)]/92 px-4 py-3 shadow-2xl backdrop-blur-2xl"
+                  className="absolute top-3.5 left-1/2 z-30 w-[min(620px,calc(100%-28px))] -translate-x-1/2 rounded-2xl border border-[var(--mote-border-strong)] bg-[var(--mote-card-fresh)]/96 px-4 py-3 shadow-2xl"
                 >
                   {/* 第一行：一键快捷时间切片 */}
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--mote-border)] pb-2.5">
@@ -988,7 +988,7 @@ export function StreamExplorerView({
                       </div>
                     )}
                   </div>
-                </motion.section>
+                </m.section>
               )}
             </AnimatePresence>
           </div>
@@ -1064,7 +1064,7 @@ export function StreamExplorerView({
                 ))}
               </div>
             ) : previewNotes.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/75 px-4 py-8 text-center backdrop-blur-md">
+              <div className="rounded-xl border border-dashed border-[var(--mote-border)] bg-[var(--mote-card-fresh)]/90 px-4 py-8 text-center">
                 <p className="text-[12.5px] font-medium text-[var(--mote-text-secondary)]">
                   {copy.previewEmptyTitle}
                 </p>
@@ -1134,7 +1134,7 @@ export function StreamExplorerView({
 
                 <AnimatePresence initial={false}>
                   {relatedExpanded && (
-                    <motion.div
+                    <m.div
                       initial={reducedMotion ? false : { opacity: 0, height: 0 }}
                       animate={{ opacity: 1, height: "auto" }}
                       exit={reducedMotion ? undefined : { opacity: 0, height: 0 }}
@@ -1157,7 +1157,7 @@ export function StreamExplorerView({
                               e.stopPropagation();
                               handleOpenRelatedNote(note);
                             }}
-                            className="group relative cursor-pointer rounded-xl border border-dashed border-[var(--mote-border-strong)]/80 bg-[var(--mote-card-fresh)]/80 p-3 backdrop-blur-md transition-colors hover:border-[var(--mote-accent)]/60 hover:bg-[var(--mote-card-fresh)]"
+                            className="group relative cursor-pointer rounded-xl border border-dashed border-[var(--mote-border-strong)]/80 bg-[var(--mote-card-fresh)]/92 p-3 transition-[transform,opacity,border-color,background-color] hover:border-[var(--mote-accent)]/60 hover:bg-[var(--mote-card-fresh)]"
                           >
                             <div className="flex items-start justify-between gap-2">
                               <h4 className="truncate text-[12.5px] font-medium text-[var(--mote-text)]">
@@ -1209,7 +1209,7 @@ export function StreamExplorerView({
                           </article>
                         );
                       })}
-                    </motion.div>
+                    </m.div>
                   )}
                 </AnimatePresence>
               </div>
@@ -1217,7 +1217,7 @@ export function StreamExplorerView({
           </div>
 
           {/* 底部主操作栏：选中单流或关键词时进入目标流，仅时间切片时进入全部笔记 */}
-          <div className="relative z-10 flex shrink-0 items-center gap-2 border-t border-[var(--mote-border)] bg-[var(--mote-paper)]/92 px-4 py-3 backdrop-blur-md">
+          <div className="relative z-10 flex shrink-0 items-center gap-2 border-t border-[var(--mote-border)] bg-[var(--mote-paper)]/96 px-4 py-3">
             <button
               type="button"
               onClick={() => onEnterStream(selectedTopics.slice(0, 1), query)}

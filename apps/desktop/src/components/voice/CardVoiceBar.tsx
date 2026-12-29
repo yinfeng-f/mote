@@ -5,6 +5,7 @@ import {
   Pause,
   Square,
   FileText,
+  FileSpreadsheet,
   Sparkles,
   Copy,
   Check,
@@ -20,8 +21,10 @@ import {
   RefreshCw,
   Cloud,
   Cpu,
+  MoreHorizontal,
 } from "lucide-react";
 import { useMoteStore } from "@/store/useMoteStore";
+import { useVoiceLevelStore } from "@/store/useVoiceLevelStore";
 import { translate, useI18n } from "@/i18n";
 import { moteApi, resolveAudioUrl } from "@/lib/moteApi";
 import { hasRemoteAsrConfig } from "@/lib/asrProviders";
@@ -182,11 +185,15 @@ export const CardVoiceBar = React.memo(function CardVoiceBar({
 // ============================================================================
 
 const RecordingElapsedClock = React.memo(function RecordingElapsedClock({
+  recordingId,
   baseElapsedSecs,
 }: {
+  recordingId: string;
   baseElapsedSecs: number;
 }) {
-  const levelElapsedSecs = useMoteStore((s) => s.recordingLevels.elapsed_secs);
+  const levelElapsedSecs = useVoiceLevelStore((s) =>
+    s.recordingId === recordingId ? s.elapsed_secs : 0,
+  );
   const elapsedSecs = Math.max(baseElapsedSecs, levelElapsedSecs);
   return (
     <span className="font-mono text-[12px] tabular-nums text-[var(--mote-text-secondary)]">
@@ -196,17 +203,23 @@ const RecordingElapsedClock = React.memo(function RecordingElapsedClock({
 });
 
 const RecordingLevelMeters = React.memo(function RecordingLevelMeters({
+  recordingId,
   captureMic,
   captureSystem,
   isPaused,
 }: {
+  recordingId: string;
   captureMic: boolean;
   captureSystem: boolean;
   isPaused: boolean;
 }) {
   const { t } = useI18n();
-  const micLevel = useMoteStore((s) => s.recordingLevels.mic_level);
-  const systemLevel = useMoteStore((s) => s.recordingLevels.system_level);
+  const micLevel = useVoiceLevelStore((s) =>
+    s.recordingId === recordingId ? s.mic_level : 0,
+  );
+  const systemLevel = useVoiceLevelStore((s) =>
+    s.recordingId === recordingId ? s.system_level : 0,
+  );
   const micScale = Math.min(1, Math.max(0.06, micLevel * 2.2));
   const sysScale = Math.min(1, Math.max(0.06, systemLevel * 2.2));
 
@@ -315,7 +328,10 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
                   ? t("voice.statusPaused")
                   : t("voice.statusRecording")}
             </span>
-            <RecordingElapsedClock baseElapsedSecs={activeRecording.elapsed_secs} />
+            <RecordingElapsedClock
+              recordingId={activeRecording.recording_id}
+              baseElapsedSecs={activeRecording.elapsed_secs}
+            />
             {isRemoteActive && remoteAsrConfigured && (
               <span className="inline-flex items-center gap-1 rounded-full bg-[var(--mote-accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--mote-accent)]">
                 <Cloud className="h-2.5 w-2.5" />
@@ -331,6 +347,7 @@ const ActiveRecordingBar = React.memo(function ActiveRecordingBar({
           </div>
 
           <RecordingLevelMeters
+            recordingId={activeRecording.recording_id}
             captureMic={activeRecording.capture_mic}
             captureSystem={activeRecording.capture_system}
             isPaused={isPaused}
@@ -531,11 +548,26 @@ const SummaryGeneratingPanel = React.memo(function SummaryGeneratingPanel() {
 
   return (
     <div className="border-t border-[var(--mote-accent)]/25 bg-[var(--mote-accent-soft)]/25 px-3 py-2.5">
-      <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--mote-accent)]">
-        <span className="anim-breathe h-1.5 w-1.5 rounded-full bg-[var(--mote-accent)]" />
-        <span>
-          {t("voice.generatingSummaryHeader", { name: generatingTemplateName })}
-        </span>
+      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11.5px] font-medium text-[var(--mote-accent)]">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="anim-breathe h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--mote-accent)]" />
+          <span className="truncate">
+            {t("voice.generatingSummaryHeader", { name: generatingTemplateName })}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() =>
+            useMoteStore
+              .getState()
+              .cancelGenerateSummary(generatingSummary.noteId)
+          }
+          title={t("voice.stopGeneratingTooltip")}
+          className="flex shrink-0 items-center gap-1 rounded-md border border-[var(--mote-border-strong)] bg-[var(--mote-card-fresh)] px-2 py-0.5 text-[11px] font-normal text-[var(--mote-text-secondary)] transition-colors hover:border-[var(--mote-danger)]/40 hover:bg-[var(--mote-danger-soft)] hover:text-[var(--mote-danger)]"
+        >
+          <Square className="h-2.5 w-2.5 fill-current" />
+          <span>{t("voice.stopGenerating")}</span>
+        </button>
       </div>
       <div
         ref={summaryPreviewRef}
@@ -1030,6 +1062,55 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
   const usedTemplate = currentRecording?.template_id
     ? templates.find((tpl) => tpl.id === currentRecording.template_id)
     : null;
+  const defaultTemplate = useMemo(() => {
+    if (usedTemplate) return usedTemplate;
+    if (config?.recording_default_template) {
+      const cfgTpl = templates.find(
+        (tpl) => tpl.id === config.recording_default_template,
+      );
+      if (cfgTpl) return cfgTpl;
+    }
+    return templates[0] ?? null;
+  }, [usedTemplate, config?.recording_default_template, templates]);
+
+  const runGenerateSummary = useCallback(
+    async (explicitTemplateId?: string) => {
+      if (!currentRecording) return;
+      if (!hasLlmConfigured) {
+        useMoteStore.getState().showNotice(t("voice.needLlmNotice"));
+        useMoteStore.getState().openSettings("ai");
+        return;
+      }
+      const store = useMoteStore.getState();
+      if (store.templates.length === 0) {
+        await store.refreshTemplates();
+      }
+      const latestStore = useMoteStore.getState();
+      const targetTemplateId =
+        explicitTemplateId ??
+        currentRecording.template_id ??
+        latestStore.config?.recording_default_template ??
+        latestStore.templates[0]?.id ??
+        "meeting-standard";
+      const recId = currentRecording.id;
+      await latestStore.flushActiveEditorForNote(noteId);
+      const freshState = useMoteStore.getState();
+      const latestBody =
+        freshState.focusModalNote?.meta.id === noteId
+          ? freshState.focusModalNote.body
+          : (freshState.cardsById[noteId]?.body ?? "");
+      const latestHasHandNotes = parseNoteSections(latestBody).hasHandNotes;
+      await freshState.generateSummary({
+        noteId,
+        recordingId: recId,
+        templateId: targetTemplateId,
+        applyMode: "replace-summary-block",
+        writingStyle: selectedStyle,
+        includeUserNotes: latestHasHandNotes ? includeUserNotes : false,
+      });
+    },
+    [currentRecording, hasLlmConfigured, includeUserNotes, noteId, selectedStyle, t],
+  );
 
   return (
     <div
@@ -1120,185 +1201,74 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
         </button>
 
         {!readOnly && currentRecording && (
-          <div ref={retranscribeMenuRef} className="relative">
-            <button
-              type="button"
-              disabled={isRetranscribingThis}
-              onClick={() => {
-                setTemplateMenuOpen(false);
-                if (!asrPresetsSnapshot) {
-                  void useMoteStore.getState().refreshAsrPresetsSnapshot();
-                }
-                setRetranscribeMenuOpen((o) => !o);
-              }}
-              title={t("voice.retranscribeTooltip")}
-              className={`flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] transition-colors disabled:opacity-60 ${
-                retranscribeMenuOpen
-                  ? "bg-[var(--mote-active)] text-[var(--mote-accent)]"
-                  : "text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-              }`}
-            >
-              {isRetranscribingThis ? (
-                <Loader2 className="h-3 w-3 animate-spin text-[var(--mote-accent)]" />
-              ) : (
-                <RefreshCw className="h-3 w-3" />
-              )}
-              <span>
-                {isRetranscribingThis ? t("voice.retranscribing") : t("voice.retranscribe")}
-              </span>
-              {!isRetranscribingThis && <ChevronDown className="h-3 w-3 opacity-65" />}
-            </button>
-
-            {retranscribeMenuOpen && (
-              <div className="anim-qc-enter absolute right-0 top-8 z-40 w-64 overflow-hidden rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] shadow-[var(--mote-shadow-float)]">
-                <div className="border-b border-[var(--mote-border)] px-3 py-2">
-                  <div className="text-[11.5px] font-medium text-[var(--mote-text)]">
-                    {t("voice.chooseEngineTitle")}
-                  </div>
-                  <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
-                    {t("voice.chooseEngineSubtitle")}
-                  </div>
-                </div>
-
-                <div className="space-y-0.5 p-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!lightAsrDownloaded) {
-                        setRetranscribeMenuOpen(false);
-                        useMoteStore.getState().showNotice(t("voice.lightNotReadyNotice"));
-                        useMoteStore.getState().openSettings("voice");
-                        return;
-                      }
-                      void handleRetranscribe("sense-voice-small-int8");
-                    }}
-                    className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
-                      lightAsrDownloaded
-                        ? "hover:bg-[var(--mote-hover)]"
-                        : "opacity-60 hover:bg-[var(--mote-hover)]/60"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12px] font-medium text-[var(--mote-text)]">
-                        {t("voice.retranscribeLight")}
-                      </span>
-                      {!lightAsrDownloaded && (
-                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
-                          {t("voice.goDownload")}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
-                      {lightAsrDownloaded
-                        ? t("voice.lightReadyDesc")
-                        : t("voice.lightMissingDesc")}
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!highAsrDownloaded) {
-                        setRetranscribeMenuOpen(false);
-                        useMoteStore.getState().showNotice(t("voice.highNotReadyNotice"));
-                        useMoteStore.getState().openSettings("voice");
-                        return;
-                      }
-                      void handleRetranscribe("fun-asr-nano-2512-int8");
-                    }}
-                    className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
-                      highAsrDownloaded
-                        ? "hover:bg-[var(--mote-hover)]"
-                        : "opacity-60 hover:bg-[var(--mote-hover)]/60"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12px] font-medium text-[var(--mote-text)]">
-                        {t("voice.retranscribeHigh")}
-                      </span>
-                      {!highAsrDownloaded && (
-                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
-                          {t("voice.goDownload")}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
-                      {highAsrDownloaded
-                        ? t("voice.highReadyDesc")
-                        : t("voice.highMissingDesc")}
-                    </div>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!remoteAsrConfigured) {
-                        setRetranscribeMenuOpen(false);
-                        useMoteStore.getState().showNotice(t("voice.cloudNotReadyNotice"));
-                        useMoteStore.getState().openSettings("voice");
-                        return;
-                      }
-                      void handleRetranscribe("remote-api");
-                    }}
-                    className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
-                      remoteAsrConfigured
-                        ? "hover:bg-[var(--mote-hover)]"
-                        : "opacity-60 hover:bg-[var(--mote-hover)]/60"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12px] font-medium text-[var(--mote-text)]">
-                        {t("voice.retranscribeCloud")}
-                      </span>
-                      {!remoteAsrConfigured && (
-                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
-                          {t("voice.goConfig")}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 truncate text-[10.5px] text-[var(--mote-text-muted)]">
-                      {remoteAsrConfigured
-                        ? `${config?.asr_api_model || t("voice.openaiCompatibleApi")}`
-                        : t("voice.cloudMissingDesc")}
-                    </div>
-                  </button>
-                </div>
+          <div ref={templateMenuRef} className="relative flex items-center">
+            {isGeneratingThis ? (
+              <div className="flex items-center overflow-hidden rounded-lg border border-[var(--mote-accent)]/30 bg-[var(--mote-accent-soft)]">
+                <span className="flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-medium text-[var(--mote-accent)]">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  <span>{t("voice.summarizing")}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    useMoteStore.getState().cancelGenerateSummary(noteId)
+                  }
+                  title={t("voice.stopGeneratingTooltip")}
+                  aria-label={t("voice.stopGeneratingTooltip")}
+                  className="flex items-center gap-1 border-l border-[var(--mote-accent)]/25 px-2 py-1 text-[11px] font-medium text-[var(--mote-danger)] transition-colors hover:bg-[var(--mote-danger-soft)]"
+                >
+                  <Square className="h-2.5 w-2.5 fill-current" />
+                  <span>{t("voice.stopGenerating")}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center overflow-hidden rounded-lg border border-[var(--mote-accent)]/30 bg-[var(--mote-accent-soft)]">
+                <button
+                  type="button"
+                  disabled={isRetranscribingThis}
+                  onClick={() => {
+                    setTemplateMenuOpen(false);
+                    setRetranscribeMenuOpen(false);
+                    void runGenerateSummary();
+                  }}
+                  title={
+                    defaultTemplate
+                      ? t("voice.generateWithDefaultTooltip", {
+                          name: defaultTemplate.name,
+                        })
+                      : t("voice.generateSummary")
+                  }
+                  className="flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-medium text-[var(--mote-accent)] transition-colors hover:bg-[var(--mote-accent)] hover:text-white disabled:opacity-55"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>
+                    {usedTemplate
+                      ? t("voice.regenerateSummary")
+                      : t("voice.generateSummary")}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isRetranscribingThis}
+                  onClick={() => {
+                    setRetranscribeMenuOpen(false);
+                    if (templates.length === 0) {
+                      void useMoteStore.getState().refreshTemplates();
+                    }
+                    if (!templateMenuOpen) {
+                      // 展开前先刷盘活跃编辑器，确保「结合我的手记生成」开关反映最新手记
+                      void useMoteStore.getState().flushActiveEditorForNote(noteId);
+                    }
+                    setTemplateMenuOpen((o) => !o);
+                  }}
+                  title={t("voice.chooseTemplateTooltip")}
+                  aria-label={t("voice.chooseTemplateTooltip")}
+                  className="flex items-center justify-center border-l border-[var(--mote-accent)]/25 px-1.5 py-1 text-[var(--mote-accent)] transition-colors hover:bg-[var(--mote-accent)] hover:text-white disabled:opacity-55"
+                >
+                  <ChevronDown className="h-3 w-3" />
+                </button>
               </div>
             )}
-          </div>
-        )}
-
-        {!readOnly && currentRecording && (
-          <div ref={templateMenuRef} className="relative">
-            <button
-              type="button"
-              disabled={isGeneratingThis || isRetranscribingThis}
-              onClick={() => {
-                if (templates.length === 0) {
-                  void useMoteStore.getState().refreshTemplates();
-                }
-                if (!templateMenuOpen) {
-                  // 展开前先刷盘活跃编辑器，确保「结合我的手记生成」开关反映最新手记
-                  void useMoteStore.getState().flushActiveEditorForNote(noteId);
-                }
-                setTemplateMenuOpen((o) => !o);
-              }}
-              className="flex items-center gap-1 rounded-lg border border-[var(--mote-accent)]/30 bg-[var(--mote-accent-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mote-accent)] transition-colors hover:bg-[var(--mote-accent)] hover:text-white disabled:opacity-55"
-            >
-              {isGeneratingThis ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : (
-                <Sparkles className="h-3 w-3" />
-              )}
-              <span>
-                {isGeneratingThis
-                  ? t("voice.summarizing")
-                  : usedTemplate
-                    ? t("voice.regenerateSummary")
-                    : t("voice.generateSummary")}
-              </span>
-              <ChevronDown className="h-3 w-3 opacity-75" />
-            </button>
 
             {templateMenuOpen && (
               <div className="anim-qc-enter absolute right-0 top-8 z-40 w-72 overflow-hidden rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] shadow-[var(--mote-shadow-float)]">
@@ -1412,37 +1382,22 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                           type="button"
                           onClick={() => {
                             setTemplateMenuOpen(false);
-                            if (!hasLlmConfigured) {
-                              useMoteStore.getState().showNotice(t("voice.needLlmNotice"));
-                              useMoteStore.getState().openSettings("ai");
-                              return;
-                            }
-                            const recId = currentRecording.id;
-                            void (async () => {
-                              const store = useMoteStore.getState();
-                              await store.flushActiveEditorForNote(noteId);
-                              const freshState = useMoteStore.getState();
-                              const latestBody =
-                                freshState.focusModalNote?.meta.id === noteId
-                                  ? freshState.focusModalNote.body
-                                  : (freshState.cardsById[noteId]?.body ?? "");
-                              const latestHasHandNotes =
-                                parseNoteSections(latestBody).hasHandNotes;
-                              await freshState.generateSummary({
-                                noteId,
-                                recordingId: recId,
-                                templateId: tpl.id,
-                                applyMode: "replace-summary-block",
-                                writingStyle: selectedStyle,
-                                includeUserNotes: latestHasHandNotes ? includeUserNotes : false,
-                              });
-                            })();
+                            void runGenerateSummary(tpl.id);
                           }}
                           className="w-full rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[var(--mote-hover)]"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-[12px] font-medium text-[var(--mote-text)]">
-                              {tpl.name}
+                            <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-[var(--mote-text)]">
+                              <span className="truncate">{tpl.name}</span>
+                              {tpl.has_docx_template && (
+                                <span
+                                  title={t("export.masterTooltip")}
+                                  aria-label={t("export.masterTooltip")}
+                                  className="inline-flex shrink-0 items-center text-sky-600 dark:text-sky-400"
+                                >
+                                  <FileSpreadsheet className="h-3.5 w-3.5" />
+                                </span>
+                              )}
                             </span>
                             <div className="flex shrink-0 items-center gap-1">
                               {boundStyleName && (
@@ -1481,6 +1436,157 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                     className="text-[11px] text-[var(--mote-text-muted)] hover:text-[var(--mote-accent)]"
                   >
                     {t("voice.manageTemplates")}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {!readOnly && currentRecording && (
+          <div ref={retranscribeMenuRef} className="relative">
+            <button
+              type="button"
+              disabled={isRetranscribingThis}
+              onClick={() => {
+                setTemplateMenuOpen(false);
+                if (!asrPresetsSnapshot) {
+                  void useMoteStore.getState().refreshAsrPresetsSnapshot();
+                }
+                setRetranscribeMenuOpen((o) => !o);
+              }}
+              title={
+                isRetranscribingThis
+                  ? t("voice.retranscribing")
+                  : t("voice.moreActionsTooltip")
+              }
+              aria-label={t("voice.moreActionsTooltip")}
+              className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors disabled:opacity-60 ${
+                retranscribeMenuOpen
+                  ? "bg-[var(--mote-active)] text-[var(--mote-accent)]"
+                  : "text-[var(--mote-text-secondary)] hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+              }`}
+            >
+              {isRetranscribingThis ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--mote-accent)]" />
+              ) : (
+                <MoreHorizontal className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            {retranscribeMenuOpen && (
+              <div className="anim-qc-enter absolute right-0 top-8 z-40 w-64 overflow-hidden rounded-xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] shadow-[var(--mote-shadow-float)]">
+                <div className="border-b border-[var(--mote-border)] px-3 py-2">
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-[var(--mote-text)]">
+                    <RefreshCw className="h-3 w-3 text-[var(--mote-text-muted)]" />
+                    <span>{t("voice.chooseEngineTitle")}</span>
+                  </div>
+                  <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
+                    {t("voice.chooseEngineSubtitle")}
+                  </div>
+                </div>
+
+                <div className="space-y-0.5 p-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!lightAsrDownloaded) {
+                        setRetranscribeMenuOpen(false);
+                        useMoteStore.getState().showNotice(t("voice.lightNotReadyNotice"));
+                        useMoteStore.getState().openSettings("voice");
+                        return;
+                      }
+                      void handleRetranscribe("sense-voice-small-int8");
+                    }}
+                    className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      lightAsrDownloaded
+                        ? "hover:bg-[var(--mote-hover)]"
+                        : "opacity-60 hover:bg-[var(--mote-hover)]/60"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium text-[var(--mote-text)]">
+                        {t("voice.retranscribeLight")}
+                      </span>
+                      {!lightAsrDownloaded && (
+                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
+                          {t("voice.goDownload")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
+                      {lightAsrDownloaded
+                        ? t("voice.lightReadyDesc")
+                        : t("voice.lightMissingDesc")}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!highAsrDownloaded) {
+                        setRetranscribeMenuOpen(false);
+                        useMoteStore.getState().showNotice(t("voice.highNotReadyNotice"));
+                        useMoteStore.getState().openSettings("voice");
+                        return;
+                      }
+                      void handleRetranscribe("fun-asr-nano-2512-int8");
+                    }}
+                    className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      highAsrDownloaded
+                        ? "hover:bg-[var(--mote-hover)]"
+                        : "opacity-60 hover:bg-[var(--mote-hover)]/60"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium text-[var(--mote-text)]">
+                        {t("voice.retranscribeHigh")}
+                      </span>
+                      {!highAsrDownloaded && (
+                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
+                          {t("voice.goDownload")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] text-[var(--mote-text-muted)]">
+                      {highAsrDownloaded
+                        ? t("voice.highReadyDesc")
+                        : t("voice.highMissingDesc")}
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!remoteAsrConfigured) {
+                        setRetranscribeMenuOpen(false);
+                        useMoteStore.getState().showNotice(t("voice.cloudNotReadyNotice"));
+                        useMoteStore.getState().openSettings("voice");
+                        return;
+                      }
+                      void handleRetranscribe("remote-api");
+                    }}
+                    className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      remoteAsrConfigured
+                        ? "hover:bg-[var(--mote-hover)]"
+                        : "opacity-60 hover:bg-[var(--mote-hover)]/60"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-medium text-[var(--mote-text)]">
+                        {t("voice.retranscribeCloud")}
+                      </span>
+                      {!remoteAsrConfigured && (
+                        <span className="shrink-0 rounded bg-[var(--mote-hover)] px-1.5 py-0.5 text-[10px] text-[var(--mote-text-muted)]">
+                          {t("voice.goConfig")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate text-[10.5px] text-[var(--mote-text-muted)]">
+                      {remoteAsrConfigured
+                        ? `${config?.asr_api_model || t("voice.openaiCompatibleApi")}`
+                        : t("voice.cloudMissingDesc")}
+                    </div>
                   </button>
                 </div>
               </div>
@@ -1667,7 +1773,11 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
                 {t("voice.emptyTranscript")}
               </div>
             ) : (
-              <TranscriptSegmentList
+              <SyncedTranscriptSegmentList
+                noteId={noteId}
+                recordingId={currentRecId}
+                isActiveTrack={isActiveTrack}
+                isPlaying={playing}
                 segments={transcriptData.segments}
                 scrollElement={transcriptScrollEl}
                 onSeek={handleSeekFromSegment}
@@ -1683,16 +1793,167 @@ const PlaybackVoiceBar = React.memo(function PlaybackVoiceBar({
 
 const VIRTUAL_TRANSCRIPT_THRESHOLD = 120;
 
-const VirtualizedTranscriptRows = React.memo(function VirtualizedTranscriptRows({
+/**
+ * 二分查找当前播放毫秒对应的逐字稿句索引（仅跨句变化时变更返回值）。
+ */
+function findActiveTranscriptIndex(
+  segments: TranscriptSegment[],
+  timeMs: number,
+): number {
+  const n = segments.length;
+  if (n === 0 || !Number.isFinite(timeMs) || timeMs < 0) return -1;
+  if (timeMs < segments[0].start_ms) return -1;
+
+  let lo = 0;
+  let hi = n - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (segments[mid].start_ms <= timeMs) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (candidate < 0) return -1;
+  const seg = segments[candidate];
+  if (candidate === n - 1 && seg.end_ms > 0 && timeMs > seg.end_ms + 2500) {
+    return -1;
+  }
+  return candidate;
+}
+
+/**
+ * 隔离听写双向同步订阅：
+ * 通过 useAudioPlaybackSelector 将 4Hz currentTime 折叠为整数 activeIndex，
+ * 仅在跨越句子边界时触发重绘，并在播放中平滑跟读（用户手动滚轮回翻时自动让出滚动权 4 秒）。
+ */
+const SyncedTranscriptSegmentList = React.memo(function SyncedTranscriptSegmentList({
+  noteId,
+  recordingId,
+  isActiveTrack,
+  isPlaying,
   segments,
   scrollElement,
   onSeek,
   keyPrefix,
 }: {
+  noteId: string;
+  recordingId: string | null;
+  isActiveTrack: boolean;
+  isPlaying: boolean;
   segments: TranscriptSegment[];
   scrollElement: HTMLDivElement | null;
   onSeek?: (seconds: number) => void;
   keyPrefix: string;
+}) {
+  const userScrollPauseUntilRef = useRef<number>(0);
+
+  const activeIndex = useAudioPlaybackSelector<number>((snap) => {
+    if (
+      !isActiveTrack ||
+      !recordingId ||
+      snap.noteId !== noteId ||
+      snap.recordingId !== recordingId
+    ) {
+      return -1;
+    }
+    if (!snap.playing && snap.currentTime <= 0.05) {
+      return -1;
+    }
+    return findActiveTranscriptIndex(segments, Math.round(snap.currentTime * 1000));
+  });
+
+  // 监测用户主动滚动逐字稿抽屉，4 秒内暂停自动跟读，绝不和用户抢滚动条
+  useEffect(() => {
+    if (!scrollElement) return;
+    const pauseAutoFollow = () => {
+      userScrollPauseUntilRef.current = Date.now() + 4000;
+    };
+    scrollElement.addEventListener("wheel", pauseAutoFollow, { passive: true });
+    scrollElement.addEventListener("pointerdown", pauseAutoFollow, {
+      passive: true,
+    });
+    scrollElement.addEventListener("touchstart", pauseAutoFollow, {
+      passive: true,
+    });
+    return () => {
+      scrollElement.removeEventListener("wheel", pauseAutoFollow);
+      scrollElement.removeEventListener("pointerdown", pauseAutoFollow);
+      scrollElement.removeEventListener("touchstart", pauseAutoFollow);
+    };
+  }, [scrollElement]);
+
+  const handleSeekAndFollow = useCallback(
+    (seconds: number) => {
+      userScrollPauseUntilRef.current = 0;
+      onSeek?.(seconds);
+    },
+    [onSeek],
+  );
+
+  // 非虚拟列表模式下仅滚动逐字稿抽屉自身（绝不牵动外层瀑布流视口）
+  useEffect(() => {
+    if (
+      segments.length > VIRTUAL_TRANSCRIPT_THRESHOLD ||
+      !isPlaying ||
+      activeIndex < 0 ||
+      !scrollElement
+    ) {
+      return;
+    }
+    if (Date.now() < userScrollPauseUntilRef.current) return;
+    const rowEl = scrollElement.querySelector<HTMLElement>(
+      `[data-seg-index="${activeIndex}"]`,
+    );
+    if (!rowEl) return;
+    const scrollerRect = scrollElement.getBoundingClientRect();
+    const rowRect = rowEl.getBoundingClientRect();
+    const fullyInView =
+      rowRect.top >= scrollerRect.top + 8 &&
+      rowRect.bottom <= scrollerRect.bottom - 8;
+    if (fullyInView) return;
+    const targetTop =
+      scrollElement.scrollTop +
+      (rowRect.top - scrollerRect.top) -
+      scrollElement.clientHeight / 2 +
+      rowRect.height / 2;
+    scrollElement.scrollTo({
+      top: Math.max(0, targetTop),
+      behavior: "smooth",
+    });
+  }, [activeIndex, isPlaying, scrollElement, segments.length]);
+
+  return (
+    <TranscriptSegmentList
+      segments={segments}
+      scrollElement={scrollElement}
+      onSeek={handleSeekAndFollow}
+      keyPrefix={keyPrefix}
+      activeIndex={activeIndex}
+      autoFollowActive={isPlaying}
+      userScrollPauseUntilRef={userScrollPauseUntilRef}
+    />
+  );
+});
+
+const VirtualizedTranscriptRows = React.memo(function VirtualizedTranscriptRows({
+  segments,
+  scrollElement,
+  onSeek,
+  keyPrefix,
+  activeIndex = -1,
+  autoFollowActive = false,
+  userScrollPauseUntilRef,
+}: {
+  segments: TranscriptSegment[];
+  scrollElement: HTMLDivElement | null;
+  onSeek?: (seconds: number) => void;
+  keyPrefix: string;
+  activeIndex?: number;
+  autoFollowActive?: boolean;
+  userScrollPauseUntilRef?: React.RefObject<number>;
 }) {
   const virtualizer = useVirtualizer({
     count: segments.length,
@@ -1702,6 +1963,20 @@ const VirtualizedTranscriptRows = React.memo(function VirtualizedTranscriptRows(
     getItemKey: (index) => `${keyPrefix}-${segments[index]?.start_ms ?? index}-${index}`,
     measureElement: (el) => el.getBoundingClientRect().height || 44,
   });
+
+  useEffect(() => {
+    if (!autoFollowActive || activeIndex < 0) return;
+    if (
+      userScrollPauseUntilRef?.current &&
+      Date.now() < userScrollPauseUntilRef.current
+    ) {
+      return;
+    }
+    virtualizer.scrollToIndex(activeIndex, {
+      align: "center",
+      behavior: "smooth",
+    });
+  }, [activeIndex, autoFollowActive, userScrollPauseUntilRef, virtualizer]);
 
   return (
     <div
@@ -1715,11 +1990,16 @@ const VirtualizedTranscriptRows = React.memo(function VirtualizedTranscriptRows(
           <div
             key={row.key}
             data-index={row.index}
+            data-seg-index={row.index}
             ref={virtualizer.measureElement}
             className="absolute left-0 top-0 w-full pb-1.5"
             style={{ transform: `translateY(${row.start}px)` }}
           >
-            <TranscriptSegmentRow seg={seg} onSeek={onSeek} />
+            <TranscriptSegmentRow
+              seg={seg}
+              onSeek={onSeek}
+              isActive={row.index === activeIndex}
+            />
           </div>
         );
       })}
@@ -1732,11 +2012,17 @@ const TranscriptSegmentList = React.memo(function TranscriptSegmentList({
   scrollElement,
   onSeek,
   keyPrefix,
+  activeIndex = -1,
+  autoFollowActive = false,
+  userScrollPauseUntilRef,
 }: {
   segments: TranscriptSegment[];
   scrollElement: HTMLDivElement | null;
   onSeek?: (seconds: number) => void;
   keyPrefix: string;
+  activeIndex?: number;
+  autoFollowActive?: boolean;
+  userScrollPauseUntilRef?: React.RefObject<number>;
 }) {
   if (segments.length > VIRTUAL_TRANSCRIPT_THRESHOLD) {
     return (
@@ -1745,17 +2031,22 @@ const TranscriptSegmentList = React.memo(function TranscriptSegmentList({
         scrollElement={scrollElement}
         onSeek={onSeek}
         keyPrefix={keyPrefix}
+        activeIndex={activeIndex}
+        autoFollowActive={autoFollowActive}
+        userScrollPauseUntilRef={userScrollPauseUntilRef}
       />
     );
   }
   return (
     <div className="space-y-1.5">
       {segments.map((seg, idx) => (
-        <TranscriptSegmentRow
-          key={`${keyPrefix}-${seg.start_ms}-${idx}`}
-          seg={seg}
-          onSeek={onSeek}
-        />
+        <div key={`${keyPrefix}-${seg.start_ms}-${idx}`} data-seg-index={idx}>
+          <TranscriptSegmentRow
+            seg={seg}
+            onSeek={onSeek}
+            isActive={idx === activeIndex}
+          />
+        </div>
       ))}
     </div>
   );
@@ -1764,9 +2055,11 @@ const TranscriptSegmentList = React.memo(function TranscriptSegmentList({
 const TranscriptSegmentRow = React.memo(function TranscriptSegmentRow({
   seg,
   onSeek,
+  isActive = false,
 }: {
   seg: TranscriptSegment;
   onSeek?: (seconds: number) => void;
+  isActive?: boolean;
 }) {
   const meta = trackMeta(seg.track);
   const tsLabel = formatMsTimestamp(seg.start_ms);
@@ -1774,14 +2067,22 @@ const TranscriptSegmentRow = React.memo(function TranscriptSegmentRow({
 
   return (
     <div
-      className={`flex items-start gap-2 rounded-lg px-2 py-1.5 text-[12.5px] leading-relaxed ${meta.bubbleClass}`}
+      className={`flex items-start gap-2 rounded-lg px-2 py-1.5 text-[12.5px] leading-relaxed transition-colors ${
+        isActive
+          ? "bg-[var(--mote-accent-soft)]/60 ring-1 ring-[var(--mote-accent)]/40"
+          : meta.bubbleClass
+      }`}
     >
       {onSeek ? (
         <button
           type="button"
           onClick={() => onSeek(startSec)}
           title={translate("voice.jumpToTime", { time: tsLabel })}
-          className="mt-0.5 shrink-0 rounded bg-[var(--mote-card-fresh)]/80 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--mote-accent)] ring-1 ring-[var(--mote-border)] transition-colors hover:bg-[var(--mote-accent)] hover:text-white"
+          className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums transition-colors ${
+            isActive
+              ? "bg-[var(--mote-accent)] text-white"
+              : "bg-[var(--mote-card-fresh)]/80 text-[var(--mote-accent)] ring-1 ring-[var(--mote-border)] hover:bg-[var(--mote-accent)] hover:text-white"
+          }`}
         >
           {tsLabel}
         </button>

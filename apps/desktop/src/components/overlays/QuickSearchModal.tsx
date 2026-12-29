@@ -16,8 +16,10 @@ import {
   Check,
   Pin,
   Layers,
+  ArrowUpRight,
+  FilePlus2,
 } from "lucide-react";
-import { useMoteStore } from "@/store/useMoteStore";
+import { EMPTY_LENS, useMoteStore } from "@/store/useMoteStore";
 import { moteApi } from "@/lib/moteApi";
 import { formatRelativeTime, isImeComposing } from "@/lib/ime";
 import { translate, useI18n } from "@/i18n";
@@ -31,6 +33,8 @@ import {
   type ParsedNaturalQuery,
   type SearchHit,
 } from "@/types/mote";
+
+const EMPTY_STREAMS: string[] = [];
 
 interface SearchScopeOption {
   kind: "all" | "topic";
@@ -98,11 +102,12 @@ function formatNoteKindLabel(kind: string): string {
 }
 
 export function QuickSearchModal() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const open = useMoteStore((s) => s.quickSearchOpen);
   const taxonomy = useMoteStore((s) => s.taxonomy);
-  const pinnedStreams = useMoteStore((s) => s.config?.pinned_streams ?? []);
+  const pinnedStreams = useMoteStore((s) => s.config?.pinned_streams ?? EMPTY_STREAMS);
   const setOpen = useMoteStore((s) => s.setQuickSearchOpen);
+  const setView = useMoteStore((s) => s.setView);
   const selectNote = useMoteStore((s) => s.selectNote);
   const createNewNote = useMoteStore((s) => s.createNewNote);
   const showNotice = useMoteStore((s) => s.showNotice);
@@ -120,11 +125,13 @@ export function QuickSearchModal() {
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
 
-  // 问笔记模式状态（含取消序号、实时阶段事件与错误反馈）
+  // 问笔记模式状态（含取消序号、实时阶段事件、流式增量文本与错误反馈）
   const [askLoading, setAskLoading] = useState(false);
   const [askStage, setAskStage] = useState<AskNotesStageEvent | null>(null);
+  const [askStreamText, setAskStreamText] = useState("");
   const [askResult, setAskResult] = useState<AskNotesResponse | null>(null);
   const [askError, setAskError] = useState<string | null>(null);
+  const [savingAnswer, setSavingAnswer] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
   const scopeRef = useRef<HTMLDivElement | null>(null);
@@ -138,11 +145,16 @@ export function QuickSearchModal() {
   const composingRef = useRef(false);
   const askSeqRef = useRef(0);
   const askStageUnsubRef = useRef<(() => void) | null>(null);
+  const askDeltaUnsubRef = useRef<(() => void) | null>(null);
 
   const cleanupAskStageListener = () => {
     if (askStageUnsubRef.current) {
       askStageUnsubRef.current();
       askStageUnsubRef.current = null;
+    }
+    if (askDeltaUnsubRef.current) {
+      askDeltaUnsubRef.current();
+      askDeltaUnsubRef.current = null;
     }
     setAskStage(null);
   };
@@ -153,6 +165,10 @@ export function QuickSearchModal() {
         askStageUnsubRef.current();
         askStageUnsubRef.current = null;
       }
+      if (askDeltaUnsubRef.current) {
+        askDeltaUnsubRef.current();
+        askDeltaUnsubRef.current = null;
+      }
     };
   }, []);
 
@@ -161,6 +177,7 @@ export function QuickSearchModal() {
       askSeqRef.current += 1;
       cleanupAskStageListener();
       setAskLoading(false);
+      setAskStreamText("");
     }
   }, [mode]);
 
@@ -172,6 +189,7 @@ export function QuickSearchModal() {
       parseSeqRef.current += 1;
       cleanupAskStageListener();
       setAskLoading(false);
+      setAskStreamText("");
       setScopeOpen(false);
       setScopeFilter("");
       return;
@@ -201,6 +219,7 @@ export function QuickSearchModal() {
     setIgnoreParsedIntent(false);
     setSelectedIndex(0);
     setAskResult(null);
+    setAskStreamText("");
     setAskError(null);
     setCommittedQuery(query);
     requestAnimationFrame(() => {
@@ -352,11 +371,40 @@ export function QuickSearchModal() {
     askSeqRef.current += 1;
     cleanupAskStageListener();
     setAskLoading(false);
+    setAskStreamText("");
     setAskResult(null);
     setAskError(null);
     requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
+  };
+
+  // 行内 `#流名 ` 前缀快速切换检索流范围（敲空格立即切换，输入 `#xxx` 时给出候选建议）
+  const inlineHashSuggestions = useMemo(() => {
+    const m = query.match(/^#([^\s#　]*)$/);
+    if (!m) return [];
+    const token = m[1].trim().toLowerCase();
+    const topicOptions = allScopeOptions.filter((opt) => opt.kind === "topic");
+    const matched = token
+      ? topicOptions.filter((opt) => opt.name.toLowerCase().includes(token))
+      : topicOptions;
+    return matched.slice(0, 6);
+  }, [query, allScopeOptions]);
+
+  const tryApplyInlineStreamPrefix = (raw: string): string | null => {
+    const m = raw.match(/^#([^\s#　]+)[\s　]+(.*)$/);
+    if (!m) return null;
+    const token = m[1].trim().toLowerCase();
+    const rest = m[2];
+    if (!token) return null;
+    const topicOptions = allScopeOptions.filter((opt) => opt.kind === "topic");
+    const exact = topicOptions.find((opt) => opt.name.toLowerCase() === token);
+    const prefix =
+      exact ??
+      topicOptions.find((opt) => opt.name.toLowerCase().startsWith(token));
+    if (!prefix) return null;
+    applyScopeTopics([prefix.name]);
+    return rest;
   };
 
   // 搜索模式自然语言轻量意图解析（>= 3 字防抖 + seq 竞态保护）
@@ -401,6 +449,7 @@ export function QuickSearchModal() {
       if (isImeComposing(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         if (scopeOpen) {
           setScopeOpen(false);
           requestAnimationFrame(() => inputRef.current?.focus());
@@ -409,8 +458,8 @@ export function QuickSearchModal() {
         }
       }
     };
-    window.addEventListener("keydown", onGlobalKeyDown);
-    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+    window.addEventListener("keydown", onGlobalKeyDown, true);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown, true);
   }, [open, scopeOpen, setOpen]);
 
   const activeParsedIntent =
@@ -587,26 +636,91 @@ export function QuickSearchModal() {
     });
   };
 
+  const handleProjectToStream = async () => {
+    const targetTopic = effectiveTopics[0] ?? null;
+    const targetView = targetTopic
+      ? ({ kind: "topic", topic: targetTopic } as const)
+      : ({ kind: "all" } as const);
+    const effectiveQueryText =
+      activeParsedIntent && !hasIgnoredIntentTopics
+        ? activeParsedIntent.semantic_query.trim()
+        : query.trim();
+    const effectiveNoteKind: NoteKind | null = filters.meetingOnly
+      ? "meeting"
+      : normalizeNoteKindHint(activeParsedIntent?.note_kind_hint);
+    const nextLens = {
+      ...EMPTY_LENS,
+      query: effectiveQueryText,
+      hasTodo: filters.hasTodo || Boolean(activeParsedIntent?.has_todo),
+      hasImage: filters.hasImage,
+      hasCode: filters.hasCode,
+      noteKind: effectiveNoteKind,
+    };
+    const store = useMoteStore.getState();
+    if (store.focusModalNoteId || store.focusModalDraft) {
+      store.closeFocusModal();
+    }
+    setOpen(false);
+    await setView(targetView, nextLens);
+  };
+
+  const handleSaveAskAsNote = async () => {
+    if (!askResult || savingAnswer) return;
+    setSavingAnswer(true);
+    try {
+      const qTitle = query.trim().slice(0, 60);
+      const citationsSection =
+        askResult.citations.length > 0
+          ? `\n\n---\n\n${askResult.citations
+              .map((c) => `- [${c.index}] ${c.title}`)
+              .join("\n")}`
+          : "";
+      const noteBody = `${askResult.answer.trim()}${citationsSection}`;
+      await createNewNote(noteBody, {
+        title: qTitle || null,
+        topics: selectedTopics.length > 0 ? selectedTopics : null,
+        openFocus: true,
+      });
+      setOpen(false);
+    } catch (err) {
+      showNotice(err instanceof Error && err.message ? err.message : t("toast.saveConflict"));
+    } finally {
+      setSavingAnswer(false);
+    }
+  };
+
   const handleAskSubmit = async () => {
     const q = query.trim();
     if (!q || askLoading) return;
     const seq = ++askSeqRef.current;
+    const reqId = `ask-${Date.now()}-${seq}`;
     cleanupAskStageListener();
     setAskLoading(true);
     setAskStage({ stage: "retrieving" });
+    setAskStreamText("");
+    setAskResult(null);
     setAskError(null);
     askStageUnsubRef.current = moteApi.onAskNotesStage((evt) => {
       if (seq !== askSeqRef.current) return;
+      if (evt.request_id && evt.request_id !== reqId) return;
       setAskStage(evt);
+    });
+    askDeltaUnsubRef.current = moteApi.onAskNotesDelta((evt) => {
+      if (seq !== askSeqRef.current || evt.request_id !== reqId) return;
+      if (evt.delta) {
+        setAskStreamText((prev) => prev + evt.delta);
+      }
     });
     try {
       const res = await moteApi.askNotes(
         q,
         5,
         selectedTopics.length > 0 ? selectedTopics : null,
+        reqId,
       );
       if (seq !== askSeqRef.current) return;
       setAskResult(res);
+      setAskStreamText("");
     } catch (err) {
       if (seq !== askSeqRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
@@ -675,6 +789,9 @@ export function QuickSearchModal() {
       if (orderedHits.length > 0) {
         setSelectedIndex((i) => (i - 1 + orderedHits.length) % orderedHits.length);
       }
+    } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      void handleProjectToStream();
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (activeHit) {
@@ -715,6 +832,9 @@ export function QuickSearchModal() {
     const snippetText = hit.snippet.trim();
     const showSnippet =
       snippetText.length > 0 && snippetText !== hit.note.title.trim();
+    const primaryTopic = hit.note.topics.find((tp) => tp.trim().length > 0) ?? null;
+    const isMeeting =
+      Boolean(hit.note.has_audio) || hit.note.note_kind === "meeting";
     return (
       <button
         key={hit.note.id}
@@ -730,22 +850,44 @@ export function QuickSearchModal() {
             : "hover:bg-[var(--mote-hover)]"
         }`}
       >
-        <div className="flex items-baseline justify-between gap-2.5">
-          <span
-            className={`min-w-0 flex-1 truncate text-[13.5px] font-medium ${
-              isSoft ? "text-[var(--mote-text)]/90" : "text-[var(--mote-text)]"
-            }`}
-          >
-            <HighlightText text={hit.note.title} query={highlightQuery} />
-          </span>
-          {isSoft && (
-            <span className="shrink-0 rounded-md border border-[var(--mote-border)] bg-[var(--mote-paper)] px-1.5 py-0.2 text-[10px] font-normal text-[var(--mote-text-muted)]">
-              {t("search.softMatchedBadge")}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            {isMeeting && (
+              <Mic
+                className="h-3 w-3 shrink-0 text-[var(--mote-text-muted)]"
+                strokeWidth={1.8}
+              />
+            )}
+            {hit.note.has_todo && (
+              <CheckSquare
+                className="h-3 w-3 shrink-0 text-[var(--mote-text-muted)]"
+                strokeWidth={1.8}
+              />
+            )}
+            <span
+              className={`min-w-0 flex-1 truncate text-[13.5px] font-medium ${
+                isSoft ? "text-[var(--mote-text)]/90" : "text-[var(--mote-text)]"
+              }`}
+            >
+              <HighlightText text={hit.note.title} query={highlightQuery} />
             </span>
-          )}
-          <span className="shrink-0 text-[11px] tabular-nums text-[var(--mote-text-muted)]">
-            {formatRelativeTime(hit.note.updated_at)}
-          </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {primaryTopic && (
+              <span className="max-w-[96px] truncate rounded bg-[var(--mote-paper)]/85 px-1.5 py-0.5 text-[10.5px] font-normal text-[var(--mote-text-muted)]">
+                #{primaryTopic}
+              </span>
+            )}
+            {isSoft && (
+              <span className="shrink-0 rounded-md border border-[var(--mote-border)] bg-[var(--mote-paper)] px-1.5 py-0.2 text-[10px] font-normal text-[var(--mote-text-muted)]">
+                {t("search.softMatchedBadge")}
+              </span>
+            )}
+            <span className="shrink-0 text-[11px] tabular-nums text-[var(--mote-text-muted)]">
+              {formatRelativeTime(hit.note.updated_at)}
+            </span>
+          </div>
         </div>
         {showSnippet && (
           <p className="mt-0.5 truncate text-[12px] text-[var(--mote-text-secondary)]">
@@ -1003,15 +1145,37 @@ export function QuickSearchModal() {
             onCompositionEnd={(e) => {
               composingRef.current = false;
               const val = e.currentTarget.value;
-              setQuery(val);
-              setCommittedQuery(val);
+              const rest = tryApplyInlineStreamPrefix(val);
+              if (rest !== null) {
+                setQuery(rest);
+                setCommittedQuery(rest);
+              } else {
+                setQuery(val);
+                setCommittedQuery(val);
+              }
             }}
             onValueChange={(val) => {
+              if (!composingRef.current) {
+                const rest = tryApplyInlineStreamPrefix(val);
+                if (rest !== null) {
+                  setQuery(rest);
+                  setCommittedQuery(rest);
+                  if (mode === "ask") {
+                    askSeqRef.current += 1;
+                    cleanupAskStageListener();
+                    setAskLoading(false);
+                    setAskStreamText("");
+                    setAskError(null);
+                  }
+                  return;
+                }
+              }
               setQuery(val);
               if (mode === "ask") {
                 askSeqRef.current += 1;
                 cleanupAskStageListener();
                 setAskLoading(false);
+                setAskStreamText("");
                 setAskError(null);
               }
               if (!composingRef.current) {
@@ -1042,6 +1206,7 @@ export function QuickSearchModal() {
                 askSeqRef.current += 1;
                 cleanupAskStageListener();
                 setAskLoading(false);
+                setAskStreamText("");
                 setAskError(null);
                 inputRef.current?.focus();
               }}
@@ -1065,6 +1230,28 @@ export function QuickSearchModal() {
             <span>{mode === "ask" ? t("search.asking") : t("search.ask")}</span>
           </button>
         </div>
+
+        {/* 行内 `#流名` 快速切换提示条 */}
+        {inlineHashSuggestions.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1 border-b border-[var(--mote-border)]/70 bg-[var(--mote-paper)]/70 px-3.5 py-1.5">
+            <Hash className="h-3 w-3 shrink-0 text-[var(--mote-accent)]" strokeWidth={2} />
+            {inlineHashSuggestions.map((opt) => (
+              <button
+                key={opt.name}
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  applyScopeTopics([opt.name]);
+                  setQuery("");
+                  setCommittedQuery("");
+                }}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--mote-border)] bg-[var(--mote-card-fresh)] px-2 text-[11.5px] text-[var(--mote-text)] transition-colors hover:border-[var(--mote-accent)]/50 hover:bg-[var(--mote-accent-soft)] hover:text-[var(--mote-accent)]"
+              >
+                <span>#{opt.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* 搜索模式轻筛选条（会议纪要 / 待办 / 图片 / 代码） */}
         {mode === "search" && (
@@ -1148,7 +1335,8 @@ export function QuickSearchModal() {
 
         {/* 主体 */}
         {mode === "search" ? (
-          <Command.List className="mote-scroll min-h-0 flex-1 overflow-y-auto rounded-b-2xl p-1.5">
+          <>
+          <Command.List className="mote-scroll min-h-0 flex-1 overflow-y-auto p-1.5">
             {orderedHits.length === 0 ? (
               <div className="flex flex-col items-center justify-center px-4 py-10 text-center">
                 <p className="text-[12.5px] text-[var(--mote-text-muted)]">
@@ -1222,6 +1410,30 @@ export function QuickSearchModal() {
               </>
             )}
           </Command.List>
+
+          {/* 底部投影栏：一键将当前搜索词/流范围/筛选条件投影到主瀑布流视图（突破 24 条上限） */}
+          {(query.trim().length > 0 || hasExplicitScope || hasActiveFilters) && (
+            <div className="flex shrink-0 items-center justify-between gap-2 rounded-b-2xl border-t border-[var(--mote-border)]/80 bg-[var(--mote-paper)]/65 px-3.5 py-2 text-[11.5px] text-[var(--mote-text-muted)]">
+              <span className="truncate">
+                {locale === "en"
+                  ? "Type #stream + space to switch scope"
+                  : "输入 #流名 + 空格 可快速切换检索流"}
+              </span>
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => void handleProjectToStream()}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--mote-accent-soft)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--mote-accent)] transition-opacity hover:opacity-85"
+              >
+                <span>
+                  {locale === "en" ? "Open in stream" : "在瀑布流中查看全部"}
+                </span>
+                <span className="font-mono text-[10.5px] opacity-80">⌘↵</span>
+                <ArrowUpRight className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+          </>
         ) : (
           <div className="mote-scroll min-h-0 flex-1 overflow-y-auto rounded-b-2xl p-4">
             {askError ? (
@@ -1237,18 +1449,31 @@ export function QuickSearchModal() {
                 </p>
               </div>
             ) : askLoading ? (
-              <div className="flex items-center justify-center gap-2 py-10 text-[12.5px] text-[var(--mote-text-muted)]">
-                <span className="anim-breathe h-2 w-2 rounded-full bg-[var(--mote-accent)]" />
-                <span>
-                  {askStage?.stage === "retrieving"
-                    ? t("search.askStageRetrieving")
-                    : askStage?.stage === "reranking"
-                      ? t("search.askStageReranking")
-                      : askStage?.stage === "generating"
-                        ? t("search.askStageGenerating")
-                        : t("search.askLoading")}
-                </span>
-              </div>
+              askStreamText.length > 0 ? (
+                <div className="rounded-xl border border-[var(--mote-border)] bg-[var(--mote-paper)] p-3.5">
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px] text-[var(--mote-text-muted)]">
+                    <span className="anim-breathe h-1.5 w-1.5 rounded-full bg-[var(--mote-accent)]" />
+                    <span>{t("search.askStageGenerating")}</span>
+                  </div>
+                  <div className="whitespace-pre-wrap text-[13px] leading-[1.75] text-[var(--mote-text)]">
+                    {askStreamText}
+                    <span className="ml-0.5 inline-block h-[14px] w-[2px] animate-pulse bg-[var(--mote-accent)] align-middle" />
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-center justify-center gap-2 py-10 text-[12.5px] text-[var(--mote-text-muted)]">
+                  <span className="anim-breathe h-2 w-2 rounded-full bg-[var(--mote-accent)]" />
+                  <span>
+                    {askStage?.stage === "retrieving"
+                      ? t("search.askStageRetrieving")
+                      : askStage?.stage === "reranking"
+                        ? t("search.askStageReranking")
+                        : askStage?.stage === "generating"
+                          ? t("search.askStageGenerating")
+                          : t("search.askLoading")}
+                  </span>
+                </div>
+              )
             ) : (
               askResult && (
                 <div className="space-y-3">
@@ -1263,27 +1488,40 @@ export function QuickSearchModal() {
                   )}
 
                   <div className="rounded-xl border border-[var(--mote-border)] bg-[var(--mote-paper)] p-3.5">
-                    <div className="mb-1.5 flex items-center justify-between text-[11px] text-[var(--mote-text-muted)]">
+                    <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-[var(--mote-text-muted)]">
                       <span>
                         {askResult.used_llm
                           ? t("search.askByLlm")
                           : t("search.askByLocal")}
                       </span>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            await navigator.clipboard.writeText(askResult.answer);
-                            showNotice(t("search.copiedAnswer"));
-                          } catch {
-                            showNotice(t("search.copyFailed"));
-                          }
-                        }}
-                        className="flex items-center gap-1 text-[var(--mote-accent)] hover:underline"
-                      >
-                        <Copy className="h-3 w-3" />
-                        <span>{t("common.copy")}</span>
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={savingAnswer}
+                          onClick={() => void handleSaveAskAsNote()}
+                          className="flex items-center gap-1 text-[var(--mote-accent)] hover:underline disabled:opacity-50"
+                        >
+                          <FilePlus2 className="h-3 w-3" />
+                          <span>
+                            {locale === "en" ? "Save as note" : "存为新笔记"}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(askResult.answer);
+                              showNotice(t("search.copiedAnswer"));
+                            } catch {
+                              showNotice(t("search.copyFailed"));
+                            }
+                          }}
+                          className="flex items-center gap-1 text-[var(--mote-accent)] hover:underline"
+                        >
+                          <Copy className="h-3 w-3" />
+                          <span>{t("common.copy")}</span>
+                        </button>
+                      </div>
                     </div>
                     <div className="whitespace-pre-wrap text-[13px] leading-[1.75] text-[var(--mote-text)]">
                       {renderAnswerWithCitations(askResult.answer, askResult.citations, (id) => {

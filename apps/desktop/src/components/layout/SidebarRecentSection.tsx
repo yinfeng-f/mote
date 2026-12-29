@@ -10,12 +10,14 @@ import {
   Mic,
   Trash2,
 } from "lucide-react";
-import { RECENT_DEFAULT_LIMIT, useMoteStore } from "@/store/useMoteStore";
+import { useMoteStore } from "@/store/useMoteStore";
 import { openContextMenu } from "@/components/overlays/ContextMenu";
 import { moteApi } from "@/lib/moteApi";
 import { formatRelativeTime } from "@/lib/ime";
 import { useI18n } from "@/i18n";
 import type { NoteSummary } from "@/types/mote";
+
+const RECENT_COMPACT_LIMIT = 5;
 
 interface SidebarRecentSectionProps {
   open: boolean;
@@ -57,11 +59,11 @@ export function SidebarRecentSection({
     if (expandedAll) {
       return recentNotes;
     }
-    return recentNotes.slice(0, RECENT_DEFAULT_LIMIT);
+    return recentNotes.slice(0, RECENT_COMPACT_LIMIT);
   }, [recentNotes, expandedAll]);
 
   const hasOverflowBeyondDefault =
-    recentNotes.length > RECENT_DEFAULT_LIMIT || recentHasMore;
+    recentNotes.length > RECENT_COMPACT_LIMIT || recentHasMore;
 
   const activeNoteId = !settingsOpen
     ? (focusModalNoteId ?? editingCardId ?? highlightedCardId)
@@ -69,7 +71,7 @@ export function SidebarRecentSection({
 
   const handleExpandMore = () => {
     setExpandedAll(true);
-    if (recentNotes.length <= RECENT_DEFAULT_LIMIT && recentHasMore) {
+    if (recentNotes.length <= RECENT_COMPACT_LIMIT && recentHasMore) {
       void loadMoreRecentNotes();
     }
   };
@@ -180,7 +182,7 @@ export function SidebarRecentSection({
           <button
             type="button"
             onClick={handleCollapseToDefault}
-            title={t("sidebar.recentShowLess")}
+            title={t("common.collapse")}
             className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
           >
             <ChevronUp className="h-3.5 w-3.5" strokeWidth={1.8} />
@@ -212,7 +214,7 @@ export function SidebarRecentSection({
                 />
               ))}
 
-              {/* 默认 10 条截断后的「展开更多」入口 */}
+              {/* 默认 5 条截断后的「展开更多」入口 */}
               {!expandedAll && hasOverflowBeyondDefault && (
                 <button
                   type="button"
@@ -242,14 +244,14 @@ export function SidebarRecentSection({
                     </button>
                   ) : null}
 
-                  {recentNotes.length > RECENT_DEFAULT_LIMIT && (
+                  {recentNotes.length > RECENT_COMPACT_LIMIT && (
                     <button
                       type="button"
                       onClick={handleCollapseToDefault}
                       className="flex w-full items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-[var(--mote-text-muted)]/85 transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text-secondary)]"
                     >
                       <ChevronUp className="h-3 w-3 shrink-0" />
-                      <span>{t("sidebar.recentShowLess")}</span>
+                      <span>{t("common.collapse")}</span>
                     </button>
                   )}
                 </>

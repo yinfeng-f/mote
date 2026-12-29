@@ -16,6 +16,7 @@ import {
   FileAudio,
   NotebookPen,
   FileText,
+  FileSpreadsheet,
   Loader2,
   History,
   HelpCircle,
@@ -28,6 +29,8 @@ import { SafeMarkdownPreview } from "@/components/stream/SafeMarkdownPreview";
 import { CardVoiceBar } from "@/components/voice/CardVoiceBar";
 import { useMoteStore } from "@/store/useMoteStore";
 import { useI18n } from "@/i18n";
+import { zh } from "@/i18n/zh";
+import { en } from "@/i18n/en";
 import { isImeComposing } from "@/lib/ime";
 import { splitCardBody } from "@/lib/cardSplit";
 import {
@@ -98,10 +101,17 @@ function hasMeaningfulDraftContent(body: string, title: string | null): boolean 
   return Boolean(body.trim() || (title ?? "").trim());
 }
 
+const UNTITLED_PLACEHOLDERS = new Set<string>([
+  zh["common.untitled"],
+  zh["common.untitledShort"],
+  en["common.untitled"],
+  en["common.untitledShort"],
+]);
+
 /** 解析放大专注视图顶栏应当展示的标题（与卡片列表显示规则一致，AI/自动标题同样带入，仅跳过占位与单行纯正文重复） */
 function resolveFocusDisplayTitle(note: Note): string {
   const title = (note.meta.title ?? "").trim();
-  if (!title || title === "无标题笔记" || title === "无标题") {
+  if (!title || UNTITLED_PLACEHOLDERS.has(title)) {
     return "";
   }
   if (note.meta.title_source === "auto" && title === note.body.trim()) {
@@ -125,7 +135,7 @@ const FocusSummaryStreamPreview = React.memo(function FocusSummaryStreamPreview(
   const { t } = useI18n();
   const preview = useMoteStore((s) => s.generatingSummary?.preview ?? "");
   return (
-    <div className="min-h-[52vh]">
+    <div className="mote-scroll min-h-0 flex-1 overflow-y-auto pb-16">
       <div className="mb-3 flex items-center gap-2 rounded-lg bg-[var(--mote-accent-soft)]/50 px-3 py-2 text-[12px] text-[var(--mote-accent)]">
         <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
         <span>{t("focus.streamingRightHint")}</span>
@@ -210,6 +220,7 @@ export function FocusEditorModal() {
   const draftRef = useRef<PendingFocusDraft | null>(null);
   const handNotesRef = useRef<string>("");
   const generatedDocRef = useRef<string | null>(null);
+  const titleComposingRef = useRef(false);
   const lastHandledSyncNonceRef = useRef(0);
   const materializeInFlightRef = useRef<{
     sessionKey: string;
@@ -285,6 +296,11 @@ export function FocusEditorModal() {
     [createNewNote, saveCardContent, showNotice, t],
   );
 
+  const flushInFlightRef = useRef<{
+    sessionKey: string;
+    promise: Promise<string | null>;
+  } | null>(null);
+
   const flushDraftSnapshot = useCallback(
     async (
       snapshot: PendingFocusDraft | null,
@@ -297,6 +313,11 @@ export function FocusEditorModal() {
       if (!snapshot || snapshot.isTrash) {
         return snapshot?.noteId ?? null;
       }
+
+      const prevInFlight =
+        flushInFlightRef.current?.sessionKey === snapshot.sessionKey
+          ? flushInFlightRef.current.promise
+          : null;
 
       const saveOpts = opts?.urgent ? { urgent: true } : undefined;
 
@@ -311,17 +332,33 @@ export function FocusEditorModal() {
         }
         if (!snapshot.dirty || !hasMeaningfulDraftContent(snapshot.body, snapshot.title)) {
           snapshot.dirty = false;
-          return null;
+          return prevInFlight ? await prevInFlight : null;
         }
         return materializeDraftSnapshot(snapshot);
       }
 
       if (!snapshot.dirty) {
-        return snapshot.noteId;
+        return prevInFlight ? await prevInFlight : snapshot.noteId;
       }
       snapshot.dirty = false;
-      await saveCardContent(snapshot.noteId, snapshot.body, snapshot.title, saveOpts);
-      return snapshot.noteId;
+      const runPromise = (async () => {
+        if (prevInFlight) {
+          await prevInFlight.catch(() => null);
+        }
+        await saveCardContent(snapshot.noteId!, snapshot.body, snapshot.title, saveOpts);
+        return snapshot.noteId;
+      })();
+      flushInFlightRef.current = {
+        sessionKey: snapshot.sessionKey,
+        promise: runPromise,
+      };
+      try {
+        return await runPromise;
+      } finally {
+        if (flushInFlightRef.current?.promise === runPromise) {
+          flushInFlightRef.current = null;
+        }
+      }
     },
     [materializeDraftSnapshot, saveCardContent],
   );
@@ -424,6 +461,7 @@ export function FocusEditorModal() {
     }
 
     setStateSessionKey(sessionKey);
+    titleComposingRef.current = false;
     setQuestionInsightsOpen(false);
     setConfirmPurge(false);
     setConfirmDeletePane(null);
@@ -523,9 +561,9 @@ export function FocusEditorModal() {
     window.addEventListener("pointercancel", onPointerUp);
   }, [splitRatio]);
 
-  // 外部更新标题后，若当前未编辑则同步最新标题（同时保留 user/ai/auto 原来源，避免误锁）
+  // 外部更新标题后，若当前未编辑且未处于中文 IME 组合期则同步最新标题（保留原来源，避免打断输入法或误锁）
   useEffect(() => {
-    if (!note || draftRef.current?.dirty) return;
+    if (!note || draftRef.current?.dirty || titleComposingRef.current) return;
     setTitleDraft(resolveFocusDisplayTitle(note));
     if (draftRef.current && draftRef.current.noteId === note.meta.id) {
       draftRef.current.title = note.meta.title_source === "user" ? note.meta.title : null;
@@ -580,6 +618,8 @@ export function FocusEditorModal() {
         return;
       }
       if (e.key === "Escape") {
+        // 若上层存在快搜浮层，交由上层优先处理，避免穿透关闭全屏编辑器
+        if (useMoteStore.getState().quickSearchOpen) return;
         e.preventDefault();
         if (exportMenuOpen) {
           setExportMenuOpen(false);
@@ -1009,15 +1049,40 @@ export function FocusEditorModal() {
   };
 
   const templates = useMoteStore((s) => s.templates);
-  const docxMasterTemplates = useMemo(
-    () => templates.filter((tpl) => tpl.has_docx_template),
-    [templates],
-  );
+  const refreshTemplates = useMoteStore((s) => s.refreshTemplates);
+  const exportNoteToDocx = useMoteStore((s) => s.exportNoteToDocx);
+
+  useEffect(() => {
+    if (useMoteStore.getState().templates.length === 0) {
+      void useMoteStore.getState().refreshTemplates();
+    }
+  }, []);
+
+  const boundTemplateId = useMemo(() => {
+    const recs = note?.meta.recordings;
+    if (!recs || recs.length === 0) return null;
+    for (let i = recs.length - 1; i >= 0; i -= 1) {
+      const tid = recs[i]?.template_id;
+      if (tid) return tid;
+    }
+    return null;
+  }, [note?.meta.recordings]);
+
+  const docxMasterTemplates = useMemo(() => {
+    const list = templates.filter((tpl) => tpl.has_docx_template);
+    if (!boundTemplateId) return list;
+    return [...list].sort((a, b) => {
+      if (a.id === boundTemplateId) return -1;
+      if (b.id === boundTemplateId) return 1;
+      return 0;
+    });
+  }, [templates, boundTemplateId]);
   const hasExportOptions = hasBothSections || docxMasterTemplates.length > 0;
 
   const handleExportDocx = async (
     scope: DocxExportScope,
     templateId?: string | null,
+    saveAs = false,
   ) => {
     setExportMenuOpen(false);
     const titleNow = (titleDraft || note?.meta.title || "").trim();
@@ -1034,19 +1099,15 @@ export function FocusEditorModal() {
     }
     try {
       const targetId = currentNoteId ? await flushSave() : null;
-      const res = await moteApi.exportNoteToDocx({
+      await exportNoteToDocx({
         noteId: targetId,
         title: titleNow,
         body: exportBody,
         revealInFinder: true,
         exportScope: resolvedScope,
         templateId: templateId ?? null,
+        saveAs,
       });
-      if (res.saved) {
-        showNotice(
-          t("ctx.exportedDocx", { name: res.file_name || "document.docx" }),
-        );
-      }
     } catch (err) {
       showNotice(t("ctx.exportDocxFailed", { err: String(err) }));
     }
@@ -1120,7 +1181,7 @@ export function FocusEditorModal() {
   const canvasMaxWidthClass = isSplitView ? "max-w-[1260px]" : "max-w-[760px]";
 
   const renderHandNotesPaneHeader = () => (
-    <div className="mb-3 flex h-6 items-center justify-between gap-2">
+    <div className="mb-3 flex h-6 shrink-0 items-center justify-between gap-2">
       <span className="text-[11.5px] font-medium tracking-wide text-[var(--mote-text-muted)]">
         {t("focus.paneHandNotes")}
       </span>
@@ -1178,7 +1239,7 @@ export function FocusEditorModal() {
   );
 
   const renderGeneratedPaneHeader = (showAddNotesBtn: boolean) => (
-    <div className="mb-3 flex h-6 items-center justify-between gap-2">
+    <div className="mb-3 flex h-6 shrink-0 items-center justify-between gap-2">
       <div className="flex items-center gap-1.5 text-[11.5px] font-medium tracking-wide text-[var(--mote-text-muted)]">
         {isGeneratingThis && <Loader2 className="h-3 w-3 animate-spin text-[var(--mote-accent)]" />}
         <span>{t("focus.paneGeneratedDoc")}</span>
@@ -1259,7 +1320,7 @@ export function FocusEditorModal() {
           <div
             onDoubleClick={handlePreviewDoubleClick}
             title={isTrash ? undefined : t("focus.doubleClickToEdit")}
-            className="min-h-[52vh] cursor-text"
+            className="mote-scroll min-h-0 flex-1 cursor-text overflow-y-auto pb-16"
           >
             {activeGeneratedDoc && activeGeneratedDoc.trim() ? (
               <SafeMarkdownPreview
@@ -1282,9 +1343,9 @@ export function FocusEditorModal() {
           </div>
         )}
 
-        {/* 切预览态时用 CSS hidden 保持 CodeMirror 挂载，完整保留 ⌘Z 撤销栈与光标位置 */}
+        {/* 切预览态时用 CSS hidden 保持 CodeMirror 挂载，完整保留 ⌘Z 撤销栈与光标位置；flex-1 min-h-0 兼容 CM6 内部虚拟滚动 */}
         {!isTrash && (
-          <div className={isPreviewMode ? "hidden" : "min-h-[52vh]"}>
+          <div className={isPreviewMode ? "hidden" : "flex min-h-[280px] flex-1 flex-col lg:min-h-0"}>
             <MoteEditor
               key={`${sessionKey}:generated`}
               noteId={currentNoteId ?? ""}
@@ -1304,13 +1365,13 @@ export function FocusEditorModal() {
     );
   };
 
-  const renderHandNotesPaneBody = (minHeightClass: string, autoFocus: boolean) => (
+  const renderHandNotesPaneBody = (autoFocus: boolean) => (
     <>
       {isPreviewMode && (
         <div
           onDoubleClick={handlePreviewDoubleClick}
           title={isTrash ? undefined : t("focus.doubleClickToEdit")}
-          className={`${minHeightClass} cursor-text`}
+          className="mote-scroll min-h-0 flex-1 cursor-text overflow-y-auto pb-16"
         >
           {activeHandNotes.trim() ? (
             <SafeMarkdownPreview
@@ -1336,7 +1397,7 @@ export function FocusEditorModal() {
       )}
 
       {!isTrash && (
-        <div className={isPreviewMode ? "hidden" : minHeightClass}>
+        <div className={isPreviewMode ? "hidden" : "flex min-h-[280px] flex-1 flex-col lg:min-h-0"}>
           <MoteEditor
             key={`${sessionKey}:notes`}
             noteId={currentNoteId ?? ""}
@@ -1383,7 +1444,7 @@ export function FocusEditorModal() {
         {/* 居中极简无框纯文字切换（仅存在 AI 生成文档时出现） */}
         {showDualControls && (
           <nav
-            aria-label="视图切换"
+            aria-label={t("focus.viewSwitchAria")}
             className="pointer-events-auto absolute left-1/2 top-1/2 flex -translate-x-1/2 -translate-y-1/2 items-center gap-5"
           >
             {(
@@ -1612,13 +1673,16 @@ export function FocusEditorModal() {
                 <button
                   type="button"
                   title={t("focus.exportDocxTooltip")}
-                  onClick={() => {
+                  onClick={(e) => {
+                    if (templates.length === 0) {
+                      void refreshTemplates();
+                    }
                     if (hasExportOptions) {
                       setExportMenuOpen((o) => !o);
                     } else if (hasGeneratedContent) {
-                      void handleExportDocx("generated");
+                      void handleExportDocx("generated", null, e.altKey);
                     } else {
-                      void handleExportDocx("notes");
+                      void handleExportDocx("notes", null, e.altKey);
                     }
                   }}
                   className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
@@ -1636,7 +1700,7 @@ export function FocusEditorModal() {
                       <>
                         <button
                           type="button"
-                          onClick={() => void handleExportDocx("generated")}
+                          onClick={(e) => void handleExportDocx("generated", null, e.altKey)}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
                         >
                           <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--mote-accent)]" />
@@ -1644,7 +1708,7 @@ export function FocusEditorModal() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void handleExportDocx("notes")}
+                          onClick={(e) => void handleExportDocx("notes", null, e.altKey)}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
                         >
                           <NotebookPen className="h-3.5 w-3.5 shrink-0 text-[var(--mote-text-secondary)]" />
@@ -1653,7 +1717,7 @@ export function FocusEditorModal() {
                         <div className="my-1 border-t border-[var(--mote-border)]" />
                         <button
                           type="button"
-                          onClick={() => void handleExportDocx("all")}
+                          onClick={(e) => void handleExportDocx("all", null, e.altKey)}
                           className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
                         >
                           <FileText className="h-3.5 w-3.5 shrink-0" />
@@ -1663,9 +1727,11 @@ export function FocusEditorModal() {
                     ) : (
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={(e) =>
                           void handleExportDocx(
                             hasGeneratedContent ? "generated" : "notes",
+                            null,
+                            e.altKey,
                           )
                         }
                         className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
@@ -1679,26 +1745,41 @@ export function FocusEditorModal() {
                       <>
                         <div className="my-1 border-t border-[var(--mote-border)]" />
                         <div className="px-2.5 py-1 text-[10px] font-medium text-[var(--mote-text-muted)]">
-                          套用 Word 原版表格模板导出
+                          {t("export.applyWordMaster")}
                         </div>
-                        {docxMasterTemplates.map((tpl) => (
-                          <button
-                            key={tpl.id}
-                            type="button"
-                            onClick={() =>
-                              void handleExportDocx(
-                                hasGeneratedContent ? "generated" : "notes",
-                                tpl.id,
-                              )
-                            }
-                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
-                          >
-                            <span className="truncate">{tpl.name}</span>
-                            <span className="shrink-0 rounded bg-sky-500/10 px-1 py-0.5 text-[9.5px] text-sky-700 dark:text-sky-300">
-                              原表
-                            </span>
-                          </button>
-                        ))}
+                        {docxMasterTemplates.map((tpl) => {
+                          const isBound = tpl.id === boundTemplateId;
+                          return (
+                            <button
+                              key={tpl.id}
+                              type="button"
+                              onClick={(e) =>
+                                void handleExportDocx(
+                                  hasGeneratedContent ? "generated" : "notes",
+                                  tpl.id,
+                                  e.altKey,
+                                )
+                              }
+                              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12px] text-[var(--mote-text)] transition-colors hover:bg-[var(--mote-hover)]"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <FileSpreadsheet className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                                <span className="truncate">{tpl.name}</span>
+                              </span>
+                              <span
+                                className={`shrink-0 rounded px-1 py-0.5 text-[9.5px] ${
+                                  isBound
+                                    ? "bg-[var(--mote-accent-soft)] text-[var(--mote-accent)]"
+                                    : "bg-sky-500/10 text-sky-700 dark:text-sky-300"
+                                }`}
+                              >
+                                {isBound
+                                  ? t("export.boundBadge")
+                                  : t("export.masterBadge")}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </>
                     )}
                   </div>
@@ -1723,45 +1804,63 @@ export function FocusEditorModal() {
         </div>
       </header>
 
-      {/* 全屏纯纸张沉浸画布（单栏 760px / 左右分栏 1320px） */}
-      <div className="mote-scroll min-h-0 flex-1 overflow-y-auto px-6 pb-24 pt-8">
-        <div className={`mx-auto w-full transition-[max-width] duration-200 ${canvasMaxWidthClass}`}>
+      {/* 全屏纯纸张沉浸画布（外层 flex 高度链兼容 CM6 .cm-scroller 独立虚拟滚动，零双滚动条/塌陷） */}
+      <div className="mote-scroll flex min-h-0 flex-1 flex-col overflow-y-auto px-6 pb-4 pt-7">
+        <div
+          className={`mx-auto flex min-h-0 w-full flex-1 flex-col transition-[max-width] duration-200 ${canvasMaxWidthClass}`}
+        >
           <input
             type="text"
             readOnly={isTrash}
             value={activeTitleDraft}
-            onChange={(e) => {
-              const val = e.target.value;
+            onCompositionStart={() => {
+              titleComposingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              titleComposingRef.current = false;
+              const val = e.currentTarget.value;
               setTitleDraft(val);
               scheduleSave(
                 composeNoteBody(handNotesRef.current, generatedDocRef.current),
                 val,
               );
             }}
+            onChange={(e) => {
+              const val = e.target.value;
+              setTitleDraft(val);
+              if (!titleComposingRef.current) {
+                scheduleSave(
+                  composeNoteBody(handNotesRef.current, generatedDocRef.current),
+                  val,
+                );
+              }
+            }}
             placeholder={t("focus.titlePlaceholder")}
-            className="mb-5 w-full bg-transparent text-[28px] font-semibold leading-snug tracking-tight text-[var(--mote-text)] outline-none placeholder:text-[var(--mote-text-muted)]/40"
+            className="mb-5 w-full shrink-0 bg-transparent text-[28px] font-semibold leading-snug tracking-tight text-[var(--mote-text)] outline-none placeholder:text-[var(--mote-text-muted)]/40"
           />
 
           {currentNoteId && importingAudioByNote[currentNoteId] && (
-            <div className="mb-4 flex items-center gap-2 rounded-xl border border-[var(--mote-accent)]/25 bg-[var(--mote-accent-soft)]/35 px-3.5 py-2.5 text-[12.5px] text-[var(--mote-accent)]">
+            <div className="mb-4 flex shrink-0 items-center gap-2 rounded-xl border border-[var(--mote-accent)]/25 bg-[var(--mote-accent-soft)]/35 px-3.5 py-2.5 text-[12.5px] text-[var(--mote-accent)]">
               <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
               <span>{t("focus.importingAudioBanner")}</span>
             </div>
           )}
 
           {currentNoteId && (isRecordingThis || hasAudio || isGeneratingThis) && (
-            <CardVoiceBar
-              noteId={currentNoteId}
-              hasAudio={hasAudio}
-              expectedCount={note?.meta.recordings?.length ?? 0}
-              recordings={note?.meta.recordings}
-              variant="focus"
-              readOnly={isTrash}
-              hideStreamingPreview={isGeneratingThis && (isSplitView || effectiveLayout === "generated")}
-            />
+            <div className="shrink-0">
+              <CardVoiceBar
+                noteId={currentNoteId}
+                hasAudio={hasAudio}
+                expectedCount={note?.meta.recordings?.length ?? 0}
+                recordings={note?.meta.recordings}
+                variant="focus"
+                readOnly={isTrash}
+                hideStreamingPreview={isGeneratingThis && (isSplitView || effectiveLayout === "generated")}
+              />
+            </div>
           )}
 
-          {/* 主编辑区：极简无框纯纸张分栏（支持中间拖拽调宽与左侧吸顶独立滚动） / 仅 AI 文档 / 仅手记 */}
+          {/* 主编辑区：极简无框纯纸张分栏（两栏等高各自独立虚拟滚动） / 仅 AI 文档 / 仅手记 */}
           {isSplitView ? (
             <div
               ref={splitContainerRef}
@@ -1771,12 +1870,12 @@ export function FocusEditorModal() {
                   "--split-right": `${1 - splitRatio}fr`,
                 } as React.CSSProperties
               }
-              className="grid grid-cols-1 gap-8 pt-2 lg:grid-cols-[minmax(0,var(--split-left))_16px_minmax(0,var(--split-right))] lg:items-start lg:gap-0"
+              className="grid min-h-0 flex-1 grid-cols-1 gap-8 pt-2 lg:grid-cols-[minmax(0,var(--split-left))_16px_minmax(0,var(--split-right))] lg:items-stretch lg:gap-0"
             >
               {/* 左栏：我的手记 */}
-              <section className="group/pane min-w-0 lg:sticky lg:top-6 lg:max-h-[calc(100vh-116px)] lg:overflow-y-auto lg:pr-6 mote-scroll">
+              <section className="group/pane flex min-h-[360px] min-w-0 flex-col lg:min-h-0 lg:pr-6">
                 {renderHandNotesPaneHeader()}
-                {renderHandNotesPaneBody("min-h-[52vh]", false)}
+                {renderHandNotesPaneBody(false)}
               </section>
 
               {/* 中间可拖动分栏线（仅大屏双栏显示，双击恢复默认 38:62） */}
@@ -1815,10 +1914,10 @@ export function FocusEditorModal() {
                       : "w-px bg-[var(--mote-border)]/60 group-hover/splitter:w-[2px] group-hover/splitter:bg-[var(--mote-accent)]/50 group-focus-visible/splitter:w-[2px] group-focus-visible/splitter:bg-[var(--mote-accent)]/65"
                   }`}
                 />
-                {/* 随视口吸顶的微型拖动胶囊提示，悬停/拖拽时柔和浮现 */}
-                <div className="pointer-events-none absolute top-0 flex h-full items-start justify-center">
+                {/* 居中微型拖动胶囊提示，悬停/拖拽时柔和浮现 */}
+                <div className="pointer-events-none absolute inset-y-0 flex items-center justify-center">
                   <span
-                    className={`sticky top-[44vh] mt-24 h-7 w-1 rounded-full transition-opacity duration-150 ${
+                    className={`h-7 w-1 rounded-full transition-opacity duration-150 ${
                       resizingSplit
                         ? "bg-[var(--mote-accent)] opacity-90"
                         : "bg-[var(--mote-accent)]/60 opacity-0 group-hover/splitter:opacity-100 group-focus-visible/splitter:opacity-100"
@@ -1828,20 +1927,20 @@ export function FocusEditorModal() {
               </div>
 
               {/* 右栏：AI 生成文档（大屏移除 border-l，由中间拖拽线承担分隔） */}
-              <section className="group/pane min-w-0 border-t border-[var(--mote-border)]/50 pt-6 lg:border-t-0 lg:pl-6 lg:pt-0">
+              <section className="group/pane flex min-h-[360px] min-w-0 flex-col border-t border-[var(--mote-border)]/50 pt-6 lg:min-h-0 lg:border-t-0 lg:pl-6 lg:pt-0">
                 {renderGeneratedPaneHeader(false)}
                 {renderGeneratedPaneBody()}
               </section>
             </div>
           ) : effectiveLayout === "generated" ? (
-            <div className="group/pane">
+            <div className="group/pane flex min-h-0 flex-1 flex-col">
               {renderGeneratedPaneHeader(!hasHandContent)}
               {renderGeneratedPaneBody()}
             </div>
           ) : (
-            <div className="group/pane">
+            <div className="group/pane flex min-h-0 flex-1 flex-col">
               {showDualControls && renderHandNotesPaneHeader()}
-              {renderHandNotesPaneBody("min-h-[60vh]", true)}
+              {renderHandNotesPaneBody(true)}
             </div>
           )}
         </div>

@@ -41,6 +41,7 @@ import type {
   NoteKind,
   NoteSummary,
   ParsedNaturalQuery,
+  RefineTemplateResult,
   RelatedNotesResult,
   RerankerConnectionTestResult,
   RerankerDownloadProgress,
@@ -74,6 +75,19 @@ declare global {
   interface Window {
     __TAURI_INTERNALS__?: unknown;
   }
+}
+
+export interface InstallCliResult {
+  ok: boolean;
+  installed_path?: string | null;
+  message: string;
+  in_path: boolean;
+}
+
+export interface AskNotesDeltaEvent {
+  request_id?: string | null;
+  delta: string;
+  done?: boolean;
 }
 
 export function isTauriEnv(): boolean {
@@ -487,6 +501,7 @@ export const moteApi = {
     question: string,
     limit = 5,
     topics?: string[] | null,
+    requestId?: string | null,
   ): Promise<AskNotesResponse> {
     const cleanedTopics = topics ? normalizeTopicList(topics).slice(0, 1) : [];
     if (isTauriEnv()) {
@@ -494,6 +509,7 @@ export const moteApi = {
         question,
         limit,
         topics: cleanedTopics.length > 0 ? cleanedTopics : null,
+        requestId: requestId ?? null,
       });
     }
     return (await getMockApi()).askNotes(
@@ -695,6 +711,24 @@ export const moteApi = {
     return (await getMockApi()).getEcosystemStatus();
   },
 
+  async installCliCommand(): Promise<InstallCliResult> {
+    if (isTauriEnv()) {
+      return invoke<InstallCliResult>("install_cli_command");
+    }
+    return {
+      ok: false,
+      installed_path: null,
+      message: "Browser preview mode cannot install the mote CLI command.",
+      in_path: false,
+    };
+  },
+
+  async setTrayLanguage(language: string): Promise<void> {
+    if (isTauriEnv()) {
+      await invoke<void>("set_tray_language", { language });
+    }
+  },
+
   async installSkill(target?: string | null): Promise<InstallSkillResult> {
     if (isTauriEnv()) {
       return invoke<InstallSkillResult>("install_skill", {
@@ -795,6 +829,10 @@ export const moteApi = {
 
   onAskNotesStage(cb: (payload: AskNotesStageEvent) => void): () => void {
     return subscribeEvent<AskNotesStageEvent>("ask-notes-stage", cb);
+  },
+
+  onAskNotesDelta(cb: (payload: AskNotesDeltaEvent) => void): () => void {
+    return subscribeEvent<AskNotesDeltaEvent>("ask-notes-delta", cb);
   },
 
   async listStream(params: StreamQueryParams = {}): Promise<StreamPage> {
@@ -928,6 +966,7 @@ export const moteApi = {
     revealInFinder?: boolean;
     exportScope?: "generated" | "notes" | "all";
     templateId?: string | null;
+    saveAs?: boolean;
   }): Promise<ExportDocxResult> {
     if (isTauriEnv()) {
       return invoke<ExportDocxResult>("export_note_to_docx", {
@@ -937,9 +976,22 @@ export const moteApi = {
         revealInFinder: params.revealInFinder ?? true,
         exportScope: params.exportScope ?? "all",
         templateId: params.templateId ?? null,
+        saveAs: params.saveAs ?? false,
       });
     }
     return (await getMockApi()).exportNoteToDocx(params);
+  },
+
+  async exportNoteDocx(params: {
+    noteId?: string | null;
+    title?: string | null;
+    body?: string | null;
+    revealInFinder?: boolean;
+    exportScope?: "generated" | "notes" | "all";
+    templateId?: string | null;
+    saveAs?: boolean;
+  }): Promise<ExportDocxResult> {
+    return this.exportNoteToDocx(params);
   },
 
   async testEmbeddingConnection(params: {
@@ -991,6 +1043,18 @@ export const moteApi = {
       return;
     }
     await (await getMockApi()).hideQuickCapture();
+  },
+
+  async showQuickCapture(): Promise<void> {
+    if (isTauriEnv()) {
+      await invoke("show_quick_capture");
+    }
+  },
+
+  async setQuickCaptureBlurLocked(locked: boolean): Promise<void> {
+    if (isTauriEnv()) {
+      await invoke("set_quick_capture_blur_locked", { locked }).catch(() => {});
+    }
   },
 
   async getAsrModelStatus(): Promise<AsrModelStatus> {
@@ -1247,6 +1311,39 @@ export const moteApi = {
     return (await getMockApi()).distillTemplateFromSample(params);
   },
 
+  async refineMeetingTemplate(req: {
+    name: string;
+    category: string;
+    instruction: string;
+    outputStructure: string;
+    systemPrompt: string;
+    docxLayout?: DocxTemplateLayout | null;
+  }): Promise<RefineTemplateResult> {
+    if (isTauriEnv()) {
+      return invoke<RefineTemplateResult>("refine_meeting_template", {
+        name: req.name,
+        category: req.category,
+        instruction: req.instruction,
+        outputStructure: req.outputStructure,
+        systemPrompt: req.systemPrompt,
+        docxLayout: req.docxLayout ?? null,
+      });
+    }
+    const trimmed = req.instruction.trim();
+    const appendedSection = trimmed
+      ? `\n\n## ${trimmed.slice(0, 24)}\n- 【待填写】`
+      : "";
+    return {
+      output_structure: `${req.outputStructure.trimEnd()}${appendedSection}`,
+      system_prompt: trimmed
+        ? `${req.systemPrompt.trimEnd()}\n\n补充要求：${trimmed}`
+        : req.systemPrompt,
+      summary: trimmed
+        ? `已根据指令「${trimmed}」在预览模式下生成微调草稿`
+        : "未提供微调指令，已保留原模板",
+    };
+  },
+
   async generateMeetingSummary(params: {
     noteId: string;
     recordingId: string;
@@ -1254,6 +1351,7 @@ export const moteApi = {
     applyMode?: SummaryApplyMode | null;
     writingStyle?: WritingStyle | null;
     includeUserNotes?: boolean;
+    requestId?: string | null;
   }): Promise<Note> {
     if (isTauriEnv()) {
       return invoke<Note>("generate_meeting_summary", {
@@ -1263,9 +1361,17 @@ export const moteApi = {
         applyMode: params.applyMode ?? "replace-summary-block",
         writingStyle: params.writingStyle ?? null,
         includeUserNotes: params.includeUserNotes ?? true,
+        requestId: params.requestId ?? null,
       });
     }
     return (await getMockApi()).generateMeetingSummary(params);
+  },
+
+  async cancelMeetingSummary(requestId: string): Promise<boolean> {
+    if (isTauriEnv()) {
+      return invoke<boolean>("cancel_meeting_summary", { requestId }).catch(() => false);
+    }
+    return false;
   },
 
   async listLearnedPreferences(): Promise<LearnedPreference[]> {

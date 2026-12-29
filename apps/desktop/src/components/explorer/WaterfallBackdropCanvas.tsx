@@ -115,8 +115,15 @@ export function WaterfallBackdropCanvas({
     let rafId: number | null = null;
     let active = true;
     let animTime = 0;
+    let windowFocused =
+      typeof document === "undefined" ? true : document.hasFocus();
+    let lastRenderAt = performance.now();
+    let lastActivityAt = performance.now();
 
-    const renderOnce = (advance: boolean) => {
+    const TARGET_INTERVAL_MS = 40; // ~25fps 柔和背景动效，避免 60fps 空烧 GPU
+    const IDLE_SLEEP_MS = 14000;
+
+    const renderOnce = (advance: boolean, dtSeconds = 0.016) => {
       const parent = canvas.parentElement;
       if (!parent) return;
       const rect = parent.getBoundingClientRect();
@@ -132,7 +139,9 @@ export function WaterfallBackdropCanvas({
         canvas.height = ch;
       }
 
-      if (advance) animTime += 0.016;
+      const safeDt = Math.min(0.1, Math.max(0.008, dtSeconds));
+      const frameScale = safeDt / 0.016;
+      if (advance) animTime += safeDt;
       const light = !isDarkRef.current;
       const cols =
         colorsRef.current.length > 0
@@ -213,7 +222,7 @@ export function WaterfallBackdropCanvas({
       for (const fl of parts.filaments) {
         const gravityBoost = 0.65 + fl.y * 0.85;
         if (advance) {
-          fl.y += fl.baseSpeed * gravityBoost;
+          fl.y += fl.baseSpeed * gravityBoost * frameScale;
           if (fl.y - fl.len > 1.04) fl.y = -0.02;
         }
         const x = fl.xRatio * w + Math.sin(fl.y * 5 + animTime * 1.8) * 2.2;
@@ -238,7 +247,7 @@ export function WaterfallBackdropCanvas({
       // 层 4：飞坠星珠
       for (const dr of parts.droplets) {
         if (advance) {
-          dr.y += dr.speed * (0.7 + dr.y * 1.05);
+          dr.y += dr.speed * (0.7 + dr.y * 1.05) * frameScale;
           if (dr.y > 1.02) dr.y = 0;
         }
         const x = dr.xRatio * w;
@@ -268,7 +277,7 @@ export function WaterfallBackdropCanvas({
 
       for (const sp of parts.splashes) {
         if (advance) {
-          sp.age += 0.013;
+          sp.age += 0.013 * frameScale;
           if (sp.age >= 1) sp.age = 0;
         }
         const prog = sp.age;
@@ -302,39 +311,86 @@ export function WaterfallBackdropCanvas({
       }
     };
 
-    const tick = () => {
-      if (!active || document.hidden) {
+    const tick = (now: number) => {
+      if (!active || document.hidden || !windowFocused) {
         rafId = null;
         return;
       }
-      renderOnce(true);
+      if (now - lastActivityAt > IDLE_SLEEP_MS) {
+        rafId = null;
+        return;
+      }
+      const elapsed = now - lastRenderAt;
+      if (elapsed < TARGET_INTERVAL_MS) {
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
+      lastRenderAt = now;
+      renderOnce(true, elapsed / 1000);
       rafId = requestAnimationFrame(tick);
     };
 
     const startOrPaint = () => {
-      if (!active || document.hidden) return;
+      if (!active || document.hidden || !windowFocused) return;
       if (reducedMotion) {
         stopLoop();
         renderOnce(false);
         return;
       }
       if (rafId === null) {
+        lastRenderAt = performance.now();
         rafId = requestAnimationFrame(tick);
       }
     };
 
     const onVisibility = () => {
-      if (document.hidden) stopLoop();
-      else startOrPaint();
+      if (document.hidden) {
+        stopLoop();
+      } else {
+        lastActivityAt = performance.now();
+        startOrPaint();
+      }
     };
 
-    startOrPaint();
+    const onBlur = () => {
+      windowFocused = false;
+      stopLoop();
+    };
+
+    const onFocus = () => {
+      windowFocused = true;
+      lastActivityAt = performance.now();
+      startOrPaint();
+    };
+
+    const onUserActivity = () => {
+      lastActivityAt = performance.now();
+      if (!reducedMotion && windowFocused && !document.hidden && rafId === null) {
+        startOrPaint();
+      }
+    };
+
+    if (!windowFocused && !document.hidden) {
+      renderOnce(false);
+    } else {
+      lastActivityAt = performance.now();
+      startOrPaint();
+    }
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("pointermove", onUserActivity, { passive: true });
+    window.addEventListener("wheel", onUserActivity, { passive: true });
+    window.addEventListener("keydown", onUserActivity, { passive: true });
 
     let observer: ResizeObserver | null = null;
     if (canvas.parentElement) {
       observer = new ResizeObserver(() => {
-        if (!document.hidden && reducedMotion) renderOnce(false);
+        if (!document.hidden) {
+          lastActivityAt = performance.now();
+          if (reducedMotion || !windowFocused) renderOnce(false);
+          else startOrPaint();
+        }
       });
       observer.observe(canvas.parentElement);
     }
@@ -344,13 +400,18 @@ export function WaterfallBackdropCanvas({
       paintStaticRef.current = null;
       stopLoop();
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("pointermove", onUserActivity);
+      window.removeEventListener("wheel", onUserActivity);
+      window.removeEventListener("keydown", onUserActivity);
       observer?.disconnect();
     };
   }, [open, reducedMotion]);
 
-  // 静态减动效模式下，主题或色板变更时无闪烁重绘单帧
+  // 主题或色板变更时立即刷新单帧（静态或休眠态均即时同步）
   useEffect(() => {
-    if (open && reducedMotion) {
+    if (open) {
       paintStaticRef.current?.();
     }
   }, [open, reducedMotion, isDark, colors]);

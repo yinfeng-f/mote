@@ -39,6 +39,7 @@ import type {
 } from "@/types/mote";
 import { ApiProfileModal } from "./ApiProfileModal";
 import {
+  DisclosureRow,
   SegmentedControl,
   SettingListCard,
   SettingsSection,
@@ -48,6 +49,7 @@ import {
   getHardwareTierDisplay,
   type CommitConfigPatch,
 } from "./SettingsShared";
+import type { SettingsExpandGroup } from "./settingsSearchIndex";
 
 const LOCAL_EMBED_PRESETS: Array<{
   id: Exclude<EmbeddingPreset, "lexical-only">;
@@ -143,6 +145,7 @@ interface AiModelsTabProps {
   onModelSnapshotChange: (snap: ModelPresetsSnapshot | null) => void;
   commitPatch: CommitConfigPatch;
   onModalOpenChange?: (open: boolean) => void;
+  expandRequest?: { expandGroup?: SettingsExpandGroup; token: number } | null;
 }
 
 export function AiModelsTab({
@@ -152,6 +155,7 @@ export function AiModelsTab({
   onModelSnapshotChange,
   commitPatch,
   onModalOpenChange,
+  expandRequest,
 }: AiModelsTabProps) {
   const { t } = useI18n();
   const showNotice = useMoteStore((s) => s.showNotice);
@@ -196,6 +200,19 @@ export function AiModelsTab({
   const [cautionConfirmKey, setCautionConfirmKey] = useState<string | null>(
     null,
   );
+  const [advancedEnginesOpen, setAdvancedEnginesOpen] = useState(false);
+
+  useEffect(() => {
+    if (expandRequest?.expandGroup === "advancedEngines") {
+      setAdvancedEnginesOpen(true);
+    }
+  }, [expandRequest]);
+
+  useEffect(() => {
+    if (downloadingEmbed || downloadingRerank) {
+      setAdvancedEnginesOpen(true);
+    }
+  }, [downloadingEmbed, downloadingRerank]);
 
   // API 弹窗与单行快速测速状态
   const [modalState, setModalState] = useState<{
@@ -1717,206 +1734,7 @@ export function AiModelsTab({
             </div>
           </div>
 
-          {/* 2.2 语义向量 Embedding */}
-          <div data-setting-id="ai.embedSlot" className="scroll-mt-16 px-4 py-3">
-            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0 flex-1 pr-2">
-                <div className="text-[13px] font-medium text-[var(--mote-text)]">
-                  {t("settings.models.embedSlotLabel")}
-                </div>
-                <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
-                  {t("settings.models.embedSlotHint")}
-                </p>
-              </div>
-              <div className="relative w-full shrink-0 sm:w-[270px]">
-                <select
-                  aria-label={t("settings.models.embedSlotLabel")}
-                  value={embedSelectValue}
-                  onChange={(e) => void handleSelectEmbed(e.target.value)}
-                  className="w-full appearance-none rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-8 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                >
-                  <optgroup label={t("settings.models.localModelsGroup")}>
-                    {LOCAL_EMBED_PRESETS.map((preset) => {
-                      const info = effectiveModelSnapshot?.presets.find(
-                        (p) => p.preset === preset.id,
-                      );
-                      const tier = getHardwareTierDisplay(
-                        info?.hardware_check,
-                        t,
-                      );
-                      const readyTag = info?.downloaded
-                        ? ` · ${t("settings.models.hwReadyTag")}`
-                        : "";
-                      return (
-                        <option key={preset.id} value={`local::${preset.id}`}>
-                          {preset.name} · {tier.label}
-                          {readyTag}
-                        </option>
-                      );
-                    })}
-                  </optgroup>
-                  <optgroup label={t("settings.models.remoteApisGroup")}>
-                    {embedProfiles.map((p) => (
-                      <option key={p.id} value={`api::${p.id}`}>
-                        {p.name} · {p.model}
-                      </option>
-                    ))}
-                    <option value="__new_embedding__">
-                      {t("settings.models.addEmbedApiOption")}
-                    </option>
-                  </optgroup>
-                  <optgroup label={t("settings.models.lexicalGroup")}>
-                    <option value="lexical">
-                      {t("settings.models.lexicalCloseOption")}
-                    </option>
-                  </optgroup>
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mote-text-muted)]" />
-              </div>
-            </div>
-
-            {currentLocalEmbed &&
-              (() => {
-                const info = effectiveModelSnapshot?.presets.find(
-                  (p) => p.preset === currentLocalEmbed.id,
-                );
-                const isDl = downloadingEmbed === currentLocalEmbed.id;
-                return renderLocalStatusBar({
-                  kind: "embed",
-                  id: currentLocalEmbed.id,
-                  meta: currentLocalEmbed.meta,
-                  desc: t(currentLocalEmbed.descKey),
-                  downloaded: Boolean(info?.downloaded),
-                  localSizeBytes: info?.local_size_bytes,
-                  check: info?.hardware_check,
-                  isDownloading: isDl,
-                  downloadPct:
-                    embedProgress?.preset === currentLocalEmbed.id
-                      ? embedProgress.percent
-                      : 0,
-                  downloadMessage:
-                    embedProgress?.preset === currentLocalEmbed.id
-                      ? embedProgress.stage === "reindexing"
-                        ? t("settings.ai.rebuildingVectors")
-                        : embedProgress.message
-                      : undefined,
-                  isDeleting: deletingEmbed === currentLocalEmbed.id,
-                  onDownload: (force) =>
-                    void handleDownloadEmbed(
-                      currentLocalEmbed.id,
-                      info?.hardware_check,
-                      force,
-                    ),
-                  onDelete: () => void handleDeleteEmbed(currentLocalEmbed.id),
-                });
-              })()}
-
-            {embedSelectValue === "lexical" && (
-              <p className="mt-2 text-[11.5px] text-[var(--mote-text-muted)]">
-                {t("settings.ai.lexicalDesc")}
-              </p>
-            )}
-          </div>
-
-          {/* 2.3 问答重排 Rerank */}
-          <div data-setting-id="ai.rerankSlot" className="scroll-mt-16 px-4 py-3">
-            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0 flex-1 pr-2">
-                <div className="text-[13px] font-medium text-[var(--mote-text)]">
-                  {t("settings.models.rerankSlotLabel")}
-                </div>
-                <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
-                  {t("settings.models.rerankSlotHint")}
-                </p>
-              </div>
-              <div className="relative w-full shrink-0 sm:w-[270px]">
-                <select
-                  aria-label={t("settings.models.rerankSlotLabel")}
-                  value={rerankSelectValue}
-                  onChange={(e) => void handleSelectRerank(e.target.value)}
-                  className="w-full appearance-none rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-8 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
-                >
-                  <option value="disabled">
-                    {t("settings.models.rerankBuiltinOption")}
-                  </option>
-                  <optgroup label={t("settings.models.localModelsGroup")}>
-                    {LOCAL_RERANK_PRESETS.map((preset) => {
-                      const info = rerankerSnapshot?.presets.find(
-                        (p) => p.preset === preset.id,
-                      );
-                      const tier = getHardwareTierDisplay(
-                        info?.hardware_check,
-                        t,
-                      );
-                      const readyTag = info?.downloaded
-                        ? ` · ${t("settings.models.hwReadyTag")}`
-                        : "";
-                      return (
-                        <option key={preset.id} value={`local::${preset.id}`}>
-                          {t(preset.nameKey)} · {tier.label}
-                          {readyTag}
-                        </option>
-                      );
-                    })}
-                  </optgroup>
-                  <optgroup label={t("settings.models.remoteApisGroup")}>
-                    {rerankProfiles.map((p) => (
-                      <option key={p.id} value={`api::${p.id}`}>
-                        {p.name} · {p.model}
-                      </option>
-                    ))}
-                    <option value="__new_rerank__">
-                      {t("settings.models.addRerankApiOption")}
-                    </option>
-                  </optgroup>
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mote-text-muted)]" />
-              </div>
-            </div>
-
-            {currentLocalRerank &&
-              (() => {
-                const info = rerankerSnapshot?.presets.find(
-                  (p) => p.preset === currentLocalRerank.id,
-                );
-                const isDl = downloadingRerank === currentLocalRerank.id;
-                return renderLocalStatusBar({
-                  kind: "rerank",
-                  id: currentLocalRerank.id,
-                  meta: currentLocalRerank.meta,
-                  desc: t(currentLocalRerank.descKey),
-                  downloaded: Boolean(info?.downloaded),
-                  localSizeBytes: info?.local_size_bytes,
-                  check: info?.hardware_check,
-                  isDownloading: isDl,
-                  downloadPct:
-                    rerankProgress?.preset === currentLocalRerank.id
-                      ? rerankProgress.percent
-                      : 0,
-                  downloadMessage:
-                    rerankProgress?.preset === currentLocalRerank.id
-                      ? rerankProgress.message
-                      : undefined,
-                  isDeleting: deletingRerank === currentLocalRerank.id,
-                  onDownload: (force) =>
-                    void handleDownloadRerank(
-                      currentLocalRerank.id,
-                      info?.hardware_check,
-                      force,
-                    ),
-                  onDelete: () =>
-                    void handleDeleteRerank(currentLocalRerank.id),
-                });
-              })()}
-
-            {rerankSelectValue === "disabled" && (
-              <p className="mt-2 text-[11.5px] text-[var(--mote-text-muted)]">
-                {t("settings.ai.rerankHeuristicDesc")}
-              </p>
-            )}
-          </div>
-
-          {/* 2.4 语音转写 ASR（合并原 VoiceAsrTab） */}
+          {/* 2.2 语音转写 ASR（首屏直达，openSettings("voice") 精准定位高亮） */}
           <div data-setting-id="ai.asrSlot" className="scroll-mt-16 px-4 py-3">
             <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 flex-1 pr-2">
@@ -2072,84 +1890,293 @@ export function AiModelsTab({
         </SettingListCard>
       </SettingsSection>
 
-      {/* 3. 本地模型基础设施（唯一收口下载源 + 缓存目录） */}
-      <SettingsSection title={t("settings.ai.infraSection")}>
-        <SettingListCard>
-          <div data-setting-id="ai.hfMirror" className="scroll-mt-16 px-4 py-3">
-            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0 flex-1 pr-2">
-                <div className="text-[13px] font-medium text-[var(--mote-text)]">
-                  {t("settings.ai.hfMirrorLabel")}
+      {/* 3. 高级模型引擎与缓存（默认折叠：Embedding / Rerank / HF 镜像 / 模型缓存） */}
+      <SettingListCard>
+        <DisclosureRow
+          settingId="ai.advancedEngines"
+          title={t("settings.models.advancedEnginesTitle")}
+          summary={t("settings.models.advancedEnginesSummary")}
+          open={advancedEnginesOpen}
+          onToggle={() => setAdvancedEnginesOpen((v) => !v)}
+        >
+          <div className="-mx-4 -my-3.5 divide-y divide-[var(--mote-border)]">
+            {/* 3.1 语义向量 Embedding */}
+            <div data-setting-id="ai.embedSlot" className="scroll-mt-16 px-4 py-3">
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1 pr-2">
+                  <div className="text-[13px] font-medium text-[var(--mote-text)]">
+                    {t("settings.models.embedSlotLabel")}
+                  </div>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
+                    {t("settings.models.embedSlotHint")}
+                  </p>
                 </div>
-                <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
-                  {t("settings.ai.hfMirrorHint")}
-                </p>
+                <div className="relative w-full shrink-0 sm:w-[270px]">
+                  <select
+                    aria-label={t("settings.models.embedSlotLabel")}
+                    value={embedSelectValue}
+                    onChange={(e) => void handleSelectEmbed(e.target.value)}
+                    className="w-full appearance-none rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-8 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                  >
+                    <optgroup label={t("settings.models.localModelsGroup")}>
+                      {LOCAL_EMBED_PRESETS.map((preset) => {
+                        const info = effectiveModelSnapshot?.presets.find(
+                          (p) => p.preset === preset.id,
+                        );
+                        const tier = getHardwareTierDisplay(
+                          info?.hardware_check,
+                          t,
+                        );
+                        const readyTag = info?.downloaded
+                          ? ` · ${t("settings.models.hwReadyTag")}`
+                          : "";
+                        return (
+                          <option key={preset.id} value={`local::${preset.id}`}>
+                            {preset.name} · {tier.label}
+                            {readyTag}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                    <optgroup label={t("settings.models.remoteApisGroup")}>
+                      {embedProfiles.map((p) => (
+                        <option key={p.id} value={`api::${p.id}`}>
+                          {p.name} · {p.model}
+                        </option>
+                      ))}
+                      <option value="__new_embedding__">
+                        {t("settings.models.addEmbedApiOption")}
+                      </option>
+                    </optgroup>
+                    <optgroup label={t("settings.models.lexicalGroup")}>
+                      <option value="lexical">
+                        {t("settings.models.lexicalCloseOption")}
+                      </option>
+                    </optgroup>
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mote-text-muted)]" />
+                </div>
               </div>
-              <SegmentedControl<"cn" | "official" | "custom">
-                value={customMirrorOpen ? "custom" : mirrorMode}
-                onChange={(val) => void handleMirrorModeChange(val)}
-                options={[
-                  { id: "cn", label: t("settings.ai.cnMirror") },
-                  { id: "official", label: t("settings.ai.officialMirror") },
-                  { id: "custom", label: t("settings.models.mirrorCustom") },
-                ]}
-              />
+
+              {currentLocalEmbed &&
+                (() => {
+                  const info = effectiveModelSnapshot?.presets.find(
+                    (p) => p.preset === currentLocalEmbed.id,
+                  );
+                  const isDl = downloadingEmbed === currentLocalEmbed.id;
+                  return renderLocalStatusBar({
+                    kind: "embed",
+                    id: currentLocalEmbed.id,
+                    meta: currentLocalEmbed.meta,
+                    desc: t(currentLocalEmbed.descKey),
+                    downloaded: Boolean(info?.downloaded),
+                    localSizeBytes: info?.local_size_bytes,
+                    check: info?.hardware_check,
+                    isDownloading: isDl,
+                    downloadPct:
+                      embedProgress?.preset === currentLocalEmbed.id
+                        ? embedProgress.percent
+                        : 0,
+                    downloadMessage:
+                      embedProgress?.preset === currentLocalEmbed.id
+                        ? embedProgress.stage === "reindexing"
+                          ? t("settings.ai.rebuildingVectors")
+                          : embedProgress.message
+                        : undefined,
+                    isDeleting: deletingEmbed === currentLocalEmbed.id,
+                    onDownload: (force) =>
+                      void handleDownloadEmbed(
+                        currentLocalEmbed.id,
+                        info?.hardware_check,
+                        force,
+                      ),
+                    onDelete: () => void handleDeleteEmbed(currentLocalEmbed.id),
+                  });
+                })()}
+
+              {embedSelectValue === "lexical" && (
+                <p className="mt-2 text-[11.5px] text-[var(--mote-text-muted)]">
+                  {t("settings.ai.lexicalDesc")}
+                </p>
+              )}
             </div>
 
-            {customMirrorOpen && (
-              <div className="mt-2.5">
-                <input
-                  type="text"
-                  value={hfDraft}
-                  onChange={(e) => setHfDraft(e.target.value)}
-                  onBlur={() => {
-                    if (skipHfBlurRef.current) {
-                      skipHfBlurRef.current = false;
-                      return;
-                    }
-                    void commitCustomMirror();
-                  }}
-                  onKeyDown={(e) => {
-                    if (isImeComposing(e)) return;
-                    if (e.key === "Enter") {
-                      e.currentTarget.blur();
-                    } else if (e.key === "Escape") {
-                      skipHfBlurRef.current = true;
-                      setHfDraft((config.hf_endpoint ?? "").trim());
-                      e.currentTarget.blur();
-                      queueMicrotask(() => {
-                        skipHfBlurRef.current = false;
-                      });
-                    }
-                  }}
-                  placeholder={t("settings.ai.hfMirrorPlaceholder")}
-                  className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-3 py-1.5 font-mono text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+            {/* 3.2 问答重排 Rerank */}
+            <div data-setting-id="ai.rerankSlot" className="scroll-mt-16 px-4 py-3">
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1 pr-2">
+                  <div className="text-[13px] font-medium text-[var(--mote-text)]">
+                    {t("settings.models.rerankSlotLabel")}
+                  </div>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
+                    {t("settings.models.rerankSlotHint")}
+                  </p>
+                </div>
+                <div className="relative w-full shrink-0 sm:w-[270px]">
+                  <select
+                    aria-label={t("settings.models.rerankSlotLabel")}
+                    value={rerankSelectValue}
+                    onChange={(e) => void handleSelectRerank(e.target.value)}
+                    className="w-full appearance-none rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] py-1.5 pl-3 pr-8 text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                  >
+                    <option value="disabled">
+                      {t("settings.models.rerankBuiltinOption")}
+                    </option>
+                    <optgroup label={t("settings.models.localModelsGroup")}>
+                      {LOCAL_RERANK_PRESETS.map((preset) => {
+                        const info = rerankerSnapshot?.presets.find(
+                          (p) => p.preset === preset.id,
+                        );
+                        const tier = getHardwareTierDisplay(
+                          info?.hardware_check,
+                          t,
+                        );
+                        const readyTag = info?.downloaded
+                          ? ` · ${t("settings.models.hwReadyTag")}`
+                          : "";
+                        return (
+                          <option key={preset.id} value={`local::${preset.id}`}>
+                            {t(preset.nameKey)} · {tier.label}
+                            {readyTag}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                    <optgroup label={t("settings.models.remoteApisGroup")}>
+                      {rerankProfiles.map((p) => (
+                        <option key={p.id} value={`api::${p.id}`}>
+                          {p.name} · {p.model}
+                        </option>
+                      ))}
+                      <option value="__new_rerank__">
+                        {t("settings.models.addRerankApiOption")}
+                      </option>
+                    </optgroup>
+                  </select>
+                  <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--mote-text-muted)]" />
+                </div>
+              </div>
+
+              {currentLocalRerank &&
+                (() => {
+                  const info = rerankerSnapshot?.presets.find(
+                    (p) => p.preset === currentLocalRerank.id,
+                  );
+                  const isDl = downloadingRerank === currentLocalRerank.id;
+                  return renderLocalStatusBar({
+                    kind: "rerank",
+                    id: currentLocalRerank.id,
+                    meta: currentLocalRerank.meta,
+                    desc: t(currentLocalRerank.descKey),
+                    downloaded: Boolean(info?.downloaded),
+                    localSizeBytes: info?.local_size_bytes,
+                    check: info?.hardware_check,
+                    isDownloading: isDl,
+                    downloadPct:
+                      rerankProgress?.preset === currentLocalRerank.id
+                        ? rerankProgress.percent
+                        : 0,
+                    downloadMessage:
+                      rerankProgress?.preset === currentLocalRerank.id
+                        ? rerankProgress.message
+                        : undefined,
+                    isDeleting: deletingRerank === currentLocalRerank.id,
+                    onDownload: (force) =>
+                      void handleDownloadRerank(
+                        currentLocalRerank.id,
+                        info?.hardware_check,
+                        force,
+                      ),
+                    onDelete: () =>
+                      void handleDeleteRerank(currentLocalRerank.id),
+                  });
+                })()}
+
+              {rerankSelectValue === "disabled" && (
+                <p className="mt-2 text-[11.5px] text-[var(--mote-text-muted)]">
+                  {t("settings.ai.rerankHeuristicDesc")}
+                </p>
+              )}
+            </div>
+
+            {/* 3.3 下载镜像源 */}
+            <div data-setting-id="ai.hfMirror" className="scroll-mt-16 px-4 py-3">
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0 flex-1 pr-2">
+                  <div className="text-[13px] font-medium text-[var(--mote-text)]">
+                    {t("settings.ai.hfMirrorLabel")}
+                  </div>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--mote-text-muted)]">
+                    {t("settings.ai.hfMirrorHint")}
+                  </p>
+                </div>
+                <SegmentedControl<"cn" | "official" | "custom">
+                  value={customMirrorOpen ? "custom" : mirrorMode}
+                  onChange={(val) => void handleMirrorModeChange(val)}
+                  options={[
+                    { id: "cn", label: t("settings.ai.cnMirror") },
+                    { id: "official", label: t("settings.ai.officialMirror") },
+                    { id: "custom", label: t("settings.models.mirrorCustom") },
+                  ]}
                 />
               </div>
-            )}
-          </div>
 
-          <div data-setting-id="ai.modelCache" className="scroll-mt-16 flex items-center justify-between gap-4 px-4 py-3">
-            <span className="shrink-0 text-[13px] font-medium text-[var(--mote-text)]">
-              {t("settings.eco.modelCacheTitle")}
-            </span>
-            <button
-              type="button"
-              title={eco?.models_dir ?? "~/.config/mote/models"}
-              onClick={() => {
-                const dir = eco?.models_dir ?? "~/.config/mote/models";
-                void navigator.clipboard
-                  .writeText(dir)
-                  .then(() => showNotice(t("common.copied")))
-                  .catch(() => showNotice(t("ctx.copyFailed")));
-              }}
-              className="min-w-0 truncate font-mono text-[12px] text-[var(--mote-text-secondary)] transition-colors hover:text-[var(--mote-text)]"
-            >
-              {eco?.models_dir ?? "~/.config/mote/models"}
-            </button>
+              {customMirrorOpen && (
+                <div className="mt-2.5">
+                  <input
+                    type="text"
+                    value={hfDraft}
+                    onChange={(e) => setHfDraft(e.target.value)}
+                    onBlur={() => {
+                      if (skipHfBlurRef.current) {
+                        skipHfBlurRef.current = false;
+                        return;
+                      }
+                      void commitCustomMirror();
+                    }}
+                    onKeyDown={(e) => {
+                      if (isImeComposing(e)) return;
+                      if (e.key === "Enter") {
+                        e.currentTarget.blur();
+                      } else if (e.key === "Escape") {
+                        skipHfBlurRef.current = true;
+                        setHfDraft((config.hf_endpoint ?? "").trim());
+                        e.currentTarget.blur();
+                        queueMicrotask(() => {
+                          skipHfBlurRef.current = false;
+                        });
+                      }
+                    }}
+                    placeholder={t("settings.ai.hfMirrorPlaceholder")}
+                    className="w-full rounded-lg border border-[var(--mote-border-strong)] bg-[var(--mote-paper)] px-3 py-1.5 font-mono text-[12px] text-[var(--mote-text)] focus:border-[var(--mote-accent)] focus:outline-none"
+                  />
+                </div>
+              )}
+            </div>
+
+            {/* 3.4 模型缓存目录 */}
+            <div data-setting-id="ai.modelCache" className="scroll-mt-16 flex items-center justify-between gap-4 px-4 py-3">
+              <span className="shrink-0 text-[13px] font-medium text-[var(--mote-text)]">
+                {t("settings.eco.modelCacheTitle")}
+              </span>
+              <button
+                type="button"
+                title={eco?.models_dir ?? "~/.config/mote/models"}
+                onClick={() => {
+                  const dir = eco?.models_dir ?? "~/.config/mote/models";
+                  void navigator.clipboard
+                    .writeText(dir)
+                    .then(() => showNotice(t("common.copied")))
+                    .catch(() => showNotice(t("ctx.copyFailed")));
+                }}
+                className="min-w-0 truncate font-mono text-[12px] text-[var(--mote-text-secondary)] transition-colors hover:text-[var(--mote-text)]"
+              >
+                {eco?.models_dir ?? "~/.config/mote/models"}
+              </button>
+            </div>
           </div>
-        </SettingListCard>
-      </SettingsSection>
+        </DisclosureRow>
+      </SettingListCard>
 
       <ApiProfileModal
         open={modalState.open}

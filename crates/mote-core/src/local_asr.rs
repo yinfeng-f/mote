@@ -80,22 +80,87 @@ const FUNASR_NANO_SYSTEM_PROMPT: &str = "You are a helpful assistant.";
 #[cfg(feature = "local-onnx")]
 const FUNASR_NANO_MAX_NEW_TOKENS: usize = 256;
 
-/// 进程级唯一 ONNX Runtime Environment（与 `fastembed` 共享，彻底避免
-/// `only one environment is allowed per process` 冲突；关闭遥测与冗余日志以防污染 MCP stdio）
+/// 进程级唯一 ONNX Runtime Environment（Embedding / Reranker / ASR 全局共享，避免
+/// `only one environment is allowed per process` 冲突；配置匹配 Apple Silicon P-core 的
+/// 全局共享线程池并关闭空闲自旋、遥测与冗余日志以防污染 MCP stdio）
 #[cfg(feature = "local-onnx")]
 pub fn shared_ort_environment() -> Result<ort::environment::Environment> {
     static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+    static ORT_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     if let Some(env) = ORT_ENV.get() {
         return Ok(env.clone());
     }
-    let env = ort::init()
+    let _guard = ORT_INIT_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env.clone());
+    }
+    let global_threads = crate::hardware::recommended_onnx_threads();
+    let mut env_builder = ort::init()
         .with_name("mote")
         .with_telemetry(false)
-        .with_logger(Arc::new(|_level, _category, _id, _location, _msg| {}))
+        .with_logger(Arc::new(|_level, _category, _id, _location, _msg| {}));
+    if let Ok(tp) = ort::environment::GlobalThreadPoolOptions::default()
+        .with_intra_threads(global_threads)
+        .and_then(|o| o.with_inter_threads(1))
+        .and_then(|o| o.with_spin_control(false))
+    {
+        env_builder = env_builder.with_global_thread_pool(tp);
+    }
+    let env = env_builder
         .build()
         .map_err(|e| MoteError::Llm(format!("初始化 ONNX Runtime 环境失败: {}", e)))?;
     let _ = ORT_ENV.set(env.clone());
     Ok(ORT_ENV.get().cloned().unwrap_or(env))
+}
+
+/// 统一的本地 CPU ONNX SessionBuilder 工厂：
+/// - 显式锁定 `AutoDevicePolicy::PreferCPU`（彻底阻止 `ort` 2.0 在 macOS 上默认挂载 CoreML EP，
+///   避免动态 INT8/Q4 算子图被切碎并反复编译导致 10s+ 冷启动与多 GB 内存泄漏）
+/// - 禁用 CPU Mem Arena 与 Memory Pattern（消除变长输入下激活张量只涨不缩）
+/// - 启用 Level3 图优化、顺序执行与 `inter_threads = 1`
+/// - `custom_intra_threads` 为 `None` 或等于全局 P-core 线程数时自动复用环境全局共享线程池（零额外线程与自旋）；
+///   否则（如 VAD 单线程或录音期限流档位）创建关闭自旋的独立小线程池。
+#[cfg(feature = "local-onnx")]
+pub(crate) fn build_cpu_session_builder(
+    env: &ort::environment::Environment,
+    custom_intra_threads: Option<usize>,
+) -> Result<ort::session::builder::SessionBuilder> {
+    let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
+    let mut builder = ort::session::Session::builder(env)
+        .map_err(|e| MoteError::Llm(format!("创建 ONNX SessionBuilder 失败: {}", e)))?
+        .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+        .map_err(|e| MoteError::Llm(format!("配置 PreferCPU 策略失败: {}", e)))?
+        .with_execution_providers([cpu_ep])
+        .map_err(|e| MoteError::Llm(format!("配置 CPU EP 失败: {}", e)))?
+        .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
+        .map_err(|e| MoteError::Llm(format!("配置 Level3 图优化失败: {}", e)))?
+        .with_memory_pattern(false)
+        .map_err(|e| MoteError::Llm(format!("关闭 memory pattern 失败: {}", e)))?
+        .with_parallel_execution(false)
+        .map_err(|e| MoteError::Llm(format!("配置顺序执行模式失败: {}", e)))?
+        .with_inter_threads(1)
+        .map_err(|e| MoteError::Llm(format!("设置 inter_threads 失败: {}", e)))?;
+
+    let default_threads = crate::hardware::recommended_onnx_threads();
+    if let Some(threads) = custom_intra_threads {
+        let clamped = threads.clamp(1, 8);
+        if clamped != default_threads {
+            builder = builder
+                .with_independent_thread_pool()
+                .map_err(|e| MoteError::Llm(format!("配置独立线程池失败: {}", e)))?
+                .with_intra_threads(clamped)
+                .map_err(|e| MoteError::Llm(format!("设置 intra_threads 失败: {}", e)))?
+                .with_intra_op_spinning(false)
+                .map_err(|e| MoteError::Llm(format!("关闭 intra-op 自旋失败: {}", e)))?
+                .with_inter_op_spinning(false)
+                .map_err(|e| MoteError::Llm(format!("关闭 inter-op 自旋失败: {}", e)))?;
+        }
+    }
+
+    Ok(builder)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -621,20 +686,83 @@ impl Default for VadConfig {
     }
 }
 
+#[cfg(feature = "local-onnx")]
+struct SileroVadSharedSession {
+    session: Mutex<ort::session::Session>,
+    sr_is_scalar: bool,
+    input_name: String,
+    state_name: String,
+    sr_name: String,
+    output_name: String,
+    state_out_name: String,
+}
+
+#[cfg(feature = "local-onnx")]
+impl SileroVadSharedSession {
+    fn load(path: &Path) -> Result<Self> {
+        let env = shared_ort_environment()?;
+        // VAD 极其轻量（2.1MB LSTM），显式锁定 PreferCPU + 单线程独立池（免多线程同步开销与 CoreML 误挂载）
+        let session = build_cpu_session_builder(&env, Some(1))?
+            .commit_from_file(path)
+            .map_err(|e| {
+                MoteError::Llm(format!(
+                    "加载 Silero VAD 模型失败 ({}): {}",
+                    path.display(),
+                    e
+                ))
+            })?;
+
+        // 自动探测输入/输出名称及 sr 维度（兼容 0D 标量与 1D 向量）
+        let mut input_name = "input".to_string();
+        let mut state_name = "state".to_string();
+        let mut sr_name = "sr".to_string();
+        let mut sr_is_scalar = true;
+
+        for inp in session.inputs() {
+            let name = inp.name();
+            if name == "input" {
+                input_name = name.to_string();
+            } else if name == "state" {
+                state_name = name.to_string();
+            } else if name == "sr" {
+                sr_name = name.to_string();
+                if let ort::value::ValueType::Tensor { shape, .. } = inp.dtype() {
+                    sr_is_scalar = shape.is_empty();
+                }
+            }
+        }
+
+        let mut output_name = "output".to_string();
+        let mut state_out_name = "stateN".to_string();
+        for out in session.outputs() {
+            let name = out.name();
+            if name == "output" {
+                output_name = name.to_string();
+            } else if name == "stateN" || name == "state_out" {
+                state_out_name = name.to_string();
+            }
+        }
+
+        Ok(Self {
+            session: Mutex::new(session),
+            sr_is_scalar,
+            input_name,
+            state_name,
+            sr_name,
+            output_name,
+            state_out_name,
+        })
+    }
+}
+
 enum VadBackend {
     #[cfg(feature = "local-onnx")]
     SileroOnnx {
-        session: ort::session::Session,
+        shared: Arc<SileroVadSharedSession>,
         state: Vec<f32>, // [2, 1, 128] = 256
         context: Vec<f32>, // 64 samples
         combined_buf: Vec<f32>, // 预分配复用 [64 + 512] = 576，避免每 32ms 堆分配
         sr_buf: [i64; 1],
-        sr_is_scalar: bool,
-        input_name: String,
-        state_name: String,
-        sr_name: String,
-        output_name: String,
-        state_out_name: String,
     },
     /// 无 ONNX 时的轻量 RMS 能量检测兜底（便于纯逻辑单元测试）
     EnergyFallback { rms_threshold: f32 },
@@ -658,58 +786,19 @@ impl SileroVadStream {
     /// 从本地 `silero_vad.onnx` 加载真实 Silero VAD v5 模型
     #[cfg(feature = "local-onnx")]
     pub fn from_onnx_file(path: &Path, config: VadConfig) -> Result<Self> {
-        let env = shared_ort_environment()?;
-        let session = ort::session::Session::builder(&env)
-            .map_err(|e| MoteError::Llm(format!("创建 Silero VAD SessionBuilder 失败: {}", e)))?
-            .with_intra_threads(1)
-            .map_err(|e| MoteError::Llm(format!("配置 Silero VAD 线程失败: {}", e)))?
-            .commit_from_file(path)
-            .map_err(|e| MoteError::Llm(format!("加载 Silero VAD 模型失败 ({}): {}", path.display(), e)))?;
+        let shared = Arc::new(SileroVadSharedSession::load(path)?);
+        Ok(Self::from_shared_session(shared, config))
+    }
 
-        // 自动探测输入/输出名称及 sr 维度（兼容 0D 标量与 1D 向量）
-        let mut input_name = "input".to_string();
-        let mut state_name = "state".to_string();
-        let mut sr_name = "sr".to_string();
-        let mut sr_is_scalar = true;
-
-        for inp in session.inputs() {
-            let name = inp.name();
-            if name == "input" {
-                input_name = name.to_string();
-            } else if name == "state" {
-                state_name = name.to_string();
-            } else if name == "sr" {
-                sr_name = name.to_string();
-                if let ort::value::ValueType::Tensor { shape, .. } = inp.dtype() {
-                    sr_is_scalar = shape.len() == 0;
-                }
-            }
-        }
-
-        let mut output_name = "output".to_string();
-        let mut state_out_name = "stateN".to_string();
-        for out in session.outputs() {
-            let name = out.name();
-            if name == "output" {
-                output_name = name.to_string();
-            } else if name == "stateN" || name == "state_out" {
-                state_out_name = name.to_string();
-            }
-        }
-
-        Ok(Self {
+    #[cfg(feature = "local-onnx")]
+    fn from_shared_session(shared: Arc<SileroVadSharedSession>, config: VadConfig) -> Self {
+        Self {
             backend: VadBackend::SileroOnnx {
-                session,
+                shared,
                 state: vec![0.0f32; 2 * 1 * 128],
                 context: vec![0.0f32; VAD_CONTEXT_SAMPLES],
                 combined_buf: vec![0.0f32; VAD_CONTEXT_SAMPLES + VAD_WINDOW_SAMPLES],
                 sr_buf: [ASR_SAMPLE_RATE as i64],
-                sr_is_scalar,
-                input_name,
-                state_name,
-                sr_name,
-                output_name,
-                state_out_name,
             },
             config,
             pending: Vec::with_capacity(VAD_WINDOW_SAMPLES * 2),
@@ -720,7 +809,7 @@ impl SileroVadStream {
             silence_samples: 0,
             active_audio: Vec::new(),
             pre_roll: VecDeque::with_capacity(config.pre_roll_frames + 1),
-        })
+        }
     }
 
     /// 创建纯能量阈值的 VAD 状态机（主要用于单元测试或无 ONNX 环境）
@@ -766,17 +855,11 @@ impl SileroVadStream {
         match &mut self.backend {
             #[cfg(feature = "local-onnx")]
             VadBackend::SileroOnnx {
-                session,
+                shared,
                 state,
                 context,
                 combined_buf,
                 sr_buf,
-                sr_is_scalar,
-                input_name,
-                state_name,
-                sr_name,
-                output_name,
-                state_out_name,
             } => {
                 // Silero VAD v5：复用预分配缓冲拼接 64 采样上下文 + 512 新采样 = [1, 576]（零堆分配）
                 combined_buf[..VAD_CONTEXT_SAMPLES].copy_from_slice(context);
@@ -795,7 +878,7 @@ impl SileroVadStream {
                 ))
                 .map_err(|e| MoteError::Llm(format!("构造 VAD state 张量失败: {}", e)))?;
 
-                let sr_tensor = if *sr_is_scalar {
+                let sr_tensor = if shared.sr_is_scalar {
                     ort::value::TensorRef::from_array_view((Vec::<usize>::new(), sr_buf.as_slice()))
                 } else {
                     ort::value::TensorRef::from_array_view(([1usize], sr_buf.as_slice()))
@@ -803,17 +886,30 @@ impl SileroVadStream {
                 .map_err(|e| MoteError::Llm(format!("构造 VAD sr 张量失败: {}", e)))?;
 
                 let inputs = vec![
-                    (input_name.as_str(), ort::session::SessionInputValue::from(input_tensor)),
-                    (state_name.as_str(), ort::session::SessionInputValue::from(state_tensor)),
-                    (sr_name.as_str(), ort::session::SessionInputValue::from(sr_tensor)),
+                    (
+                        shared.input_name.as_str(),
+                        ort::session::SessionInputValue::from(input_tensor),
+                    ),
+                    (
+                        shared.state_name.as_str(),
+                        ort::session::SessionInputValue::from(state_tensor),
+                    ),
+                    (
+                        shared.sr_name.as_str(),
+                        ort::session::SessionInputValue::from(sr_tensor),
+                    ),
                 ];
 
+                let mut session = shared
+                    .session
+                    .lock()
+                    .map_err(|_| MoteError::Llm("Silero VAD 会话锁异常".into()))?;
                 let outputs = session
                     .run(inputs)
                     .map_err(|e| MoteError::Llm(format!("Silero VAD 推理失败: {}", e)))?;
 
                 let prob = outputs
-                    .get(output_name.as_str())
+                    .get(shared.output_name.as_str())
                     .ok_or_else(|| MoteError::Llm("Silero VAD 缺少 output 输出".into()))?
                     .try_extract_tensor::<f32>()
                     .map_err(|e| MoteError::Llm(format!("提取 VAD 概率失败: {}", e)))?
@@ -822,7 +918,7 @@ impl SileroVadStream {
                     .copied()
                     .unwrap_or(0.0);
 
-                if let Some(state_out) = outputs.get(state_out_name.as_str()) {
+                if let Some(state_out) = outputs.get(shared.state_out_name.as_str()) {
                     if let Ok((_, next_state)) = state_out.try_extract_tensor::<f32>() {
                         if next_state.len() == state.len() {
                             state.copy_from_slice(next_state);
@@ -1222,13 +1318,8 @@ impl SenseVoiceEngine {
         }
 
         let env = shared_ort_environment()?;
-        let threads = thread::available_parallelism()
-            .map(|n| n.get().min(4))
-            .unwrap_or(2);
-        let session = ort::session::Session::builder(&env)
-            .map_err(|e| MoteError::Llm(format!("创建 SenseVoice SessionBuilder 失败: {}", e)))?
-            .with_intra_threads(threads)
-            .map_err(|e| MoteError::Llm(format!("设置 SenseVoice 线程数失败: {}", e)))?
+        // 显式锁定 PreferCPU + 关 Arena/MemoryPattern + 复用全局 P-core 线程池
+        let session = build_cpu_session_builder(&env, None)?
             .commit_from_file(&model_path)
             .map_err(|e| {
                 MoteError::Llm(format!(
@@ -1303,6 +1394,9 @@ impl SenseVoiceEngine {
             meta.lfr_window_size,
             meta.lfr_window_shift,
         );
+
+        // 归还 ONNX protobuf 解析与图优化期间产生的临时空闲堆页
+        crate::storage::release_unused_heap_memory();
 
         Ok(Self {
             session,
@@ -1448,17 +1542,543 @@ pub fn build_funasr_user_prompt(language: &str, hotwords_prompt: Option<&str>) -
     format!("{}{}", prefix, task)
 }
 
+/// 只读 mmap 映射的量化词表（专门针对 `embedding.int8.onnx` 的 `Gather(axis=0) + DequantizeLinear` 双节点图）：
+/// - 通过只读 `mmap` 映射 148MB 权重文件，常驻脏内存从 ~180MB 骤降至 < 2MB（仅按需 page-in 命中词表页，OS 可零成本回收）
+/// - 标量 scale/zero_point 预计算 256 项 `f32` LUT，逐 token 反量化由跨 FFI `Session::run` 降为百纳秒级 L1 查表，数值 100% 比特级等价
+#[cfg(all(feature = "local-onnx", unix))]
+struct MmapQuantizedEmbeddingTable {
+    ptr: *const u8,
+    map_len: usize,
+    weight_offset: usize,
+    vocab_size: usize,
+    hidden_size: usize,
+    lut: [f32; 256],
+}
+
+#[cfg(all(feature = "local-onnx", unix))]
+unsafe impl Send for MmapQuantizedEmbeddingTable {}
+#[cfg(all(feature = "local-onnx", unix))]
+unsafe impl Sync for MmapQuantizedEmbeddingTable {}
+
+#[cfg(all(feature = "local-onnx", unix))]
+impl Drop for MmapQuantizedEmbeddingTable {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.map_len > 0 {
+            unsafe {
+                let _ = libc::munmap(self.ptr as *mut libc::c_void, self.map_len);
+            }
+            self.ptr = std::ptr::null();
+            self.map_len = 0;
+        }
+    }
+}
+
+#[cfg(all(feature = "local-onnx", unix))]
+impl MmapQuantizedEmbeddingTable {
+    fn read_varint(buf: &[u8], pos: &mut usize, end: usize) -> Option<u64> {
+        let limit = end.min(buf.len());
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        while *pos < limit && shift < 64 {
+            let b = buf[*pos];
+            *pos += 1;
+            val |= ((b & 0x7f) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Some(val);
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    fn next_field(buf: &[u8], pos: &mut usize, end: usize) -> Option<(u32, u8, usize, usize, u64)> {
+        if *pos >= end {
+            return None;
+        }
+        let tag = Self::read_varint(buf, pos, end)?;
+        let field_num = (tag >> 3) as u32;
+        let wire_type = (tag & 7) as u8;
+        match wire_type {
+            0 => {
+                let v = Self::read_varint(buf, pos, end)?;
+                Some((field_num, wire_type, *pos, *pos, v))
+            }
+            1 => {
+                let s = *pos;
+                let e = s.checked_add(8)?;
+                if e > end {
+                    return None;
+                }
+                *pos = e;
+                Some((field_num, wire_type, s, e, 0))
+            }
+            2 => {
+                let len = usize::try_from(Self::read_varint(buf, pos, end)?).ok()?;
+                let s = *pos;
+                let e = s.checked_add(len)?;
+                if e > end {
+                    return None;
+                }
+                *pos = e;
+                Some((field_num, wire_type, s, e, len as u64))
+            }
+            5 => {
+                let s = *pos;
+                let e = s.checked_add(4)?;
+                if e > end {
+                    return None;
+                }
+                *pos = e;
+                Some((field_num, wire_type, s, e, 0))
+            }
+            _ => None,
+        }
+    }
+
+    /// 尝试直接只读 mmap 并严格校验 `Gather(axis=0) + DequantizeLinear` 量化词表布局；
+    /// 若文件不是标准双节点标量量化词表（例如未来升级为其他算子或外部数据文件），返回 `None` 自动回退至 ONNX Session。
+    fn try_open(path: &Path) -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+
+        let file = File::open(path).ok()?;
+        let map_len = file.metadata().ok()?.len() as usize;
+        if map_len < 64 {
+            return None;
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        // 包装临时 RAII 守卫，确保解析失败任意提前返回都自动 munmap 不泄漏虚拟地址空间
+        struct MapGuard(*const u8, usize);
+        impl Drop for MapGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() && self.1 > 0 {
+                    unsafe {
+                        let _ = libc::munmap(self.0 as *mut libc::c_void, self.1);
+                    }
+                }
+            }
+        }
+        let mut guard = MapGuard(ptr as *const u8, map_len);
+        let buf = unsafe { std::slice::from_raw_parts(guard.0, guard.1) };
+
+        // 定位 ModelProto.graph (field 7)
+        let mut graph_span: Option<(usize, usize)> = None;
+        let mut pos = 0usize;
+        while let Some((fn_id, wt, s, e, _)) = Self::next_field(buf, &mut pos, buf.len()) {
+            if fn_id == 7 && wt == 2 {
+                graph_span = Some((s, e));
+                break;
+            }
+        }
+        let (gs, ge) = graph_span?;
+
+        struct TensorMeta {
+            name: String,
+            dtype: u64,
+            dims: Vec<usize>,
+            raw_span: Option<(usize, usize)>,
+            float_val: Option<f32>,
+            int32_val: Option<i32>,
+            has_external: bool,
+        }
+
+        let mut nodes: Vec<(String, Vec<String>, Vec<String>, Option<i64>, bool)> = Vec::new();
+        let mut tensors: Vec<TensorMeta> = Vec::new();
+
+        let mut gpos = gs;
+        while let Some((gfn, gwt, s, e, _)) = Self::next_field(buf, &mut gpos, ge) {
+            if gfn == 1 && gwt == 2 {
+                // NodeProto: input=1, output=2, op_type=4, attribute=5
+                let mut op = String::new();
+                let mut ins = Vec::new();
+                let mut outs = Vec::new();
+                let mut axis: Option<i64> = None;
+                let mut has_block_size = false;
+                let mut npos = s;
+                while let Some((nfn, nwt, ns, ne, _)) = Self::next_field(buf, &mut npos, e) {
+                    if nfn == 1 && nwt == 2 {
+                        ins.push(std::str::from_utf8(&buf[ns..ne]).ok()?.to_string());
+                    } else if nfn == 2 && nwt == 2 {
+                        outs.push(std::str::from_utf8(&buf[ns..ne]).ok()?.to_string());
+                    } else if nfn == 4 && nwt == 2 {
+                        op = std::str::from_utf8(&buf[ns..ne]).ok()?.to_string();
+                    } else if nfn == 5 && nwt == 2 {
+                        let mut aname = "";
+                        let mut ai: Option<i64> = None;
+                        let mut apos = ns;
+                        while let Some((afn, awt, as_, ae, av)) =
+                            Self::next_field(buf, &mut apos, ne)
+                        {
+                            if afn == 1 && awt == 2 {
+                                aname = std::str::from_utf8(&buf[as_..ae]).unwrap_or("");
+                            } else if afn == 3 && awt == 0 {
+                                ai = Some(av as i64);
+                            }
+                        }
+                        if aname == "axis" {
+                            axis = ai;
+                        } else if aname == "block_size" && ai.unwrap_or(0) > 0 {
+                            has_block_size = true;
+                        }
+                    }
+                }
+                nodes.push((op, ins, outs, axis, has_block_size));
+            } else if gfn == 5 && gwt == 2 {
+                // TensorProto: dims=1, data_type=2, float_data=4, int32_data=5, name=8, raw_data=9, data_location=14
+                let mut tm = TensorMeta {
+                    name: String::new(),
+                    dtype: 0,
+                    dims: Vec::new(),
+                    raw_span: None,
+                    float_val: None,
+                    int32_val: None,
+                    has_external: false,
+                };
+                let mut tpos = s;
+                while let Some((tfn, twt, ts, te, tv)) = Self::next_field(buf, &mut tpos, e) {
+                    match (tfn, twt) {
+                        (1, 0) => tm.dims.push(usize::try_from(tv).ok()?),
+                        (1, 2) => {
+                            let mut p0 = ts;
+                            while p0 < te {
+                                tm.dims.push(usize::try_from(Self::read_varint(buf, &mut p0, te)?).ok()?);
+                            }
+                        }
+                        (2, 0) => tm.dtype = tv,
+                        (4, 5) => {
+                            let bytes: [u8; 4] = buf[ts..te].try_into().ok()?;
+                            tm.float_val = Some(f32::from_le_bytes(bytes));
+                        }
+                        (4, 2) if te - ts == 4 => {
+                            let bytes: [u8; 4] = buf[ts..te].try_into().ok()?;
+                            tm.float_val = Some(f32::from_le_bytes(bytes));
+                        }
+                        (5, 0) => tm.int32_val = Some(tv as i32),
+                        (5, 2) => {
+                            let mut p0 = ts;
+                            if let Some(v) = Self::read_varint(buf, &mut p0, te) {
+                                if p0 == te {
+                                    tm.int32_val = Some(v as i32);
+                                }
+                            }
+                        }
+                        (8, 2) => tm.name = std::str::from_utf8(&buf[ts..te]).ok()?.to_string(),
+                        (9, 2) => tm.raw_span = Some((ts, te)),
+                        (14, 0) if tv == 1 => tm.has_external = true,
+                        _ => {}
+                    }
+                }
+                tensors.push(tm);
+            }
+        }
+
+        // 严格校验图拓扑：必须恰好为 Gather(axis=0) -> DequantizeLinear（且不含 opset 21 block_size 块量化）
+        if nodes.len() != 2 {
+            return None;
+        }
+        let gather = nodes.iter().find(|n| n.0 == "Gather")?;
+        let dequant = nodes.iter().find(|n| n.0 == "DequantizeLinear")?;
+        if dequant.4 || gather.3.unwrap_or(0) != 0 || gather.1.len() < 2 || gather.2.is_empty() {
+            return None;
+        }
+        if dequant.1.len() < 2 || dequant.1[0] != gather.2[0] {
+            return None;
+        }
+
+        let weight_name = &gather.1[0];
+        let scale_name = &dequant.1[1];
+        let zp_name = dequant.1.get(2);
+
+        let weight_t = tensors.iter().find(|t| &t.name == weight_name)?;
+        if weight_t.has_external || weight_t.dims.len() != 2 {
+            return None;
+        }
+        // 仅支持标准 UINT8 (2) 或 INT8 (3)
+        if weight_t.dtype != 2 && weight_t.dtype != 3 {
+            return None;
+        }
+        let vocab_size = weight_t.dims[0];
+        let hidden_size = weight_t.dims[1];
+        let expected_bytes = vocab_size.checked_mul(hidden_size)?;
+        let (w_start, w_end) = weight_t.raw_span?;
+        if expected_bytes == 0 || w_end - w_start != expected_bytes || w_end > buf.len() {
+            return None;
+        }
+
+        let scale_t = tensors.iter().find(|t| &t.name == scale_name)?;
+        if scale_t.has_external || scale_t.dtype != 1 {
+            return None;
+        }
+        let scale_is_scalar = scale_t.dims.is_empty() || scale_t.dims == [1];
+        if !scale_is_scalar {
+            return None;
+        }
+        let scale = scale_t.float_val.or_else(|| {
+            let (rs, re) = scale_t.raw_span?;
+            if re - rs == 4 {
+                let bytes: [u8; 4] = buf[rs..re].try_into().ok()?;
+                Some(f32::from_le_bytes(bytes))
+            } else {
+                None
+            }
+        })?;
+        if !scale.is_finite() {
+            return None;
+        }
+
+        let zp: i32 = if let Some(zname) = zp_name {
+            let zp_t = tensors.iter().find(|t| &t.name == zname)?;
+            if zp_t.has_external || zp_t.dtype != weight_t.dtype {
+                return None;
+            }
+            let zp_is_scalar = zp_t.dims.is_empty() || zp_t.dims == [1];
+            if !zp_is_scalar {
+                return None;
+            }
+            if let Some(v) = zp_t.int32_val {
+                if weight_t.dtype == 2 {
+                    (v as u8) as i32
+                } else {
+                    (v as i8) as i32
+                }
+            } else if let Some((rs, re)) = zp_t.raw_span {
+                if re - rs == 1 {
+                    if weight_t.dtype == 2 {
+                        buf[rs] as i32
+                    } else {
+                        (buf[rs] as i8) as i32
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        } else {
+            0
+        };
+
+        // 预计算 256 项 L1 查表 LUT（与 DequantizeLinear (x - zp) * scale 比特级等价）
+        let mut lut = [0.0f32; 256];
+        for b in 0..256usize {
+            let q = if weight_t.dtype == 2 {
+                b as i32
+            } else {
+                (b as u8 as i8) as i32
+            };
+            lut[b] = ((q - zp) as f32) * scale;
+        }
+
+        let raw_ptr = guard.0;
+        let raw_len = guard.1;
+        // 移交所有权给结构体，避免 guard Drop 时提前 munmap
+        guard.0 = std::ptr::null();
+        guard.1 = 0;
+
+        Some(Self {
+            ptr: raw_ptr,
+            map_len: raw_len,
+            weight_offset: w_start,
+            vocab_size,
+            hidden_size,
+            lut,
+        })
+    }
+
+    fn hidden_size(&self) -> usize {
+        self.hidden_size
+    }
+
+    fn lookup(&self, token_ids: &[i64]) -> Result<Vec<f32>> {
+        let total = token_ids
+            .len()
+            .checked_mul(self.hidden_size)
+            .ok_or_else(|| MoteError::Llm("mmap embedding 输出缓冲长度溢出".into()))?;
+        let mut out = vec![0.0f32; total];
+        self.lookup_into(token_ids, &mut out)?;
+        Ok(out)
+    }
+
+    fn lookup_into(&self, token_ids: &[i64], dst: &mut [f32]) -> Result<()> {
+        let h = self.hidden_size;
+        let required = token_ids
+            .len()
+            .checked_mul(h)
+            .ok_or_else(|| MoteError::Llm("mmap embedding 输出缓冲长度溢出".into()))?;
+        if dst.len() < required {
+            return Err(MoteError::Llm("mmap embedding 输出缓冲长度不足".into()));
+        }
+        let total_weights = self
+            .vocab_size
+            .checked_mul(h)
+            .ok_or_else(|| MoteError::Llm("mmap embedding 权重维度溢出".into()))?;
+        let weights = unsafe {
+            std::slice::from_raw_parts(
+                self.ptr.add(self.weight_offset),
+                total_weights,
+            )
+        };
+        let lut = &self.lut;
+        let vocab_i64 = i64::try_from(self.vocab_size).unwrap_or(i64::MAX);
+        for (i, &raw_id) in token_ids.iter().enumerate() {
+            let idx = if raw_id < 0 {
+                let Some(adj) = vocab_i64.checked_add(raw_id) else {
+                    return Err(MoteError::Llm(format!(
+                        "Fun-ASR-Nano token_id 越界: {} (vocab={})",
+                        raw_id, self.vocab_size
+                    )));
+                };
+                if adj < 0 || (adj as usize) >= self.vocab_size {
+                    return Err(MoteError::Llm(format!(
+                        "Fun-ASR-Nano token_id 越界: {} (vocab={})",
+                        raw_id, self.vocab_size
+                    )));
+                }
+                adj as usize
+            } else if usize::try_from(raw_id).is_ok_and(|u| u < self.vocab_size) {
+                raw_id as usize
+            } else {
+                return Err(MoteError::Llm(format!(
+                    "Fun-ASR-Nano token_id 越界: {} (vocab={})",
+                    raw_id, self.vocab_size
+                )));
+            };
+            let src_row = &weights[idx * h..(idx + 1) * h];
+            let dst_row = &mut dst[i * h..(i + 1) * h];
+            for j in 0..h {
+                dst_row[j] = lut[src_row[j] as usize];
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "local-onnx")]
+enum FunAsrEmbeddingBackend {
+    #[cfg(unix)]
+    MmapLut(MmapQuantizedEmbeddingTable),
+    Onnx {
+        session: ort::session::Session,
+        input_name: String,
+        output_name: String,
+    },
+}
+
+#[cfg(feature = "local-onnx")]
+impl FunAsrEmbeddingBackend {
+    fn load(embedding_path: &Path, env: &ort::environment::Environment) -> Result<Self> {
+        #[cfg(unix)]
+        if let Some(table) = MmapQuantizedEmbeddingTable::try_open(embedding_path) {
+            return Ok(Self::MmapLut(table));
+        }
+
+        let session = build_cpu_session_builder(env, Some(1))?
+            .commit_from_file(embedding_path)
+            .map_err(|e| {
+                MoteError::Llm(format!(
+                    "加载 Fun-ASR-Nano embedding 失败 ({}): {}",
+                    embedding_path.display(),
+                    e
+                ))
+            })?;
+        let input_name = session
+            .inputs()
+            .first()
+            .map(|i| i.name().to_string())
+            .ok_or_else(|| MoteError::Llm("Fun-ASR-Nano embedding 缺少输入张量".into()))?;
+        let output_name = session
+            .outputs()
+            .first()
+            .map(|o| o.name().to_string())
+            .ok_or_else(|| MoteError::Llm("Fun-ASR-Nano embedding 缺少输出张量".into()))?;
+        Ok(Self::Onnx {
+            session,
+            input_name,
+            output_name,
+        })
+    }
+
+    fn hidden_size_hint(&self) -> usize {
+        match self {
+            #[cfg(unix)]
+            Self::MmapLut(t) => t.hidden_size(),
+            Self::Onnx { session, .. } => session
+                .metadata()
+                .ok()
+                .and_then(|md| {
+                    md.custom("hidden_size")
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0),
+        }
+    }
+
+    fn lookup(&mut self, token_ids: &[i64]) -> Result<Vec<f32>> {
+        match self {
+            #[cfg(unix)]
+            Self::MmapLut(t) => t.lookup(token_ids),
+            Self::Onnx {
+                session,
+                input_name,
+                output_name,
+            } => {
+                let seq_len = token_ids.len();
+                let ids_tensor =
+                    ort::value::TensorRef::from_array_view(([1usize, seq_len], token_ids))
+                        .map_err(|e| {
+                            MoteError::Llm(format!("构造 embedding input_ids 失败: {}", e))
+                        })?;
+                let outputs = session
+                    .run(vec![(
+                        input_name.as_str(),
+                        ort::session::SessionInputValue::from(ids_tensor),
+                    )])
+                    .map_err(|e| {
+                        MoteError::Llm(format!("Fun-ASR-Nano embedding 推理失败: {}", e))
+                    })?;
+                let out_val = outputs
+                    .get(output_name.as_str())
+                    .or_else(|| if outputs.len() > 0 { Some(&outputs[0]) } else { None })
+                    .ok_or_else(|| MoteError::Llm("Fun-ASR-Nano embedding 输出为空".into()))?;
+                let (_, data) = out_val
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| MoteError::Llm(format!("提取 embedding 输出失败: {}", e)))?;
+                Ok(data.to_vec())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "local-onnx")]
+struct CachedFunAsrPrompt {
+    language: String,
+    hotwords: Option<String>,
+    before_len: usize,
+    after_len: usize,
+    before_embeds: Vec<f32>,
+    after_embeds: Vec<f32>,
+}
+
 #[cfg(feature = "local-onnx")]
 struct FunAsrNanoEngine {
     encoder_sess: ort::session::Session,
-    embedding_sess: ort::session::Session,
+    embedding: FunAsrEmbeddingBackend,
     llm_sess: ort::session::Session,
     tokenizer: tokenizers::Tokenizer,
     fbank: FbankExtractor,
     encoder_input_name: String,
     encoder_output_name: String,
-    embedding_input_name: String,
-    embedding_output_name: String,
     llm_input_names: Vec<String>,
     llm_output_names: Vec<String>,
     num_layers: usize,
@@ -1468,12 +2088,13 @@ struct FunAsrNanoEngine {
     hidden_size: usize,
     eos_id: i64,
     im_end_id: i64,
-    pad_id: i64,
     /// 常驻复用的固定容量 KV-Cache（避免每段语音重复 malloc/free 数百 MB）
     cache_kv: Vec<(Vec<f32>, Vec<f32>)>,
     /// 上一次推理实际写入的 KV 有效位置数，下次仅清零该前缀区间
     last_used_kv_len: usize,
     attention_mask: Vec<i64>,
+    /// 缓存当前 `(language, hotwords)` 对应的静态前后缀 Embedding，避免每句重复分词与查表
+    cached_prompt: Option<CachedFunAsrPrompt>,
 }
 
 #[cfg(feature = "local-onnx")]
@@ -1514,17 +2135,11 @@ impl FunAsrNanoEngine {
             .token_to_id("<|im_end|>")
             .map(|id| id as i64)
             .unwrap_or(151645);
-        let pad_id = eos_id;
 
         let env = shared_ort_environment()?;
-        let threads = thread::available_parallelism()
-            .map(|n| n.get().min(4))
-            .unwrap_or(2);
 
-        let encoder_sess = ort::session::Session::builder(&env)
-            .map_err(|e| MoteError::Llm(format!("创建 Fun-ASR-Nano encoder SessionBuilder 失败: {}", e)))?
-            .with_intra_threads(threads)
-            .map_err(|e| MoteError::Llm(format!("配置 encoder 线程数失败: {}", e)))?
+        // 全员锁定 PreferCPU + 关 Arena/MemoryPattern + 复用全局 P-core 线程池
+        let encoder_sess = build_cpu_session_builder(&env, None)?
             .commit_from_file(&encoder_path)
             .map_err(|e| {
                 MoteError::Llm(format!(
@@ -1534,23 +2149,9 @@ impl FunAsrNanoEngine {
                 ))
             })?;
 
-        let embedding_sess = ort::session::Session::builder(&env)
-            .map_err(|e| MoteError::Llm(format!("创建 Fun-ASR-Nano embedding SessionBuilder 失败: {}", e)))?
-            .with_intra_threads(threads.min(2))
-            .map_err(|e| MoteError::Llm(format!("配置 embedding 线程数失败: {}", e)))?
-            .commit_from_file(&embedding_path)
-            .map_err(|e| {
-                MoteError::Llm(format!(
-                    "加载 Fun-ASR-Nano embedding 失败 ({}): {}",
-                    embedding_path.display(),
-                    e
-                ))
-            })?;
+        let embedding = FunAsrEmbeddingBackend::load(&embedding_path, &env)?;
 
-        let llm_sess = ort::session::Session::builder(&env)
-            .map_err(|e| MoteError::Llm(format!("创建 Fun-ASR-Nano LLM SessionBuilder 失败: {}", e)))?
-            .with_intra_threads(threads)
-            .map_err(|e| MoteError::Llm(format!("配置 LLM 线程数失败: {}", e)))?
+        let llm_sess = build_cpu_session_builder(&env, None)?
             .commit_from_file(&llm_path)
             .map_err(|e| {
                 MoteError::Llm(format!(
@@ -1571,17 +2172,6 @@ impl FunAsrNanoEngine {
             .first()
             .map(|o| o.name().to_string())
             .ok_or_else(|| MoteError::Llm("Fun-ASR-Nano encoder 缺少输出张量".into()))?;
-
-        let embedding_input_name = embedding_sess
-            .inputs()
-            .first()
-            .map(|i| i.name().to_string())
-            .ok_or_else(|| MoteError::Llm("Fun-ASR-Nano embedding 缺少输入张量".into()))?;
-        let embedding_output_name = embedding_sess
-            .outputs()
-            .first()
-            .map(|o| o.name().to_string())
-            .ok_or_else(|| MoteError::Llm("Fun-ASR-Nano embedding 缺少输出张量".into()))?;
 
         let mut lfr_m = LFR_DEFAULT_M;
         let mut lfr_n = LFR_DEFAULT_N;
@@ -1604,11 +2194,7 @@ impl FunAsrNanoEngine {
             }
         }
         if hidden_size == 0 {
-            if let Ok(md) = embedding_sess.metadata() {
-                if let Some(v) = md.custom("hidden_size").and_then(|s| s.trim().parse::<usize>().ok()) {
-                    hidden_size = v;
-                }
-            }
+            hidden_size = embedding.hidden_size_hint();
         }
 
         let llm_input_names: Vec<String> = llm_sess.inputs().iter().map(|i| i.name().to_string()).collect();
@@ -1704,16 +2290,17 @@ impl FunAsrNanoEngine {
             .collect();
         let attention_mask = vec![1i64; max_total_len];
 
+        // 归还 800MB+ ONNX protobuf 解析与图优化期间释放的临时堆页，显著压低常驻 footprint
+        crate::storage::release_unused_heap_memory();
+
         Ok(Self {
             encoder_sess,
-            embedding_sess,
+            embedding,
             llm_sess,
             tokenizer,
             fbank,
             encoder_input_name,
             encoder_output_name,
-            embedding_input_name,
-            embedding_output_name,
             llm_input_names,
             llm_output_names,
             num_layers,
@@ -1723,33 +2310,66 @@ impl FunAsrNanoEngine {
             hidden_size,
             eos_id,
             im_end_id,
-            pad_id,
             cache_kv,
             last_used_kv_len: 0,
             attention_mask,
+            cached_prompt: None,
         })
     }
 
     fn run_embedding(&mut self, token_ids: &[i64]) -> Result<Vec<f32>> {
-        let seq_len = token_ids.len();
-        let ids_tensor =
-            ort::value::TensorRef::from_array_view(([1usize, seq_len], token_ids))
-                .map_err(|e| MoteError::Llm(format!("构造 embedding input_ids 失败: {}", e)))?;
-        let outputs = self
-            .embedding_sess
-            .run(vec![(
-                self.embedding_input_name.as_str(),
-                ort::session::SessionInputValue::from(ids_tensor),
-            )])
-            .map_err(|e| MoteError::Llm(format!("Fun-ASR-Nano embedding 推理失败: {}", e)))?;
-        let out_val = outputs
-            .get(self.embedding_output_name.as_str())
-            .or_else(|| if outputs.len() > 0 { Some(&outputs[0]) } else { None })
-            .ok_or_else(|| MoteError::Llm("Fun-ASR-Nano embedding 输出为空".into()))?;
-        let (_, data) = out_val
-            .try_extract_tensor::<f32>()
-            .map_err(|e| MoteError::Llm(format!("提取 embedding 输出失败: {}", e)))?;
-        Ok(data.to_vec())
+        self.embedding.lookup(token_ids)
+    }
+
+    fn ensure_prompt_embeds(&mut self, language: &str, hotwords_prompt: Option<&str>) -> Result<()> {
+        let hit = self.cached_prompt.as_ref().is_some_and(|c| {
+            c.language == language && c.hotwords.as_deref() == hotwords_prompt
+        });
+        if hit {
+            return Ok(());
+        }
+
+        let user_prompt = build_funasr_user_prompt(language, hotwords_prompt);
+        let before_text = format!(
+            "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}",
+            FUNASR_NANO_SYSTEM_PROMPT, user_prompt
+        );
+        let after_text = "<|im_end|>\n<|im_start|>assistant\n";
+
+        let ids_before: Vec<i64> = self
+            .tokenizer
+            .encode(before_text.as_str(), false)
+            .map_err(|e| MoteError::Llm(format!("Qwen3 tokenizer 编码前缀失败: {}", e)))?
+            .get_ids()
+            .iter()
+            .map(|&id| id as i64)
+            .collect();
+        let ids_after: Vec<i64> = self
+            .tokenizer
+            .encode(after_text, false)
+            .map_err(|e| MoteError::Llm(format!("Qwen3 tokenizer 编码后缀失败: {}", e)))?
+            .get_ids()
+            .iter()
+            .map(|&id| id as i64)
+            .collect();
+
+        let before_embeds = self.embedding.lookup(&ids_before)?;
+        let after_embeds = self.embedding.lookup(&ids_after)?;
+        let expected_before = ids_before.len() * self.hidden_size;
+        let expected_after = ids_after.len() * self.hidden_size;
+        if before_embeds.len() < expected_before || after_embeds.len() < expected_after {
+            return Err(MoteError::Llm("Fun-ASR-Nano Prompt Embedding 长度不足".into()));
+        }
+
+        self.cached_prompt = Some(CachedFunAsrPrompt {
+            language: language.to_string(),
+            hotwords: hotwords_prompt.map(ToString::to_string),
+            before_len: ids_before.len(),
+            after_len: ids_after.len(),
+            before_embeds: before_embeds[..expected_before].to_vec(),
+            after_embeds: after_embeds[..expected_after].to_vec(),
+        });
+        Ok(())
     }
 
     fn transcribe(
@@ -1803,62 +2423,29 @@ impl FunAsrNanoEngine {
         let encoder_out = enc_slice.to_vec();
         drop(enc_outputs);
 
-        // 3. 构造 Qwen3 Chat Prompt 并编码
-        let user_prompt = build_funasr_user_prompt(language, hotwords_prompt);
-        let before_text = format!(
-            "<|im_start|>system\n{}<|im_end|>\n<|im_start|>user\n{}",
-            FUNASR_NANO_SYSTEM_PROMPT, user_prompt
-        );
-        let after_text = "<|im_end|>\n<|im_start|>assistant\n";
-
-        let ids_before: Vec<i64> = self
-            .tokenizer
-            .encode(before_text.as_str(), false)
-            .map_err(|e| MoteError::Llm(format!("Qwen3 tokenizer 编码前缀失败: {}", e)))?
-            .get_ids()
-            .iter()
-            .map(|&id| id as i64)
-            .collect();
-        let ids_after: Vec<i64> = self
-            .tokenizer
-            .encode(after_text, false)
-            .map_err(|e| MoteError::Llm(format!("Qwen3 tokenizer 编码后缀失败: {}", e)))?
-            .get_ids()
-            .iter()
-            .map(|&id| id as i64)
-            .collect();
+        // 3. 复用缓存的静态 Qwen3 Prompt Embedding，直接拼接 [before_embeds, encoder_out, after_embeds]
+        // （彻底省去每句重复分词以及对 keep_audio 个 pad_id 的无效查表）
+        self.ensure_prompt_embeds(language, hotwords_prompt)?;
+        let prompt = self
+            .cached_prompt
+            .as_ref()
+            .ok_or_else(|| MoteError::Llm("Fun-ASR-Nano Prompt 缓存未初始化".into()))?;
 
         // 若上下文长度超过 KV-Cache 上限，截断音频占位 token 保留完整 Prompt 框架
         let max_context = self.max_total_len.saturating_sub(2);
-        let prompt_len = ids_before.len() + ids_after.len();
+        let prompt_len = prompt.before_len + prompt.after_len;
         if prompt_len >= max_context {
             return Err(MoteError::Config(
                 "热词提示词过长，已超出模型上下文上限，请精简热词后重试".into(),
             ));
         }
         let keep_audio = audio_token_len.min(max_context - prompt_len);
-        let fbank_beg_idx = ids_before.len();
+        let context_len = prompt_len + keep_audio;
 
-        let mut source_ids = Vec::with_capacity(prompt_len + keep_audio);
-        source_ids.extend_from_slice(&ids_before);
-        source_ids.extend(std::iter::repeat(self.pad_id).take(keep_audio));
-        source_ids.extend_from_slice(&ids_after);
-        let context_len = source_ids.len();
-
-        // 4. 计算文本 Embedding 并原地注入声学 Embedding
-        let mut inputs_embeds = self.run_embedding(&source_ids)?;
-        let expected_embed_len = context_len * self.hidden_size;
-        if inputs_embeds.len() < expected_embed_len {
-            return Err(MoteError::Llm(format!(
-                "Fun-ASR-Nano text_embeds 长度不足: {} < {}",
-                inputs_embeds.len(),
-                expected_embed_len
-            )));
-        }
-        let inject_offset = fbank_beg_idx * self.hidden_size;
-        let inject_elems = keep_audio * self.hidden_size;
-        inputs_embeds[inject_offset..inject_offset + inject_elems]
-            .copy_from_slice(&encoder_out[..inject_elems]);
+        let mut inputs_embeds = Vec::with_capacity(context_len * self.hidden_size);
+        inputs_embeds.extend_from_slice(&prompt.before_embeds);
+        inputs_embeds.extend_from_slice(&encoder_out[..keep_audio * self.hidden_size]);
+        inputs_embeds.extend_from_slice(&prompt.after_embeds);
 
         // 5. 复用常驻 KV-Cache（仅清零上次推理使用过的前缀区间，彻底避免每段语音重复 malloc/free 数百 MB）
         let stride_per_pos = self.kv_heads * self.head_dim;
@@ -3016,19 +3603,40 @@ impl LocalAsrManager {
     }
 
     pub fn create_vad_stream_with_config(&self, config: VadConfig) -> Result<SileroVadStream> {
+        let mut streams = self.create_vad_streams_with_config(1, config)?;
+        Ok(streams
+            .pop()
+            .unwrap_or_else(|| SileroVadStream::energy_fallback(0.015, config)))
+    }
+
+    /// 一次性创建 `count` 路独立状态的 VAD 流并共享同一份只读 Silero VAD ONNX Session，
+    /// 双轨录音或离线双声道重转时只需加载 1 份 VAD 权重，内存与加载开销减半。
+    pub fn create_vad_streams_with_config(
+        &self,
+        count: usize,
+        config: VadConfig,
+    ) -> Result<Vec<SileroVadStream>> {
+        let n = count.max(1);
         #[cfg(feature = "local-onnx")]
         {
             let vad_path = self.vad_model_path();
             if vad_path.exists() {
-                if let Ok(stream) = SileroVadStream::from_onnx_file(&vad_path, config) {
-                    return Ok(stream);
+                if let Ok(shared) = SileroVadSharedSession::load(&vad_path) {
+                    let shared = Arc::new(shared);
+                    return Ok((0..n)
+                        .map(|_| SileroVadStream::from_shared_session(Arc::clone(&shared), config))
+                        .collect());
                 }
             }
-            Ok(SileroVadStream::energy_fallback(0.015, config))
+            Ok((0..n)
+                .map(|_| SileroVadStream::energy_fallback(0.015, config))
+                .collect())
         }
         #[cfg(not(feature = "local-onnx"))]
         {
-            Ok(SileroVadStream::energy_fallback(0.015, config))
+            Ok((0..n)
+                .map(|_| SileroVadStream::energy_fallback(0.015, config))
+                .collect())
         }
     }
 
@@ -3328,12 +3936,14 @@ impl LocalAsrManager {
             vec![AudioTrack::Me, AudioTrack::Other]
         };
 
+        let vad_streams =
+            self.create_vad_streams_with_config(track_kinds.len(), VadConfig::default())?;
         let mut track_states: Vec<TrackStreamState> = Vec::with_capacity(track_kinds.len());
-        for track in track_kinds {
+        for (track, vad) in track_kinds.into_iter().zip(vad_streams.into_iter()) {
             track_states.push(TrackStreamState {
                 track,
                 resampler: StreamingLinearResampler::new(spec.sample_rate as usize, ASR_SAMPLE_RATE),
-                vad: self.create_vad_stream()?,
+                vad,
                 emitted_any: false,
                 sum_sq: 0.0,
                 total_16k_samples: 0,
@@ -5036,5 +5646,124 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "local-onnx", unix))]
+    #[test]
+    fn mmap_quantized_embedding_table_parses_synthetic_onnx_and_rejects_malformed() {
+        fn push_varint(out: &mut Vec<u8>, mut v: u64) {
+            loop {
+                let mut byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn push_bytes_field(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+            push_varint(out, ((field as u64) << 3) | 2);
+            push_varint(out, data.len() as u64);
+            out.extend_from_slice(data);
+        }
+        fn push_varint_field(out: &mut Vec<u8>, field: u32, v: u64) {
+            push_varint(out, ((field as u64) << 3) | 0);
+            push_varint(out, v);
+        }
+        fn build_node(op: &str, ins: &[&str], outs: &[&str]) -> Vec<u8> {
+            let mut n = Vec::new();
+            for i in ins {
+                push_bytes_field(&mut n, 1, i.as_bytes());
+            }
+            for o in outs {
+                push_bytes_field(&mut n, 2, o.as_bytes());
+            }
+            push_bytes_field(&mut n, 4, op.as_bytes());
+            n
+        }
+
+        // 构造 3x4 UINT8 权重 (scale=0.5, zp=10)
+        let weights: Vec<u8> = vec![
+            10, 12, 14, 16, // row 0 -> [0.0, 1.0, 2.0, 3.0]
+            8, 10, 20, 0,   // row 1 -> [-1.0, 0.0, 5.0, -5.0]
+            11, 13, 15, 17, // row 2 -> [0.5, 1.5, 2.5, 3.5]
+        ];
+        let mut t_w = Vec::new();
+        push_varint_field(&mut t_w, 1, 3);
+        push_varint_field(&mut t_w, 1, 4);
+        push_varint_field(&mut t_w, 2, 2); // UINT8
+        push_bytes_field(&mut t_w, 8, b"weight");
+        push_bytes_field(&mut t_w, 9, &weights);
+
+        let mut t_s = Vec::new();
+        push_varint_field(&mut t_s, 2, 1); // FLOAT32
+        push_bytes_field(&mut t_s, 4, &0.5f32.to_le_bytes());
+        push_bytes_field(&mut t_s, 8, b"weight_scale");
+
+        let mut t_z = Vec::new();
+        push_varint_field(&mut t_z, 2, 2); // UINT8
+        push_varint_field(&mut t_z, 5, 10);
+        push_bytes_field(&mut t_z, 8, b"weight_zero_point");
+
+        let mut graph = Vec::new();
+        push_bytes_field(
+            &mut graph,
+            1,
+            &build_node("Gather", &["weight", "input_ids"], &["gathered"]),
+        );
+        push_bytes_field(
+            &mut graph,
+            1,
+            &build_node(
+                "DequantizeLinear",
+                &["gathered", "weight_scale", "weight_zero_point"],
+                &["embeddings"],
+            ),
+        );
+        push_bytes_field(&mut graph, 5, &t_w);
+        push_bytes_field(&mut graph, 5, &t_s);
+        push_bytes_field(&mut graph, 5, &t_z);
+
+        let mut model = Vec::new();
+        push_bytes_field(&mut model, 7, &graph);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let valid_path = tmp.path().join("embedding.int8.onnx");
+        fs::write(&valid_path, &model).unwrap();
+
+        let table = MmapQuantizedEmbeddingTable::try_open(&valid_path)
+            .expect("synthetic Gather+DequantizeLinear onnx must load via mmap");
+        assert_eq!(table.hidden_size(), 4);
+        let out = table.lookup(&[0, 1, -1]).unwrap();
+        assert_eq!(
+            out,
+            vec![0.0, 1.0, 2.0, 3.0, -1.0, 0.0, 5.0, -5.0, 0.5, 1.5, 2.5, 3.5]
+        );
+        assert!(table.lookup(&[3]).is_err());
+
+        // 畸形/截断文件必须安全返回 None（触发自动回退 ORT），绝不 panic
+        let bad_path = tmp.path().join("bad.onnx");
+        fs::write(&bad_path, b"not-an-onnx-file-at-all-padded-past-64-bytes-012345678901234567890123456789").unwrap();
+        assert!(MmapQuantizedEmbeddingTable::try_open(&bad_path).is_none());
+    }
+
+    #[test]
+    fn create_vad_streams_creates_independent_dual_track_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = LocalAsrManager::new(dir.path().to_path_buf(), None, AsrPreset::SenseVoiceSmallInt8);
+        let mut streams = mgr
+            .create_vad_streams_with_config(2, VadConfig::default())
+            .unwrap();
+        assert_eq!(streams.len(), 2);
+        // 第 0 路喂高能语音，第 1 路喂全静音，验证两路状态严格隔离
+        let speech = vec![0.25f32; ASR_SAMPLE_RATE];
+        let silence = vec![0.0f32; ASR_SAMPLE_RATE];
+        let _ = streams[0].push_samples(&speech).unwrap();
+        let _ = streams[1].push_samples(&silence).unwrap();
+        assert!(streams[0].flush().is_some());
+        assert!(streams[1].flush().is_none());
     }
 }

@@ -1,5 +1,5 @@
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -7,8 +7,11 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 const TOGGLE_RECORDING_DEBOUNCE_MS: u64 = 500;
+const QUICK_CAPTURE_BLUR_GRACE_MS: u64 = 150;
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 static LAST_TOGGLE_RECORDING_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_QUICK_CAPTURE_SHOWN_MS: AtomicU64 = AtomicU64::new(0);
+static QUICK_CAPTURE_BLUR_LOCKED: AtomicBool = AtomicBool::new(false);
 
 fn monotonic_millis() -> u64 {
     let start = PROCESS_START.get_or_init(Instant::now);
@@ -45,6 +48,8 @@ pub fn toggle_quick_capture(app: &AppHandle) {
             let _ = win.hide();
         }
         _ => {
+            LAST_QUICK_CAPTURE_SHOWN_MS
+                .store(monotonic_millis().saturating_add(1), Ordering::Release);
             let _ = win.center();
             let _ = win.unminimize();
             let _ = win.show();
@@ -54,8 +59,39 @@ pub fn toggle_quick_capture(app: &AppHandle) {
     }
 }
 
+/// 显式显示并聚焦 `quick-capture` 速记浮窗（刷新防抖时间戳，用于保存失败无损恢复）
+pub fn show_quick_capture(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("quick-capture") else {
+        return;
+    };
+    LAST_QUICK_CAPTURE_SHOWN_MS.store(monotonic_millis().saturating_add(1), Ordering::Release);
+    let _ = win.unminimize();
+    let _ = win.show();
+    let _ = win.set_focus();
+}
+
+/// 当速记浮窗内存在未提交草稿/图片/错误提示时抑制失焦自动隐藏，确保从 Finder 拖拽图片或查看错误时不闪退
+pub fn set_quick_capture_blur_locked(locked: bool) {
+    QUICK_CAPTURE_BLUR_LOCKED.store(locked, Ordering::Release);
+}
+
+/// 防止刚通过托盘菜单或全局快捷键呼出 `quick-capture` 的 150ms 内被瞬时焦点抖动立即隐藏，
+/// 或在用户持有未提交草稿/图片/错误提示期间因切至 Finder 拖图而误收起
+pub fn should_ignore_quick_capture_blur() -> bool {
+    if QUICK_CAPTURE_BLUR_LOCKED.load(Ordering::Acquire) {
+        return true;
+    }
+    let last = LAST_QUICK_CAPTURE_SHOWN_MS.load(Ordering::Acquire);
+    if last == 0 {
+        return false;
+    }
+    let now = monotonic_millis().saturating_add(1);
+    now.saturating_sub(last) < QUICK_CAPTURE_BLUR_GRACE_MS
+}
+
 /// 隐藏 `quick-capture` 速记浮窗（不销毁，保持常驻预热）
 pub fn hide_quick_capture(app: &AppHandle) {
+    QUICK_CAPTURE_BLUR_LOCKED.store(false, Ordering::Release);
     if let Some(win) = app.get_webview_window("quick-capture") {
         let _ = win.hide();
     }

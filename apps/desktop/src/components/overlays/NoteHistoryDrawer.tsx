@@ -1,7 +1,9 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  Check,
   Clock,
+  Copy,
   FilePlus2,
   History,
   Loader2,
@@ -152,7 +154,7 @@ const VirtualizedDiffRows = React.memo(function VirtualizedDiffRows({
 });
 
 export function NoteHistoryDrawer() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const noteId = useMoteStore((s) => s.historyDrawerNoteId);
   const vaultPath = useMoteStore((s) => s.vaultPath);
   const isGeneratingForNote = useMoteStore((s) =>
@@ -163,11 +165,16 @@ export function NoteHistoryDrawer() {
   );
   const closeHistoryDrawer = useMoteStore((s) => s.closeHistoryDrawer);
   const restoreNoteRevision = useMoteStore((s) => s.restoreNoteRevision);
+  const showNotice = useMoteStore((s) => s.showNotice);
 
   const restoreBlockedReason = isRecordingForNote
-    ? "当前笔记正在录音中，请先结束录音后再恢复历史版本"
+    ? locale === "en"
+      ? "Recording in progress — stop recording before restoring history"
+      : "当前笔记正在录音中，请先结束录音后再恢复历史版本"
     : isGeneratingForNote
-      ? "当前笔记正在生成 AI 文档，请等待完成后再恢复历史版本"
+      ? locale === "en"
+        ? "AI document generation in progress — wait until it finishes before restoring"
+        : "当前笔记正在生成 AI 文档，请等待完成后再恢复历史版本"
       : null;
   const restoreDisabled = Boolean(restoreBlockedReason);
 
@@ -182,8 +189,11 @@ export function NoteHistoryDrawer() {
     null,
   );
   const [restoring, setRestoring] = useState(false);
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
+  const revItemRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     if (!noteId) {
@@ -259,6 +269,18 @@ export function NoteHistoryDrawer() {
   }, [restoreDisabled, confirmRestore]);
 
   useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selectedId !== null) {
+      revItemRefs.current[selectedId]?.scrollIntoView({ block: "nearest" });
+    }
+  }, [selectedId]);
+
+  useEffect(() => {
     if (!noteId) return;
     const onKey = (e: KeyboardEvent) => {
       if (isImeComposing(e)) return;
@@ -266,11 +288,41 @@ export function NoteHistoryDrawer() {
         e.preventDefault();
         e.stopPropagation();
         closeHistoryDrawer();
+        return;
+      }
+      if (
+        (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        revisions.length > 0
+      ) {
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        const curIdx = revisions.findIndex((r) => r.id === selectedId);
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const nextIdx =
+          curIdx < 0
+            ? 0
+            : Math.max(0, Math.min(revisions.length - 1, curIdx + delta));
+        const nextRev = revisions[nextIdx];
+        if (nextRev && nextRev.id !== selectedId) {
+          setSelectedId(nextRev.id);
+        }
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [noteId, closeHistoryDrawer]);
+  }, [noteId, closeHistoryDrawer, revisions, selectedId]);
 
   const diffLines = useMemo(() => {
     if (!detail) return [];
@@ -363,6 +415,23 @@ export function NoteHistoryDrawer() {
   const effectiveViewTab =
     detail?.summary.source === "create" && viewTab === "before" ? "after" : viewTab;
 
+  const handleCopySnippet = async () => {
+    if (!detail) return;
+    const selectedText = window.getSelection()?.toString().trim() ?? "";
+    const textToCopy =
+      selectedText ||
+      (effectiveViewTab === "before" ? detail.before_body : detail.after_body);
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      setCopiedSnippet(true);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedSnippet(false), 1600);
+      showNotice(t("common.copied"));
+    } catch {
+      showNotice(t("ctx.copyFailed"));
+    }
+  };
+
   const titleChanged = Boolean(
     detail &&
       detail.summary.before_title &&
@@ -433,6 +502,9 @@ export function NoteHistoryDrawer() {
                   return (
                     <button
                       key={rev.id}
+                      ref={(el) => {
+                        revItemRefs.current[rev.id] = el;
+                      }}
                       type="button"
                       onClick={() => setSelectedId(rev.id)}
                       className={`relative block w-full rounded-xl border px-2.5 py-2 text-left transition-colors ${
@@ -531,17 +603,34 @@ export function NoteHistoryDrawer() {
                   )}
                 </div>
 
-                {effectiveViewTab === "diff" && hasAnyDiff && (
-                  <button
-                    type="button"
-                    onClick={() => setCompactDiff((c) => !c)}
-                    className="rounded-md px-2 py-1 text-[11px] text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
-                  >
-                    {compactDiff
-                      ? t("history.showAllLines")
-                      : t("history.onlyChangedLines")}
-                  </button>
-                )}
+                <div className="flex items-center gap-1.5">
+                  {effectiveViewTab === "diff" && hasAnyDiff && (
+                    <button
+                      type="button"
+                      onClick={() => setCompactDiff((c) => !c)}
+                      className="rounded-md px-2 py-1 text-[11px] text-[var(--mote-text-muted)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                    >
+                      {compactDiff
+                        ? t("history.showAllLines")
+                        : t("history.onlyChangedLines")}
+                    </button>
+                  )}
+                  {detail && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopySnippet()}
+                      title={t("common.copy")}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--mote-border)] px-2 py-1 text-[11px] text-[var(--mote-text-secondary)] transition-colors hover:bg-[var(--mote-hover)] hover:text-[var(--mote-text)]"
+                    >
+                      {copiedSnippet ? (
+                        <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      <span>{copiedSnippet ? t("common.copied") : t("common.copy")}</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               {/* 内容区 */}

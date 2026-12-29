@@ -406,6 +406,25 @@ pub fn delete_learned_preference(vault_root: &Path, id: &str) -> Result<Vec<Lear
     Ok(items)
 }
 
+/// 批量删除指定模板 scope 下的全部孤儿偏好（单次持锁写盘，显式保护 `"global"` 永不被误删）
+pub fn delete_learned_preferences_by_scope(vault_root: &Path, scope: &str) -> Result<usize> {
+    let trimmed = scope.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("global") {
+        return Ok(0);
+    }
+    let _guard = preference_store_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut store = load_preference_store(vault_root)?;
+    let before = store.items.len();
+    store.items.retain(|p| p.scope != trimmed);
+    let removed = before.saturating_sub(store.items.len());
+    if removed > 0 {
+        save_preference_store(vault_root, &store)?;
+    }
+    Ok(removed)
+}
+
 /// 清空全部已学习与观察中的写作习惯
 pub fn clear_learned_preferences(vault_root: &Path) -> Result<()> {
     let _guard = preference_store_lock()

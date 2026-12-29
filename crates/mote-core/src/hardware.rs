@@ -290,6 +290,41 @@ fn detect_disk_free_gb(_path: &Path) -> f64 {
     100.0
 }
 
+#[cfg(target_os = "macos")]
+/// 探测本机性能核心（P-core）数量：
+/// - Apple Silicon 优先读取 `hw.perflevel0.physicalcpu`（避免把推理线程溢出到 E-core 产生屏障拖尾，同时在 Pro/Max/Ultra 上充分释放 6~12 颗 P-core）
+/// - Intel Mac 或读取失败时回退到 `hw.physicalcpu`
+pub fn detect_performance_cores() -> u32 {
+    sysctl_u32("hw.perflevel0.physicalcpu")
+        .filter(|&c| c > 0)
+        .or_else(|| sysctl_u32("hw.physicalcpu").filter(|&c| c > 0))
+        .unwrap_or_else(|| {
+            thread::available_parallelism()
+                .map(|n| n.get() as u32)
+                .unwrap_or(4)
+        })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn detect_performance_cores() -> u32 {
+    thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4)
+}
+
+/// 推荐的本地 ONNX 常态推理线程数：
+/// 匹配性能大核（P-core）数并限制在 `1..=8`，在 M1/M2/M3(4P) 上不溢出到小核，
+/// 在 Pro/Max/Ultra(6~12P) 上充分释放大核算力，同时避免超大线程数同步开销。
+pub fn recommended_onnx_threads() -> usize {
+    (detect_performance_cores() as usize).clamp(1, 8)
+}
+
+/// 录音活跃期后台/并发模型（如 Reranker）的静音限流线程数：
+/// 取性能核数的一半并限制在 `1..=4`，确保不与实时录音与 ASR 争抢大核。
+pub fn recommended_recording_throttled_threads() -> usize {
+    ((detect_performance_cores() as usize) / 2).clamp(1, 4)
+}
+
 /// 按本机硬件配置返回首次初始化推荐的默认 Embedding 档位：
 /// - 物理内存 `< 11.5 GB`（如 8GB 机型）：默认选用极致轻量 `BgeSmallZhV15Int8`；
 /// - 物理内存 `>= 11.5 GB`（12GB / 16GB / 24GB+）：默认选用均衡档 `EmbeddingGemma300mQ4`。
@@ -990,5 +1025,16 @@ mod tests {
         assert_eq!(fun_disk.level, "blocked");
         assert_eq!(fun_disk.block_reason, "disk");
         assert!(!fun_disk.can_download);
+    }
+
+    #[test]
+    fn performance_core_thread_recommendations_are_bounded() {
+        let p_cores = detect_performance_cores();
+        let normal = recommended_onnx_threads();
+        let throttled = recommended_recording_throttled_threads();
+        assert!(p_cores >= 1);
+        assert!((1..=8).contains(&normal));
+        assert!((1..=4).contains(&throttled));
+        assert!(throttled <= normal);
     }
 }

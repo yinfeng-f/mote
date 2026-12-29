@@ -19,8 +19,9 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 
 use crate::docx::{
-    consume_balanced_tag, crc32_ieee, escape_xml_text, extract_attr_value, extract_docx_runs_text,
-    find_tag_inner_range, find_tag_start, is_meaningful_chrome_line, split_unescaped_pipes,
+    build_footer_xml, build_header_xml, consume_balanced_tag, crc32_ieee, escape_xml_text,
+    extract_attr_value, extract_docx_runs_text, find_tag_inner_range, find_tag_start,
+    is_meaningful_chrome_line, parse_inline_markdown, split_unescaped_pipes, RunStyle,
 };
 use crate::error::{MoteError, Result};
 use crate::templates::{SUMMARY_END_MARKER, SUMMARY_START_MARKER};
@@ -190,11 +191,15 @@ pub fn analyze_docx_template_bytes(docx_bytes: &[u8]) -> Result<DocxTemplateLayo
 }
 
 const HEADER_TITLE_PLACEHOLDER: &str = "{{MOTE_DOC_TITLE}}";
+const FOOTER_TEXT_PLACEHOLDER: &str = "{{MOTE_DOC_FOOTER}}";
+const MD_TABLE_PLACEHOLDER_PREFIX: &str = "<!-- mote:md_table:";
+const MD_TABLE_PLACEHOLDER_SUFFIX: &str = " -->";
 
 /// 清洗原 `.docx` 字节流为可安全保存的空白样式母版，并同步返回行号紧缩后的 `DocxTemplateLayout`：
 /// - 100% 保留原 ZIP 内全部样式、字体、主题、页眉、页脚与公司 Logo 图片；
-/// - 彻底清除 `word/document.xml` 中的样例具体人名、客户名、日期与业务事实，替换为干净占位；
+/// - 彻底清除 `word/document.xml` 中表格内部与表格外顶层段落的样例具体人名、客户名、日期、编号与业务事实；
 /// - 同步清洗 `word/header*.xml` 中的旧文档标题文字为 `{{MOTE_DOC_TITLE}}`（完整保留 Logo 图片与对齐空格）；
+/// - 同步检查并清洗 `word/footer*.xml` 中的历史客户/日期/编号/落款信息为 `{{MOTE_DOC_FOOTER}}`（完整保留页码域与图片）；
 /// - 删除动态明细表的第 2..N 条样例数据行，仅保留 1 行作为样式克隆模板，并重排后续行索引避免错位。
 pub fn sanitize_docx_master_bytes(
     docx_bytes: &[u8],
@@ -211,12 +216,23 @@ pub fn sanitize_docx_master_bytes(
     let cleaned_xml = rewrite_document_xml_for_sanitize(&doc_xml, layout);
     *doc_bytes = cleaned_xml.into_bytes();
 
-    // 同步清洗页眉中的旧文档/会议标题文字，保留公司 Logo 图片与原有对齐空格
+    // 同步清洗页眉中的旧文档/会议标题文字，以及页脚中含历史客户/日期/人名/编号的敏感文字，
+    // 完整保留公司 Logo 图片、页码域代码与原有对齐空格。
+    let mut sanitized_any_footer = false;
     for (name, data) in entries.iter_mut() {
         if name.starts_with("word/header") && name.ends_with(".xml") {
             let hdr_xml = String::from_utf8_lossy(data).into_owned();
-            let cleaned_hdr = rewrite_header_xml_title(&hdr_xml, HEADER_TITLE_PLACEHOLDER);
+            let cleaned_hdr = rewrite_chrome_xml_text(&hdr_xml, HEADER_TITLE_PLACEHOLDER, false);
             *data = cleaned_hdr.into_bytes();
+        } else if name.starts_with("word/footer") && name.ends_with(".xml") {
+            let ftr_xml = String::from_utf8_lossy(data).into_owned();
+            let ftr_text = extract_docx_runs_text(&ftr_xml);
+            if footer_text_needs_sanitize(ftr_text.trim()) {
+                let cleaned_ftr =
+                    rewrite_chrome_xml_text(&ftr_xml, FOOTER_TEXT_PLACEHOLDER, false);
+                *data = cleaned_ftr.into_bytes();
+                sanitized_any_footer = true;
+            }
         }
     }
 
@@ -224,6 +240,9 @@ pub fn sanitize_docx_master_bytes(
     // 旧页眉标题已被清洗为动态占位，避免在模板预览中继续回显历史客户名
     if compacted_layout.header_text.is_some() {
         compacted_layout.header_text = Some("【当前文档标题（导出时自动填入）】".to_string());
+    }
+    if sanitized_any_footer {
+        compacted_layout.footer_text = None;
     }
     Ok((write_zip_entries(&entries), compacted_layout))
 }
@@ -267,24 +286,63 @@ pub fn fill_docx_template_from_markdown(
     title: &str,
     markdown_body: &str,
 ) -> Result<Vec<u8>> {
+    fill_docx_template_from_markdown_with_chrome(
+        master_docx_bytes,
+        layout,
+        title,
+        markdown_body,
+        None,
+        None,
+    )
+}
+
+/// 将 Markdown 精准回填进原版 `.docx` 母版，并支持显式覆盖页眉/页脚文本（`header_override` / `footer_override`）：
+/// - 若模板设置了非空 `header_text` / `footer_text`，真实写入母版的 `word/header*.xml` / `word/footer*.xml`
+///   （完整保留原有 Logo 图片、页码域与字体样式；若原母版不含页眉/页脚部件则按需创建并注册关系）。
+pub fn fill_docx_template_from_markdown_with_chrome(
+    master_docx_bytes: &[u8],
+    layout: &DocxTemplateLayout,
+    title: &str,
+    markdown_body: &str,
+    header_override: Option<&str>,
+    footer_override: Option<&str>,
+) -> Result<Vec<u8>> {
     let mut entries = read_zip_entries(master_docx_bytes)?;
-    let Some((_, doc_bytes)) = entries.iter_mut().find(|(n, _)| n == "word/document.xml") else {
+    if !entries.iter().any(|(n, _)| n == "word/document.xml") {
         return Err(MoteError::Config(
             "Word 母版缺少 word/document.xml".to_string(),
         ));
-    };
+    }
 
     let clean_md = strip_summary_markers_only(markdown_body);
     let parsed = parse_structured_markdown(title, &clean_md);
-    let doc_xml = String::from_utf8_lossy(doc_bytes).into_owned();
-    let filled_xml = rewrite_document_xml_with_content(&doc_xml, layout, &parsed);
-    *doc_bytes = filled_xml.into_bytes();
+    if let Some((_, doc_bytes)) = entries.iter_mut().find(|(n, _)| n == "word/document.xml") {
+        let doc_xml = String::from_utf8_lossy(doc_bytes).into_owned();
+        let filled_xml = rewrite_document_xml_with_content(&doc_xml, layout, &parsed);
+        *doc_bytes = filled_xml.into_bytes();
+    }
 
-    // 同步动态回填页眉标题（兼容已清洗的 `{{MOTE_DOC_TITLE}}` 母版，以及历史旧母版残留标题），
-    // 100% 保留原有公司 Logo 图片、字体字号与对齐空格。
-    let resolved_header_title = resolve_export_header_title(&parsed, title);
+    let clean_header_override = header_override.map(str::trim).filter(|s| !s.is_empty());
+    let clean_footer_override = footer_override.map(str::trim).filter(|s| !s.is_empty());
+    let resolved_header_title = clean_header_override
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| resolve_export_header_title(&parsed, title));
+
+    let (rel_header_paths, rel_footer_paths) = collect_chrome_part_paths_from_rels(&entries);
+    let mut has_header_part = false;
+    let mut has_footer_part = false;
+
+    // 同步动态回填页眉与页脚（100% 保留原有公司 Logo 图片、页码域、字体字号与对齐空格，
+    // 并同时识别 word/_rels/document.xml.rels 中声明的非标准文件名部件）
     for (name, data) in entries.iter_mut() {
-        if name.starts_with("word/header") && name.ends_with(".xml") {
+        let is_header_entry = (name.starts_with("word/header") && name.ends_with(".xml"))
+            || rel_header_paths.contains(name.as_str());
+        let is_footer_entry = !is_header_entry
+            && ((name.starts_with("word/footer") && name.ends_with(".xml"))
+                || rel_footer_paths.contains(name.as_str()));
+
+        if is_header_entry {
+            has_header_part = true;
             let hdr_xml = String::from_utf8_lossy(data).into_owned();
             let updated_hdr = if hdr_xml.contains(HEADER_TITLE_PLACEHOLDER) {
                 hdr_xml.replace(
@@ -292,13 +350,344 @@ pub fn fill_docx_template_from_markdown(
                     &escape_xml_text(&resolved_header_title),
                 )
             } else {
-                rewrite_header_xml_title(&hdr_xml, &resolved_header_title)
+                rewrite_chrome_xml_text(
+                    &hdr_xml,
+                    &resolved_header_title,
+                    clean_header_override.is_some(),
+                )
             };
             *data = updated_hdr.into_bytes();
+        } else if is_footer_entry {
+            has_footer_part = true;
+            let ftr_xml = String::from_utf8_lossy(data).into_owned();
+            if ftr_xml.contains(FOOTER_TEXT_PLACEHOLDER) {
+                let replacement = clean_footer_override.unwrap_or("");
+                let updated_ftr =
+                    ftr_xml.replace(FOOTER_TEXT_PLACEHOLDER, &escape_xml_text(replacement));
+                *data = updated_ftr.into_bytes();
+            } else if let Some(override_text) = clean_footer_override {
+                let updated_ftr = rewrite_chrome_xml_text(&ftr_xml, override_text, true);
+                *data = updated_ftr.into_bytes();
+            }
+        }
+    }
+
+    // 若原母版缺少 header/footer 部件，但模板显式设置了页眉/页脚文本，按需注入标准部件与 OOXML 关系
+    if !has_header_part {
+        if let Some(hdr_text) = clean_header_override {
+            inject_missing_chrome_part(&mut entries, true, hdr_text);
+        }
+    }
+    if !has_footer_part {
+        if let Some(ftr_text) = clean_footer_override {
+            inject_missing_chrome_part(&mut entries, false, ftr_text);
         }
     }
 
     Ok(write_zip_entries(&entries))
+}
+
+fn is_header_rel_type(rel_type: &str) -> bool {
+    rel_type == "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
+        || rel_type == "http://purl.oclc.org/ooxml/officeDocument/relationships/header"
+}
+
+fn is_footer_rel_type(rel_type: &str) -> bool {
+    rel_type == "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer"
+        || rel_type == "http://purl.oclc.org/ooxml/officeDocument/relationships/footer"
+}
+
+fn normalize_word_rel_target(target: &str) -> String {
+    let trimmed = target.trim();
+    let mut segments: Vec<&str> = if trimmed.starts_with('/') {
+        Vec::new()
+    } else {
+        vec!["word"]
+    };
+    for part in trimmed.trim_start_matches('/').split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            seg => segments.push(seg),
+        }
+    }
+    segments.join("/")
+}
+
+/// 从 `word/_rels/document.xml.rels` 提取所有按 Relationship Type 注册的页眉/页脚 ZIP 路径
+fn collect_chrome_part_paths_from_rels(
+    entries: &[(String, Vec<u8>)],
+) -> (HashSet<String>, HashSet<String>) {
+    let mut headers = HashSet::new();
+    let mut footers = HashSet::new();
+    let Some((_, rels_bytes)) = entries
+        .iter()
+        .find(|(n, _)| n == "word/_rels/document.xml.rels")
+    else {
+        return (headers, footers);
+    };
+    let rels_xml = String::from_utf8_lossy(rels_bytes);
+    let mut pos = 0usize;
+    while pos < rels_xml.len() {
+        let Some(rel) = find_tag_start(&rels_xml[pos..], "Relationship") else {
+            break;
+        };
+        let abs = pos + rel;
+        let Some(gt) = rels_xml[abs..].find('>') else {
+            break;
+        };
+        let tag_slice = &rels_xml[abs..=abs + gt];
+        if let (Some(rtype), Some(target)) = (
+            extract_attr_value(tag_slice, "<Relationship", "Type"),
+            extract_attr_value(tag_slice, "<Relationship", "Target"),
+        ) {
+            if is_header_rel_type(rtype) {
+                headers.insert(normalize_word_rel_target(target));
+            } else if is_footer_rel_type(rtype) {
+                footers.insert(normalize_word_rel_target(target));
+            }
+        }
+        pos = abs + gt + 1;
+    }
+    (headers, footers)
+}
+
+/// 检测 `word/_rels/document.xml.rels` 是否已声明对应类型（header/footer）的 Relationship
+fn has_chrome_relationship(rels_xml: &str, is_header: bool) -> bool {
+    let mut pos = 0usize;
+    while pos < rels_xml.len() {
+        let Some(rel) = find_tag_start(&rels_xml[pos..], "Relationship") else {
+            break;
+        };
+        let abs = pos + rel;
+        let Some(gt) = rels_xml[abs..].find('>') else {
+            break;
+        };
+        let tag_slice = &rels_xml[abs..=abs + gt];
+        if let Some(rtype) = extract_attr_value(tag_slice, "<Relationship", "Type") {
+            if (is_header && is_header_rel_type(rtype)) || (!is_header && is_footer_rel_type(rtype))
+            {
+                return true;
+            }
+        }
+        pos = abs + gt + 1;
+    }
+    false
+}
+
+/// 检测 `word/document.xml` 顶层 `<w:sectPr>` 是否已存在 `w:type="default"`（或省略 `w:type`）的页眉/页脚引用
+fn has_default_chrome_reference(doc_xml: &str, ref_tag: &str) -> bool {
+    let Some((body_start, body_end)) = find_tag_inner_range(doc_xml, "w:body") else {
+        return false;
+    };
+    let Some(sect_pos) = find_top_level_body_sect_pr(doc_xml, body_start, body_end) else {
+        return false;
+    };
+    let Some((sect_xml, _)) = consume_balanced_tag(doc_xml, sect_pos, "w:sectPr") else {
+        return false;
+    };
+    let tag_prefix = format!("<{}", ref_tag);
+    let mut pos = 0usize;
+    while pos < sect_xml.len() {
+        let Some(rel) = find_tag_start(&sect_xml[pos..], ref_tag) else {
+            break;
+        };
+        let abs = pos + rel;
+        let Some(gt) = sect_xml[abs..].find('>') else {
+            break;
+        };
+        let tag_slice = &sect_xml[abs..=abs + gt];
+        let is_default = extract_attr_value(tag_slice, &tag_prefix, "w:type")
+            .map(|v| v == "default")
+            .unwrap_or(true);
+        if is_default {
+            return true;
+        }
+        pos = abs + gt + 1;
+    }
+    false
+}
+
+/// 向 XML 根元素追加子节点：同时兼容标准成对闭合标签（`<Tag>...</Tag>`）与自闭合标签（`<Tag .../>`）。
+fn append_child_to_xml_root(xml: &str, root_tag: &str, child_el: &str) -> String {
+    let close_tag = format!("</{}>", root_tag);
+    if let Some(close_pos) = xml.rfind(&close_tag) {
+        let mut out = String::with_capacity(xml.len() + child_el.len() + 8);
+        out.push_str(&xml[..close_pos]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("  ");
+        out.push_str(child_el);
+        out.push('\n');
+        out.push_str(&xml[close_pos..]);
+        return out;
+    }
+
+    if let Some(open_start) = find_tag_start(xml, root_tag) {
+        if let Some(gt_rel) = xml[open_start..].find('>') {
+            let tag_end = open_start + gt_rel;
+            let open_inner = &xml[open_start..tag_end];
+            if let Some(stripped) = open_inner.trim_end().strip_suffix('/') {
+                let open_without_slash = stripped.trim_end();
+                let mut out =
+                    String::with_capacity(xml.len() + child_el.len() + close_tag.len() + 12);
+                out.push_str(&xml[..open_start]);
+                out.push_str(open_without_slash);
+                out.push_str(">\n  ");
+                out.push_str(child_el);
+                out.push('\n');
+                out.push_str(&close_tag);
+                out.push_str(&xml[tag_end + 1..]);
+                return out;
+            }
+        }
+    }
+
+    xml.to_string()
+}
+
+fn inject_missing_chrome_part(entries: &mut Vec<(String, Vec<u8>)>, is_header: bool, text: &str) {
+    let (part_path, part_target, ct_part_name, ct_type, rel_type, ref_tag, xml_body) = if is_header
+    {
+        (
+            "word/header1.xml",
+            "header1.xml",
+            "/word/header1.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header",
+            "w:headerReference",
+            build_header_xml(text),
+        )
+    } else {
+        (
+            "word/footer1.xml",
+            "footer1.xml",
+            "/word/footer1.xml",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml",
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer",
+            "w:footerReference",
+            build_footer_xml(text),
+        )
+    };
+
+    // 0. 通过 document.xml.rels 的 Relationship Type 与顶层 <w:sectPr> 已有 default 引用检测现有页眉/页脚，
+    //    避免非标准文件名（如 word/hdr_custom.xml）导致重复注入部件与重复 headerReference/footerReference
+    let has_existing_rel = entries
+        .iter()
+        .find(|(n, _)| n == "word/_rels/document.xml.rels")
+        .map(|(_, bytes)| has_chrome_relationship(&String::from_utf8_lossy(bytes), is_header))
+        .unwrap_or(false);
+    let has_existing_default_ref = entries
+        .iter()
+        .find(|(n, _)| n == "word/document.xml")
+        .map(|(_, bytes)| has_default_chrome_reference(&String::from_utf8_lossy(bytes), ref_tag))
+        .unwrap_or(false);
+    if has_existing_rel || has_existing_default_ref {
+        return;
+    }
+
+    // 1. 写入 header1.xml / footer1.xml（若目标路径意外已存在则覆盖，避免 ZIP 重名条目）
+    if let Some((_, existing)) = entries.iter_mut().find(|(n, _)| n == part_path) {
+        *existing = xml_body.into_bytes();
+    } else {
+        entries.push((part_path.to_string(), xml_body.into_bytes()));
+    }
+
+    // 2. 在 [Content_Types].xml 补齐 Override（兼容自闭合 <Types .../>）
+    if let Some((_, ct_bytes)) = entries.iter_mut().find(|(n, _)| n == "[Content_Types].xml") {
+        let ct_xml = String::from_utf8_lossy(ct_bytes).into_owned();
+        if !ct_xml.contains(ct_part_name) {
+            let override_el = format!(
+                "<Override PartName=\"{}\" ContentType=\"{}\"/>",
+                ct_part_name, ct_type
+            );
+            *ct_bytes = append_child_to_xml_root(&ct_xml, "Types", &override_el).into_bytes();
+        }
+    }
+
+    // 3. 在 word/_rels/document.xml.rels 分配不冲突的 rId 并注册关系（兼容自闭合 <Relationships .../>）
+    let mut new_rid = if is_header {
+        "rIdMoteHdr1".to_string()
+    } else {
+        "rIdMoteFtr1".to_string()
+    };
+    if let Some((_, rels_bytes)) = entries
+        .iter_mut()
+        .find(|(n, _)| n == "word/_rels/document.xml.rels")
+    {
+        let rels_xml = String::from_utf8_lossy(rels_bytes).into_owned();
+        let mut seq = 1usize;
+        while rels_xml.contains(&format!("Id=\"{}\"", new_rid))
+            || rels_xml.contains(&format!("Id='{}'", new_rid))
+        {
+            seq += 1;
+            new_rid = if is_header {
+                format!("rIdMoteHdr{}", seq)
+            } else {
+                format!("rIdMoteFtr{}", seq)
+            };
+        }
+        let rel_el = format!(
+            "<Relationship Id=\"{}\" Type=\"{}\" Target=\"{}\"/>",
+            new_rid, rel_type, part_target
+        );
+        *rels_bytes = append_child_to_xml_root(&rels_xml, "Relationships", &rel_el).into_bytes();
+    } else {
+        let rels_xml = format!(
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n",
+                "  <Relationship Id=\"{rid}\" Type=\"{rtype}\" Target=\"{target}\"/>\n",
+                "</Relationships>"
+            ),
+            rid = new_rid,
+            rtype = rel_type,
+            target = part_target
+        );
+        entries.push((
+            "word/_rels/document.xml.rels".to_string(),
+            rels_xml.into_bytes(),
+        ));
+    }
+
+    // 4. 在 word/document.xml 顶层 <w:sectPr> 中注入 <w:headerReference>/<w:footerReference>
+    if let Some((_, doc_bytes)) = entries.iter_mut().find(|(n, _)| n == "word/document.xml") {
+        let mut doc_xml = String::from_utf8_lossy(doc_bytes).into_owned();
+        let ref_el = format!("<{} w:type=\"default\" r:id=\"{}\"/>", ref_tag, new_rid);
+        if let Some((body_start, body_end)) = find_tag_inner_range(&doc_xml, "w:body") {
+            if let Some(sect_pos) = find_top_level_body_sect_pr(&doc_xml, body_start, body_end) {
+                if let Some(gt_rel) = doc_xml[sect_pos..].find('>') {
+                    let tag_end = sect_pos + gt_rel;
+                    if let Some(stripped) = doc_xml[sect_pos..tag_end].trim_end().strip_suffix('/')
+                    {
+                        let open = stripped.trim_end().to_string();
+                        let expanded = format!("{}>{}</w:sectPr>", open, ref_el);
+                        doc_xml.replace_range(sect_pos..=tag_end, &expanded);
+                    } else {
+                        doc_xml.insert_str(tag_end + 1, &ref_el);
+                    }
+                }
+            } else {
+                let sect_block = format!("<w:sectPr>{}</w:sectPr>", ref_el);
+                doc_xml.insert_str(body_end, &sect_block);
+            }
+            // 确保 document 根元素声明了 xmlns:r
+            if !doc_xml.contains("xmlns:r=") {
+                if let Some(doc_start) = find_tag_start(&doc_xml, "w:document") {
+                    if let Some(gt_rel) = doc_xml[doc_start..].find('>') {
+                        doc_xml.insert_str(
+                            doc_start + gt_rel,
+                            " xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"",
+                        );
+                    }
+                }
+            }
+            *doc_bytes = doc_xml.into_bytes();
+        }
+    }
 }
 
 /// 从已解析的正文元信息或笔记标题中提炼页眉应显示的干净文档标题
@@ -338,9 +727,11 @@ fn resolve_export_header_title(parsed: &ParsedMarkdownDoc, fallback_title: &str)
     String::new()
 }
 
-/// 安全重写 `word/header*.xml` 中的可见标题文字，同时 100% 保留 Logo 图片（`<w:drawing>`/`<w:pict>`）、
-/// 域代码（页码等）、原有字体样式 `<w:rPr>` 与居中/右对齐用的纯空格 run。
-fn rewrite_header_xml_title(xml: &str, replacement: &str) -> String {
+/// 安全重写 `word/header*.xml` / `word/footer*.xml` 中的可见文字，同时 100% 保留 Logo 图片（`<w:drawing>`/`<w:pict>`）、
+/// 域代码（`<w:fldChar>`/`<w:instrText>`/`<w:fldSimple>` 页码等）、原有字体样式 `<w:rPr>` 与居中/右对齐用的纯空格 run。
+/// 当 `append_if_missing == true` 且原部件没有可替换的普通文本（例如只有 Logo 图片或页码域）且 `replacement` 非空时，
+/// 会在末尾段落追加文本 run 以确保用户显式配置的页眉/页脚覆盖真实生效。
+fn rewrite_chrome_xml_text(xml: &str, replacement: &str, append_if_missing: bool) -> String {
     let mut out = String::with_capacity(xml.len() + 64);
     let mut pos = 0usize;
     let mut replaced_any = false;
@@ -358,19 +749,43 @@ fn rewrite_header_xml_title(xml: &str, replacement: &str) -> String {
         };
         pos = next_p;
 
-        let p_text = extract_docx_runs_text(p_xml);
-        if replaced_any || !is_meaningful_chrome_line(p_text.trim()) {
+        // 计算该段落排除域代码 (<w:fldSimple> / <w:fldChar> 区间) 后的可见纯文本
+        let visible_p_text = extract_non_field_paragraph_text(p_xml);
+        if replaced_any || !is_meaningful_chrome_line(visible_p_text.trim()) {
             out.push_str(p_xml);
             continue;
         }
 
-        // 在当前段落内定位包含非空白文本的 `<w:r>`，首个替换为目标文本，后续同类文本 run 仅留尾随空格
+        // 在当前段落内定位包含非空白文本的普通 `<w:r>`，跳过 `<w:fldSimple>` 及域代码状态机区间
         let mut new_p = String::with_capacity(p_xml.len() + 32);
         let mut r_pos = 0usize;
-        let mut wrote_title_run = false;
+        let mut wrote_text_run = false;
+        let mut field_depth = 0usize;
 
         while r_pos < p_xml.len() {
-            let Some(rel_r) = find_tag_start(&p_xml[r_pos..], "w:r") else {
+            let rest = &p_xml[r_pos..];
+            let next_r = find_tag_start(rest, "w:r");
+            let next_fld_simple = find_tag_start(rest, "w:fldSimple");
+
+            // 完整跳过 <w:fldSimple ...>...</w:fldSimple>（保护页码域）；仅在成功闭合后推进，防止未闭合标签导致前缀双写
+            if let Some(fs_rel) = next_fld_simple {
+                if next_r.map_or(true, |r_rel| fs_rel < r_rel) {
+                    let abs_fs = r_pos + fs_rel;
+                    if let Some((fs_xml, next_fs)) =
+                        consume_balanced_tag(p_xml, abs_fs, "w:fldSimple")
+                    {
+                        new_p.push_str(&p_xml[r_pos..abs_fs]);
+                        new_p.push_str(fs_xml);
+                        r_pos = next_fs;
+                        continue;
+                    } else {
+                        new_p.push_str(&p_xml[r_pos..]);
+                        break;
+                    }
+                }
+            }
+
+            let Some(rel_r) = next_r else {
                 new_p.push_str(&p_xml[r_pos..]);
                 break;
             };
@@ -382,12 +797,27 @@ fn rewrite_header_xml_title(xml: &str, replacement: &str) -> String {
             };
             r_pos = next_r;
 
-            // 包含图片、对象或域代码（页码）的 run 绝对原样保留
+            // 跟踪嵌套复杂域深度 begin / end（保护页码及 IF 嵌套域的显示结果 run）
+            if r_xml.contains("<w:fldChar") {
+                if let Some(fld_type) = extract_attr_value(r_xml, "<w:fldChar", "w:fldCharType") {
+                    match fld_type {
+                        "begin" => field_depth = field_depth.saturating_add(1),
+                        "end" => field_depth = field_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                new_p.push_str(r_xml);
+                continue;
+            }
+            if field_depth > 0 || r_xml.contains("<w:instrText") {
+                new_p.push_str(r_xml);
+                continue;
+            }
+
+            // 包含图片、对象的 run 绝对原样保留
             if r_xml.contains("<w:drawing")
                 || r_xml.contains("<w:pict")
                 || r_xml.contains("<w:object")
-                || r_xml.contains("<w:fldChar")
-                || r_xml.contains("<w:instrText")
                 || r_xml.contains("<v:imagedata")
                 || r_xml.contains("<a:blip")
             {
@@ -413,8 +843,8 @@ fn rewrite_header_xml_title(xml: &str, replacement: &str) -> String {
                 .collect();
 
             let rpr = extract_first_rpr(r_xml);
-            if !wrote_title_run {
-                wrote_title_run = true;
+            if !wrote_text_run {
+                wrote_text_run = true;
                 replaced_any = true;
                 let final_text = format!("{}{}{}", leading_ws, replacement, trailing_ws);
                 if !final_text.is_empty() {
@@ -439,7 +869,72 @@ fn rewrite_header_xml_title(xml: &str, replacement: &str) -> String {
         out.push_str(&new_p);
     }
 
+    if !replaced_any && append_if_missing && !replacement.trim().is_empty() {
+        let injected_run = format!(
+            "<w:r><w:rPr><w:rFonts w:ascii=\"Calibri\" w:hAnsi=\"Calibri\" w:eastAsia=\"Microsoft YaHei\"/><w:color w:val=\"64748B\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>",
+            escape_xml_text(replacement.trim())
+        );
+        // 统一在顶层 </w:hdr> 或 </w:ftr> 前新建独立段落，避免 rfind("</w:p>") 误插进 <w:drawing> 文本框内部
+        if let Some(close_hdr) = out.rfind("</w:hdr>").or_else(|| out.rfind("</w:ftr>")) {
+            out.insert_str(close_hdr, &format!("<w:p>{}</w:p>", injected_run));
+        }
+    }
+
     out
+}
+
+/// 提取段落中排除 `<w:fldSimple>` 与复杂域（`begin..end`）之外的普通可见文本
+fn extract_non_field_paragraph_text(p_xml: &str) -> String {
+    let mut text = String::new();
+    let mut pos = 0usize;
+    let mut field_depth = 0usize;
+
+    while pos < p_xml.len() {
+        let rest = &p_xml[pos..];
+        let next_r = find_tag_start(rest, "w:r");
+        let next_fs = find_tag_start(rest, "w:fldSimple");
+        if let Some(fs_rel) = next_fs {
+            if next_r.map_or(true, |r_rel| fs_rel < r_rel) {
+                let abs_fs = pos + fs_rel;
+                if let Some((_, next_pos)) = consume_balanced_tag(p_xml, abs_fs, "w:fldSimple") {
+                    pos = next_pos;
+                    continue;
+                }
+                break;
+            }
+        }
+        let Some(rel_r) = next_r else {
+            break;
+        };
+        let abs_r = pos + rel_r;
+        let Some((r_xml, next_pos)) = consume_balanced_tag(p_xml, abs_r, "w:r") else {
+            break;
+        };
+        pos = next_pos;
+        if r_xml.contains("<w:fldChar") {
+            if let Some(t) = extract_attr_value(r_xml, "<w:fldChar", "w:fldCharType") {
+                match t {
+                    "begin" => field_depth = field_depth.saturating_add(1),
+                    "end" => field_depth = field_depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if field_depth > 0 || r_xml.contains("<w:instrText") {
+            continue;
+        }
+        text.push_str(&extract_docx_runs_text(r_xml));
+    }
+    text
+}
+
+fn footer_text_needs_sanitize(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !is_meaningful_chrome_line(trimmed) {
+        return false;
+    }
+    contains_specific_date_or_instance_marker(trimmed) || contains_org_or_signature_marker(trimmed)
 }
 
 fn extract_first_rpr(r_xml: &str) -> Option<&str> {
@@ -594,11 +1089,15 @@ fn non_empty_placeholder(cell: &DocxCellLayout, key: &str) -> String {
     }
 }
 
-/// 生成给 LLM 蒸馏模板时使用的「原 Word 表格槽位对齐约束提示」
-pub fn build_docx_slot_alignment_prompt(layout: &DocxTemplateLayout) -> String {
-    if !layout.has_tables {
-        return String::new();
-    }
+struct DocxSlotSummary {
+    doc_banner: Option<String>,
+    paired_fields: Vec<(String, String)>,
+    single_fields: Vec<String>,
+    blocks: Vec<String>,
+    tables: Vec<(String, Vec<String>)>,
+}
+
+fn collect_docx_slot_summary(layout: &DocxTemplateLayout) -> DocxSlotSummary {
     let mut doc_banner: Option<String> = None;
     let mut paired_fields: Vec<(String, String)> = Vec::new();
     let mut single_fields: Vec<String> = Vec::new();
@@ -656,23 +1155,36 @@ pub fn build_docx_slot_alignment_prompt(layout: &DocxTemplateLayout) -> String {
             }
         }
         for grp in &table.dynamic_groups {
-            tables.push(format!(
-                "「{}」（表头列：{}）",
-                grp.section_key,
-                grp.columns.join(" | ")
-            ));
+            tables.push((grp.section_key.clone(), grp.columns.clone()));
         }
     }
+
+    DocxSlotSummary {
+        doc_banner,
+        paired_fields,
+        single_fields,
+        blocks,
+        tables,
+    }
+}
+
+/// 生成给 LLM 蒸馏模板时使用的「原 Word 表格槽位对齐约束提示」
+pub fn build_docx_slot_alignment_prompt(layout: &DocxTemplateLayout) -> String {
+    if !layout.has_tables {
+        return String::new();
+    }
+    let summary = collect_docx_slot_summary(layout);
 
     let mut lines = vec![
         "【重要：原 Word 表格母版已自动保留，导出 Word 时会自动按字段名与章节名回填进原表格！】".to_string(),
         "因此请你在输出 `output_structure`（平时在笔记里编辑用的清爽 Markdown 骨架）时，既要尽量保留原 Word 的区块顺序、中英双语标题与视觉代入感，又要让每个字段名和章节名与下方原 Word 表格槽位 100% 严格对齐：".to_string(),
     ];
-    if let Some(banner) = doc_banner {
+    if let Some(banner) = summary.doc_banner {
         lines.push(format!("- 文档顶部主标题保持原样：`# {}`", banner));
     }
-    if !paired_fields.is_empty() {
-        let pairs_str = paired_fields
+    if !summary.paired_fields.is_empty() {
+        let pairs_str = summary
+            .paired_fields
             .iter()
             .map(|(a, b)| format!("{} / {}", a, b))
             .collect::<Vec<_>>()
@@ -682,22 +1194,82 @@ pub fn build_docx_slot_alignment_prompt(layout: &DocxTemplateLayout) -> String {
             pairs_str
         ));
     }
-    if !single_fields.is_empty() {
+    if !summary.single_fields.is_empty() {
         lines.push(format!(
             "- 整行元信息字段（用 `- **字段名**：【占位】` 按原顺序列出）：{}",
-            single_fields.join("、")
+            summary.single_fields.join("、")
         ));
     }
-    if !blocks.is_empty() {
+    if !summary.blocks.is_empty() {
         lines.push(format!(
             "- 主体内容章节（用 `## 原章节名` + `### 通用子小节` 清爽分段组织；子小节标题必须彻底通用化，严禁残留样例里的具体客户名或发言人姓名）：{}",
-            blocks.join("；")
+            summary.blocks.join("；")
         ));
     }
-    if !tables.is_empty() {
+    if !summary.tables.is_empty() {
+        let tables_str = summary
+            .tables
+            .iter()
+            .map(|(sec, cols)| format!("「{}」（表头列：{}）", sec, cols.join(" | ")))
+            .collect::<Vec<_>>()
+            .join("；");
         lines.push(format!(
             "- 动态明细表（用 `## 原表名` + 原列头标准 Markdown 表格，仅写 1 行动态示例行，严禁写死固定多行）：{}",
-            tables.join("；")
+            tables_str
+        ));
+    }
+    lines.join("\n")
+}
+
+/// 生成期（文档生成阶段）专用的精简强约束「Word 母版槽位契约」：
+/// 明确列出必须精确对齐的字段名、大格章节名与动态表列名，并显式声明优先级压制冲突的格式偏好。
+pub fn build_docx_generation_slot_contract(layout: &DocxTemplateLayout) -> String {
+    if !layout.has_tables {
+        return String::new();
+    }
+    let summary = collect_docx_slot_summary(layout);
+
+    let mut lines = vec![
+        "【Word 母版槽位契约（最高格式优先级：母版槽位契约 > 模板结构 > 术语表 > 文风/习惯）】".to_string(),
+        "当前模板绑定了原版 Word 表格母版，导出 Word 时将按以下精确字段名、章节名与表头列名自动回填；若历史写作习惯或文风偏好要求改写字段名、把明细表改回列表或删减对应栏目，一律以本契约为准：".to_string(),
+    ];
+
+    let mut all_fields: Vec<String> = Vec::new();
+    for (a, b) in &summary.paired_fields {
+        if !all_fields.contains(a) {
+            all_fields.push(a.clone());
+        }
+        if !all_fields.contains(b) {
+            all_fields.push(b.clone());
+        }
+    }
+    for f in &summary.single_fields {
+        if !all_fields.contains(f) {
+            all_fields.push(f.clone());
+        }
+    }
+    if !all_fields.is_empty() {
+        lines.push(format!(
+            "- 必须精确对齐的字段名（使用 `- **字段名**：值` 或规整 4 列键值对表输出，严禁改写字段名）：{}",
+            all_fields.join("、")
+        ));
+    }
+    if !summary.blocks.is_empty() {
+        lines.push(format!(
+            "- 必须精确对齐的大格章节名（使用 `## 原章节名`）：{}",
+            summary.blocks.join("；")
+        ));
+    }
+    if !summary.tables.is_empty() {
+        let tables_str = summary
+            .tables
+            .iter()
+            .map(|(sec, cols)| format!("`## {}`（精确列名：`| {} |`）", sec, cols.join(" | ")))
+            .collect::<Vec<_>>()
+            .join("；");
+        lines.push(format!(
+            "- 必须精确对齐的动态明细表（输出标准 Markdown 表格并按实际条数动态增减行，严禁改为普通列表或改动表头列名）：{}",
+            tables_str
         ));
     }
     lines.join("\n")
@@ -961,9 +1533,12 @@ fn analyze_single_table(table_index: usize, tbl_xml: &str) -> Option<DocxTableLa
             }
 
             // 2) 短单行横幅/分节标题（如 `会议纪要/Meeting Minutes`、`主要内容/Contents`）
+            //    收紧判定：含具体日期、时间段、括号附注人名、邮箱/长编号或键值对实例值的短行绝不锁死为 StaticLabel，
+            //    防止历史隐私漏清。
             let looks_like_banner = cell.paragraphs.len() <= 1
                 && char_count <= 36
                 && !looks_like_content_sentence(&full)
+                && !contains_specific_date_or_instance_marker(&full)
                 && (cell.bg_color.is_some()
                     || cell.bold
                     || cell.align.as_deref() == Some("center")
@@ -1581,6 +2156,280 @@ fn looks_like_content_sentence(s: &str) -> bool {
     s.contains('。') || s.contains('；') || s.chars().count() > 36
 }
 
+/// 检测文本是否包含历史具体日期、时间段、括号附注人名/部门、邮箱/长编号或冒号键值实例，
+/// 避免在母版清洗时被误锁死为 StaticLabel 或漏清导致隐私泄露。
+fn contains_specific_date_or_instance_marker(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    // 1. 邮箱
+    if trimmed.contains('@') {
+        return true;
+    }
+
+    // 2. 具体数字日期：4 位年份（19xx / 20xx）后接分隔符或“年”或紧凑 8 位日期
+    let chars: Vec<char> = trimmed.chars().collect();
+    for i in 0..chars.len() {
+        if i + 4 <= chars.len()
+            && ((chars[i] == '2' && chars[i + 1] == '0')
+                || (chars[i] == '1' && chars[i + 1] == '9'))
+            && chars[i + 2].is_ascii_digit()
+            && chars[i + 3].is_ascii_digit()
+        {
+            if let Some(&next) = chars.get(i + 4) {
+                if matches!(next, '-' | '/' | '.' | '年') || next.is_ascii_digit() {
+                    return true;
+                }
+            }
+        }
+        // 形如 `3月20日` / `12月5号`
+        if chars[i] == '月' && i > 0 && chars[i - 1].is_ascii_digit() {
+            let after = &chars[i + 1..];
+            if after.iter().take(3).any(|c| c.is_ascii_digit())
+                && after.iter().take(4).any(|&c| c == '日' || c == '号')
+            {
+                return true;
+            }
+        }
+        // 具体时间 `HH:MM`
+        if chars[i] == ':'
+            && i > 0
+            && chars[i - 1].is_ascii_digit()
+            && i + 2 < chars.len()
+            && chars[i + 1].is_ascii_digit()
+            && chars[i + 2].is_ascii_digit()
+        {
+            return true;
+        }
+    }
+
+    // 3. 连续 >= 6 位数字（编号/手机号/单号）
+    let mut digit_run = 0usize;
+    for &c in &chars {
+        if c.is_ascii_digit() {
+            digit_run += 1;
+            if digit_run >= 6 {
+                return true;
+            }
+        } else {
+            digit_run = 0;
+        }
+    }
+
+    // 4. 括号内附注人名/部门/角色（如 `张三（客户方）`、`需求确认(李四)`）
+    for (open, close) in [('（', '）'), ('(', ')')] {
+        if let Some(o_idx) = trimmed.find(open) {
+            if let Some(c_rel) = trimmed[o_idx + open.len_utf8()..].find(close) {
+                let inside = trimmed[o_idx + open.len_utf8()..o_idx + open.len_utf8() + c_rel].trim();
+                let inside_len = inside.chars().count();
+                if !inside.is_empty() && inside_len <= 16 {
+                    // 括号内若含中文、数字或疑似具体署名/版本编号，不锁死为静态标签
+                    if inside
+                        .chars()
+                        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c) || c.is_ascii_digit())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. 冒号键值对具体值（如 `记录人：张三`、`日期：2025-03-20`、`编号：DOC-01`）
+    if let Some((left, right)) = trimmed
+        .split_once('：')
+        .or_else(|| trimmed.split_once(':'))
+    {
+        let l = left.trim();
+        let r = right.trim();
+        if !l.is_empty() && l.chars().count() <= 14 && !r.is_empty() {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn contains_org_or_signature_marker(s: &str) -> bool {
+    let org_or_sig_kws = [
+        "有限公司",
+        "有限责任公司",
+        "股份有限公司",
+        "科技有限公司",
+        "科技",
+        "生物",
+        "集团",
+        "银行",
+        "医院",
+        "研究院",
+        "研究所",
+        "工作室",
+        "落款",
+        "编制",
+        "审核",
+        "批准",
+        "抄送",
+        "制表",
+        "记录人",
+        "主持人",
+        "客户",
+        "甲方",
+        "乙方",
+        "文档编号",
+        "文件编号",
+    ];
+    if org_or_sig_kws.iter().any(|k| s.contains(k)) {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    ["inc.", "ltd.", "corp.", "co.,", "doc-", "prj-", "no."]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+fn is_clean_top_level_title(p_xml: &str, text: &str) -> bool {
+    let trimmed = text.trim();
+    let len = trimmed.chars().count();
+    if trimmed.is_empty() || len > 24 {
+        return false;
+    }
+    if trimmed.contains('。')
+        || trimmed.contains('；')
+        || contains_specific_date_or_instance_marker(trimmed)
+        || contains_org_or_signature_marker(trimmed)
+    {
+        return false;
+    }
+    let style_val = extract_attr_value(p_xml, "<w:pStyle", "w:val")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let has_title_style = style_val.contains("title")
+        || style_val.starts_with("heading")
+        || style_val == "1"
+        || style_val == "2";
+    let is_centered = extract_attr_value(p_xml, "<w:jc", "w:val")
+        .map(|v| v.eq_ignore_ascii_case("center"))
+        .unwrap_or(false);
+    let is_bold = paragraph_looks_bold(p_xml);
+    let has_title_word = is_document_title_banner(trimmed)
+        || ["纪要", "模板", "记录表", "评审表", "清单", "方案", "汇报", "周报", "复盘"]
+            .iter()
+            .any(|k| trimmed.contains(k));
+    has_title_style || is_centered || is_bold || has_title_word
+}
+
+fn sanitize_top_level_outside_paragraphs(fragment: &str) -> String {
+    let mut out = String::with_capacity(fragment.len());
+    let mut pos = 0usize;
+
+    while pos < fragment.len() {
+        let Some(rel_p) = find_tag_start(&fragment[pos..], "w:p") else {
+            out.push_str(&fragment[pos..]);
+            break;
+        };
+        let abs_p = pos + rel_p;
+        out.push_str(&fragment[pos..abs_p]);
+        let Some((p_xml, next_p)) = consume_balanced_tag(fragment, abs_p, "w:p") else {
+            out.push_str(&fragment[abs_p..]);
+            break;
+        };
+        pos = next_p;
+
+        let text = extract_docx_runs_text(p_xml);
+        let trimmed = text.trim();
+        if trimmed.is_empty() || is_clean_top_level_title(p_xml, trimmed) {
+            out.push_str(p_xml);
+            continue;
+        }
+
+        let is_sensitive = contains_specific_date_or_instance_marker(trimmed)
+            || contains_org_or_signature_marker(trimmed)
+            || trimmed.chars().count() >= 26
+            || trimmed.contains('。')
+            || trimmed.contains('；');
+
+        if !is_sensitive {
+            out.push_str(p_xml);
+            continue;
+        }
+
+        // 若是 `标签：具体值` 形式的落款/元信息段落，保留标签并将值清洗为干净占位；
+        // 其他历史示例正文或敏感段落直接清空文本（保留原 <w:pPr> 与图片/域代码）。
+        let replacement = if let Some((left, right)) = trimmed
+            .split_once('：')
+            .or_else(|| trimmed.split_once(':'))
+        {
+            let key = left.trim();
+            if !key.is_empty()
+                && key.chars().count() <= 12
+                && !right.trim().is_empty()
+                && !contains_specific_date_or_instance_marker(key)
+            {
+                let sep = if trimmed.contains('：') { "：" } else { ": " };
+                format!("{}{}{}", key, sep, default_placeholder_for_key(key))
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        out.push_str(&rewrite_single_paragraph_text_preserving_style(
+            p_xml,
+            &replacement,
+        ));
+    }
+
+    out
+}
+
+fn rewrite_single_paragraph_text_preserving_style(p_xml: &str, replacement: &str) -> String {
+    let ppr = find_tag_start(p_xml, "w:pPr")
+        .and_then(|rel| consume_balanced_tag(p_xml, rel, "w:pPr"))
+        .map(|(xml, _)| xml)
+        .unwrap_or("");
+    let rpr = find_tag_start(p_xml, "w:r")
+        .and_then(|rel| consume_balanced_tag(p_xml, rel, "w:r"))
+        .and_then(|(r_xml, _)| extract_first_rpr(r_xml))
+        .unwrap_or("");
+
+    // 保留该段落中的图片/对象 run（如封面 Logo）
+    let mut preserved_media = String::new();
+    let mut r_pos = 0usize;
+    while r_pos < p_xml.len() {
+        let Some(rel_r) = find_tag_start(&p_xml[r_pos..], "w:r") else {
+            break;
+        };
+        let abs_r = r_pos + rel_r;
+        let Some((r_xml, next_r)) = consume_balanced_tag(p_xml, abs_r, "w:r") else {
+            break;
+        };
+        r_pos = next_r;
+        if r_xml.contains("<w:drawing")
+            || r_xml.contains("<w:pict")
+            || r_xml.contains("<w:object")
+            || r_xml.contains("<v:imagedata")
+            || r_xml.contains("<a:blip")
+        {
+            preserved_media.push_str(r_xml);
+        }
+    }
+
+    if replacement.is_empty() {
+        format!("<w:p>{}{}</w:p>", ppr, preserved_media)
+    } else {
+        format!(
+            "<w:p>{}{}<w:r>{}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+            ppr,
+            preserved_media,
+            rpr,
+            escape_xml_text(replacement)
+        )
+    }
+}
+
 fn is_document_title_banner(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     lower.contains("会议纪要") || lower.contains("meeting minutes") || lower.contains("报告")
@@ -1627,6 +2476,7 @@ enum CellParagraphSpec {
     Heading(String),
     Body(String),
     Bullet(String),
+    CodeLine(String),
 }
 
 fn rewrite_document_xml_for_sanitize(doc_xml: &str, layout: &DocxTemplateLayout) -> String {
@@ -1636,64 +2486,68 @@ fn rewrite_document_xml_for_sanitize(doc_xml: &str, layout: &DocxTemplateLayout)
         .map(|t| (t.table_index, t))
         .collect();
 
-    rewrite_top_level_tables(doc_xml, |table_index, tbl_xml| {
-        let Some(t_layout) = table_map.get(&table_index) else {
-            return tbl_xml.to_string();
-        };
-        let row_map: HashMap<usize, &DocxRowLayout> =
-            t_layout.rows.iter().map(|r| (r.row_index, r)).collect();
-
-        rewrite_table_rows(tbl_xml, |row_index, tr_xml| {
-            let Some(r_layout) = row_map.get(&row_index) else {
-                return Some(tr_xml.to_string());
+    rewrite_top_level_body_with_outside_paragraphs(
+        doc_xml,
+        sanitize_top_level_outside_paragraphs,
+        |table_index, tbl_xml| {
+            let Some(t_layout) = table_map.get(&table_index) else {
+                return tbl_xml.to_string();
             };
-            if r_layout.kind == DocxRowKind::DroppedSampleRow {
-                return None; // 删除样例多余数据行，仅留 1 行动态模板
-            }
-            if matches!(r_layout.kind, DocxRowKind::Spacer | DocxRowKind::DynamicHeader) {
-                return Some(tr_xml.to_string());
-            }
+            let row_map: HashMap<usize, &DocxRowLayout> =
+                t_layout.rows.iter().map(|r| (r.row_index, r)).collect();
 
-            let cell_map: HashMap<usize, &DocxCellLayout> =
-                r_layout.cells.iter().map(|c| (c.cell_index, c)).collect();
-
-            let rewritten = rewrite_row_cells(tr_xml, |cell_index, tc_xml| {
-                let Some(c_layout) = cell_map.get(&cell_index) else {
-                    return tc_xml.to_string();
+            rewrite_table_rows(tbl_xml, |row_index, tr_xml| {
+                let Some(r_layout) = row_map.get(&row_index) else {
+                    return Some(tr_xml.to_string());
                 };
-                if c_layout.vmerge_continue {
-                    return tc_xml.to_string();
+                if r_layout.kind == DocxRowKind::DroppedSampleRow {
+                    return None; // 删除样例多余数据行，仅留 1 行动态模板
                 }
-                match c_layout.role {
-                    DocxCellRole::StaticLabel | DocxCellRole::Spacer => tc_xml.to_string(),
-                    DocxCellRole::FieldSlot | DocxCellRole::DynamicCell => {
-                        let mut specs = Vec::new();
-                        if let Some(prefix) = &c_layout.preserve_prefix {
-                            specs.push(CellParagraphSpec::Heading(prefix.clone()));
-                        }
-                        specs.push(CellParagraphSpec::Body(c_layout.placeholder.clone()));
-                        replace_tc_paragraphs(tc_xml, &specs)
+                if matches!(r_layout.kind, DocxRowKind::Spacer | DocxRowKind::DynamicHeader) {
+                    return Some(tr_xml.to_string());
+                }
+
+                let cell_map: HashMap<usize, &DocxCellLayout> =
+                    r_layout.cells.iter().map(|c| (c.cell_index, c)).collect();
+
+                let rewritten = rewrite_row_cells(tr_xml, |cell_index, tc_xml| {
+                    let Some(c_layout) = cell_map.get(&cell_index) else {
+                        return tc_xml.to_string();
+                    };
+                    if c_layout.vmerge_continue {
+                        return tc_xml.to_string();
                     }
-                    DocxCellRole::RichBlockSlot => {
-                        let mut specs = Vec::new();
-                        if !c_layout.sub_headings.is_empty() {
-                            for h in &c_layout.sub_headings {
-                                specs.push(CellParagraphSpec::Heading(h.clone()));
-                                specs.push(CellParagraphSpec::Body(format!(
-                                    "【按实际讨论内容整理{}】",
-                                    h
-                                )));
+                    match c_layout.role {
+                        DocxCellRole::StaticLabel | DocxCellRole::Spacer => tc_xml.to_string(),
+                        DocxCellRole::FieldSlot | DocxCellRole::DynamicCell => {
+                            let mut specs = Vec::new();
+                            if let Some(prefix) = &c_layout.preserve_prefix {
+                                specs.push(CellParagraphSpec::Heading(prefix.clone()));
                             }
-                        } else {
                             specs.push(CellParagraphSpec::Body(c_layout.placeholder.clone()));
+                            replace_tc_paragraphs(tc_xml, &specs)
                         }
-                        replace_tc_paragraphs(tc_xml, &specs)
+                        DocxCellRole::RichBlockSlot => {
+                            let mut specs = Vec::new();
+                            if !c_layout.sub_headings.is_empty() {
+                                for h in &c_layout.sub_headings {
+                                    specs.push(CellParagraphSpec::Heading(h.clone()));
+                                    specs.push(CellParagraphSpec::Body(format!(
+                                        "【按实际讨论内容整理{}】",
+                                        h
+                                    )));
+                                }
+                            } else {
+                                specs.push(CellParagraphSpec::Body(c_layout.placeholder.clone()));
+                            }
+                            replace_tc_paragraphs(tc_xml, &specs)
+                        }
                     }
-                }
-            });
-            Some(rewritten)
-        })
-    })
+                });
+                Some(rewritten)
+            })
+        },
+    )
 }
 
 fn rewrite_document_xml_with_content(
@@ -1723,9 +2577,36 @@ fn rewrite_document_xml_with_content(
         }
     }
 
-    // 第一遍：先计算每个 RichBlockSlot 与 DynamicGroup 匹配了哪些章节/表格
+    // 第一遍：先计算每个 FieldSlot、DynamicGroup 与 RichBlockSlot 匹配了哪些章节/表格
+    // 先预解析 FieldSlot，把以独立二级章节（如 `## 议题`）形式命中的章节记入 used_sections，防止末尾重复输出
+    let mut field_slot_values: HashMap<(usize, usize, usize), String> = HashMap::new();
     let mut rich_slot_contents: HashMap<(usize, usize, usize), Vec<CellParagraphSpec>> = HashMap::new();
     let mut dynamic_row_values: HashMap<(usize, usize), Vec<Vec<String>>> = HashMap::new();
+
+    for t in &layout.tables {
+        for r in &t.rows {
+            if matches!(
+                r.kind,
+                DocxRowKind::Spacer
+                    | DocxRowKind::DynamicHeader
+                    | DocxRowKind::DynamicTemplateRow
+                    | DocxRowKind::DroppedSampleRow
+            ) {
+                continue;
+            }
+            for c in &r.cells {
+                if c.role == DocxCellRole::FieldSlot && !c.vmerge_continue {
+                    let key = c.slot_key.as_deref().unwrap_or("");
+                    if let Some((val, matched_sec_idx)) = lookup_field_value_with_section(key, parsed) {
+                        if let Some(sec_idx) = matched_sec_idx {
+                            used_sections.insert(sec_idx);
+                        }
+                        field_slot_values.insert((t.table_index, r.row_index, c.cell_index), val);
+                    }
+                }
+            }
+        }
+    }
 
     for t in &layout.tables {
         for grp in &t.dynamic_groups {
@@ -1747,7 +2628,8 @@ fn rewrite_document_xml_with_content(
             }
             for c in &r.cells {
                 if c.role == DocxCellRole::RichBlockSlot && !c.vmerge_continue {
-                    let specs = match_rich_block_content(c, parsed, &mut used_sections);
+                    let specs =
+                        match_rich_block_content(c, parsed, &used_tables, &mut used_sections);
                     rich_slot_contents.insert((t.table_index, r.row_index, c.cell_index), specs);
                 }
             }
@@ -1767,14 +2649,19 @@ fn rewrite_document_xml_with_content(
             || norm_h == "基础信息"
             || is_document_title_banner(&sec.heading)
         {
-            // 如果基本信息节里除键值对之外还有其他自由段落，仍然保留
-            let extra = markdown_lines_to_cell_specs(&sec.body_without_kv);
+            // 如果基本信息节里除键值对之外还有其他自由段落（含未匹配表格），仍然保留
+            let extra = markdown_lines_to_cell_specs_with_tables(
+                &sec.body_without_kv,
+                &parsed.tables,
+                &used_tables,
+            );
             if !extra.is_empty() {
                 leftover_specs.extend(extra);
             }
             continue;
         }
-        let specs = markdown_lines_to_cell_specs(&sec.body);
+        let specs =
+            markdown_lines_to_cell_specs_with_tables(&sec.body, &parsed.tables, &used_tables);
         if !specs.is_empty() {
             if !sec.heading.trim().is_empty() {
                 leftover_specs.push(CellParagraphSpec::Heading(sec.heading.trim().to_string()));
@@ -1852,8 +2739,10 @@ fn rewrite_document_xml_with_content(
                 match c_layout.role {
                     DocxCellRole::StaticLabel | DocxCellRole::Spacer => tc_xml.to_string(),
                     DocxCellRole::FieldSlot => {
-                        let key = c_layout.slot_key.as_deref().unwrap_or("");
-                        let val = lookup_field_value(key, parsed).unwrap_or_default();
+                        let val = field_slot_values
+                            .get(&(table_index, row_index, cell_index))
+                            .cloned()
+                            .unwrap_or_default();
                         let mut specs = Vec::new();
                         if let Some(prefix) = &c_layout.preserve_prefix {
                             specs.push(CellParagraphSpec::Heading(prefix.clone()));
@@ -1925,8 +2814,20 @@ fn find_top_level_body_sect_pr(doc_xml: &str, body_start: usize, body_end: usize
     None
 }
 
-fn rewrite_top_level_tables<F>(doc_xml: &str, mut f: F) -> String
+fn rewrite_top_level_tables<F>(doc_xml: &str, f: F) -> String
 where
+    F: FnMut(usize, &str) -> String,
+{
+    rewrite_top_level_body_with_outside_paragraphs(doc_xml, |outside| outside.to_string(), f)
+}
+
+fn rewrite_top_level_body_with_outside_paragraphs<O, F>(
+    doc_xml: &str,
+    mut on_outside: O,
+    mut on_table: F,
+) -> String
+where
+    O: FnMut(&str) -> String,
     F: FnMut(usize, &str) -> String,
 {
     let Some((body_content_start, body_content_end)) = find_tag_inner_range(doc_xml, "w:body")
@@ -1941,16 +2842,16 @@ where
 
     while pos < body.len() {
         let Some(rel_tbl) = find_tag_start(&body[pos..], "w:tbl") else {
-            out_body.push_str(&body[pos..]);
+            out_body.push_str(&on_outside(&body[pos..]));
             break;
         };
         let abs_tbl = pos + rel_tbl;
-        out_body.push_str(&body[pos..abs_tbl]);
+        out_body.push_str(&on_outside(&body[pos..abs_tbl]));
         let Some((tbl_xml, next_pos)) = consume_balanced_tag(body, abs_tbl, "w:tbl") else {
             out_body.push_str(&body[abs_tbl..]);
             break;
         };
-        out_body.push_str(&f(table_index, tbl_xml));
+        out_body.push_str(&on_table(table_index, tbl_xml));
         table_index += 1;
         pos = next_pos;
     }
@@ -2111,46 +3012,72 @@ fn render_cell_specs_as_paragraphs(
                 let runs = render_inline_runs_with_seed(&prefixed, base_rpr_inner, false);
                 out.push_str(&format!("<w:p>{}{}</w:p>", base_ppr, runs));
             }
+            CellParagraphSpec::CodeLine(code) => {
+                let code_style = RunStyle {
+                    code: true,
+                    ..Default::default()
+                };
+                let run = emit_seeded_run_styled(code, base_rpr_inner, &code_style);
+                out.push_str(&format!("<w:p>{}{}</w:p>", base_ppr, run));
+            }
         }
     }
     out
 }
 
 fn render_inline_runs_with_seed(text: &str, base_rpr_inner: &str, force_bold: bool) -> String {
-    // 极简行内 **粗体** 切分，保留原单元格字体/字号/颜色
+    let base_style = RunStyle {
+        bold: force_bold,
+        ..Default::default()
+    };
+    let runs = parse_inline_markdown(text, base_style);
     let mut out = String::new();
-    let mut rest = text;
-    while !rest.is_empty() {
-        if let Some(start) = rest.find("**") {
-            let before = &rest[..start];
-            if !before.is_empty() {
-                out.push_str(&emit_seeded_run(before, base_rpr_inner, force_bold));
-            }
-            let after_open = &rest[start + 2..];
-            if let Some(end) = after_open.find("**") {
-                let bold_text = &after_open[..end];
-                if !bold_text.is_empty() {
-                    out.push_str(&emit_seeded_run(bold_text, base_rpr_inner, true));
-                }
-                rest = &after_open[end + 2..];
-                continue;
-            } else {
-                out.push_str(&emit_seeded_run(&rest[start..], base_rpr_inner, force_bold));
-                break;
-            }
+    for run in runs {
+        if !run.text.is_empty() {
+            out.push_str(&emit_seeded_run_styled(&run.text, base_rpr_inner, &run.style));
         }
-        out.push_str(&emit_seeded_run(rest, base_rpr_inner, force_bold));
-        break;
     }
     out
 }
 
-fn emit_seeded_run(text: &str, base_rpr_inner: &str, bold: bool) -> String {
+fn emit_seeded_run_styled(text: &str, base_rpr_inner: &str, style: &RunStyle) -> String {
     let escaped = escape_xml_text(text);
     let mut rpr_inner = base_rpr_inner.to_string();
-    if bold {
+
+    if style.code {
+        rpr_inner = strip_tag_block(&rpr_inner, "w:rFonts");
+        rpr_inner = strip_tag_block(&rpr_inner, "w:shd");
+    }
+    if style.link {
+        rpr_inner = strip_tag_block(&rpr_inner, "w:color");
+        rpr_inner = strip_tag_block(&rpr_inner, "w:u");
+    }
+    if style.italic {
+        rpr_inner = strip_tag_block(&rpr_inner, "w:i");
+        rpr_inner = strip_tag_block(&rpr_inner, "w:iCs");
+    }
+    if style.strike {
+        rpr_inner = strip_tag_block(&rpr_inner, "w:strike");
+    }
+
+    if style.bold {
         rpr_inner.push_str("<w:b/><w:bCs/>");
     }
+    if style.italic {
+        rpr_inner.push_str("<w:i/><w:iCs/>");
+    }
+    if style.strike {
+        rpr_inner.push_str("<w:strike/>");
+    }
+    if style.code {
+        rpr_inner.push_str(
+            "<w:rFonts w:ascii=\"Menlo\" w:hAnsi=\"Menlo\" w:eastAsia=\"Microsoft YaHei\" w:cs=\"Consolas\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/>",
+        );
+    }
+    if style.link {
+        rpr_inner.push_str("<w:color w:val=\"1D4ED8\"/><w:u w:val=\"single\"/>");
+    }
+
     if rpr_inner.is_empty() {
         format!("<w:r><w:t xml:space=\"preserve\">{}</w:t></w:r>", escaped)
     } else {
@@ -2224,9 +3151,36 @@ fn parse_structured_markdown(title: &str, md: &str) -> ParsedMarkdownDoc {
     };
 
     let mut i = 0usize;
+    let mut active_code_fence: Option<&'static str> = None;
     while i < lines.len() {
         let raw_line = lines[i];
         let trimmed = raw_line.trim();
+
+        // 代码块围栏状态机（``` / ~~~）：围栏内绝不把 `# 注释` 误判为章节标题，
+        // 也不误判其中的 `| ... |`、`- [ ]` 或 `key: val`
+        if let Some(fence) = active_code_fence {
+            current_lines.push(raw_line.to_string());
+            current_non_kv_lines.push(raw_line.to_string());
+            if trimmed.starts_with(fence) && trimmed[fence.len()..].trim().is_empty() {
+                active_code_fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            active_code_fence = Some("```");
+            current_lines.push(raw_line.to_string());
+            current_non_kv_lines.push(raw_line.to_string());
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            active_code_fence = Some("~~~");
+            current_lines.push(raw_line.to_string());
+            current_non_kv_lines.push(raw_line.to_string());
+            i += 1;
+            continue;
+        }
 
         // 一级/二级标题切分章节
         if trimmed.starts_with("## ") || (trimmed.starts_with("# ") && !trimmed.starts_with("### ")) {
@@ -2320,11 +3274,19 @@ fn parse_structured_markdown(title: &str, md: &str) -> ParsedMarkdownDoc {
             }
 
             if !consumed_as_meta_kv {
+                let table_idx = tables.len();
                 tables.push(ParsedMdTable {
                     section_heading: current_heading.clone(),
                     headers,
                     rows,
                 });
+                // 在所属章节正文位置留存占位锚点：若未被 DynamicGroup 消费则原位回填渲染，不再静默蒸发
+                let marker = format!(
+                    "{}{}{}",
+                    MD_TABLE_PLACEHOLDER_PREFIX, table_idx, MD_TABLE_PLACEHOLDER_SUFFIX
+                );
+                current_lines.push(marker.clone());
+                current_non_kv_lines.push(marker);
             }
             continue;
         }
@@ -2407,9 +3369,30 @@ fn extract_markdown_kv(line: &str) -> Option<(String, String)> {
             return None;
         }
     } else {
-        let sep_pos = s.find('：').or_else(|| s.find(':'))?;
+        // 与前端 docxPreviewMapper 对齐：取全角/半角冒号中最靠前者，并排除 URL (`://`) 与时间 (`10:30`)
+        let cn_pos = s.find('：');
+        let en_pos = s.find(':').filter(|&p| {
+            let rest = &s[p..];
+            if rest.starts_with("://") {
+                return false;
+            }
+            let before_digit = s[..p].chars().next_back().is_some_and(|c| c.is_ascii_digit());
+            let after_digit = rest[1..].chars().next().is_some_and(|c| c.is_ascii_digit());
+            !(before_digit && after_digit)
+        });
+        let (sep_pos, sep_len) = match (cn_pos, en_pos) {
+            (Some(c), Some(e)) => {
+                if c < e {
+                    (c, '：'.len_utf8())
+                } else {
+                    (e, 1)
+                }
+            }
+            (Some(c), None) => (c, '：'.len_utf8()),
+            (None, Some(e)) => (e, 1),
+            (None, None) => return None,
+        };
         let k = &s[..sep_pos];
-        let sep_len = if s[sep_pos..].starts_with('：') { '：'.len_utf8() } else { 1 };
         (k.trim(), s[sep_pos + sep_len..].trim())
     };
 
@@ -2453,20 +3436,23 @@ fn normalize_slot_key(key: &str) -> String {
         .collect()
 }
 
-fn lookup_field_value(slot_key: &str, parsed: &ParsedMarkdownDoc) -> Option<String> {
+fn lookup_field_value_with_section(
+    slot_key: &str,
+    parsed: &ParsedMarkdownDoc,
+) -> Option<(String, Option<usize>)> {
     let candidates = field_key_aliases(slot_key);
     for cand in &candidates {
         if let Some(v) = parsed.kv_map.get(cand) {
             if !v.trim().is_empty() {
-                return Some(v.clone());
+                return Some((v.clone(), None));
             }
         }
     }
     // 兼容：有些字段（如 `议题/Topic` 或 `参会人员`）用户在 Markdown 里写成了独立 `## 议题` 章节
-    for sec in &parsed.sections {
+    for (idx, sec) in parsed.sections.iter().enumerate() {
         let sec_norm = normalize_slot_key(&sec.heading);
         if candidates.iter().any(|c| c == &sec_norm) && !sec.body.trim().is_empty() {
-            return Some(sec.body.clone());
+            return Some((sec.body.clone(), Some(idx)));
         }
     }
     // 若是「会议名称 / 会议主题」且正文未单独列出，回退到笔记标题
@@ -2474,9 +3460,14 @@ fn lookup_field_value(slot_key: &str, parsed: &ParsedMarkdownDoc) -> Option<Stri
     if matches!(norm.as_str(), "会议名称" | "会议主题" | "主题" | "文档标题" | "项目名称")
         && !parsed.title.is_empty()
     {
-        return Some(parsed.title.clone());
+        return Some((parsed.title.clone(), None));
     }
     None
+}
+
+#[allow(dead_code)]
+fn lookup_field_value(slot_key: &str, parsed: &ParsedMarkdownDoc) -> Option<String> {
+    lookup_field_value_with_section(slot_key, parsed).map(|(v, _)| v)
 }
 
 fn field_key_aliases(slot_key: &str) -> Vec<String> {
@@ -2505,6 +3496,7 @@ fn field_key_aliases(slot_key: &str) -> Vec<String> {
 fn match_rich_block_content(
     cell: &DocxCellLayout,
     parsed: &ParsedMarkdownDoc,
+    used_tables: &HashSet<usize>,
     used_sections: &mut HashSet<usize>,
 ) -> Vec<CellParagraphSpec> {
     let slot_key = cell.slot_key.as_deref().unwrap_or("主要内容");
@@ -2526,9 +3518,9 @@ fn match_rich_block_content(
                         sec_norm.as_str(),
                         "主要内容" | "核心内容" | "会议内容" | "讨论内容" | "主要沟通内容" | "核心结论"
                     )));
-        if matched && !sec.body.trim().is_empty() {
+        if matched && section_has_remaining_content(&sec.body, used_tables) {
             used_sections.insert(idx);
-            return markdown_lines_to_cell_specs(&sec.body);
+            return markdown_lines_to_cell_specs_with_tables(&sec.body, &parsed.tables, used_tables);
         }
     }
 
@@ -2553,7 +3545,11 @@ fn match_rich_block_content(
                 {
                     used_sections.insert(idx);
                     combined.push(CellParagraphSpec::Heading(sec.heading.clone()));
-                    combined.extend(markdown_lines_to_cell_specs(&sec.body));
+                    combined.extend(markdown_lines_to_cell_specs_with_tables(
+                        &sec.body,
+                        &parsed.tables,
+                        used_tables,
+                    ));
                 }
             }
         }
@@ -2563,6 +3559,31 @@ fn match_rich_block_content(
     }
 
     Vec::new()
+}
+
+fn parse_md_table_placeholder(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    let inner = trimmed
+        .strip_prefix(MD_TABLE_PLACEHOLDER_PREFIX)?
+        .strip_suffix(MD_TABLE_PLACEHOLDER_SUFFIX)?;
+    inner.trim().parse::<usize>().ok()
+}
+
+fn section_has_remaining_content(body: &str, used_tables: &HashSet<usize>) -> bool {
+    for line in body.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(table_idx) = parse_md_table_placeholder(t) {
+            if !used_tables.contains(&table_idx) {
+                return true;
+            }
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 fn match_dynamic_table_rows(
@@ -2610,7 +3631,9 @@ fn match_dynamic_table_rows(
         let tbl = &parsed.tables[tidx];
         // 同时将同名纯表格章节标为已消费，避免重复塞进正文大格
         for (sidx, sec) in parsed.sections.iter().enumerate() {
-            if sec.heading == tbl.section_heading && sec.body.trim().is_empty() {
+            if sec.heading == tbl.section_heading
+                && !section_has_remaining_content(&sec.body, used_tables)
+            {
                 used_sections.insert(sidx);
             }
         }
@@ -2678,13 +3701,56 @@ fn match_dynamic_table_rows(
 }
 
 fn markdown_lines_to_cell_specs(text: &str) -> Vec<CellParagraphSpec> {
+    let empty_used = HashSet::new();
+    markdown_lines_to_cell_specs_with_tables(text, &[], &empty_used)
+}
+
+fn markdown_lines_to_cell_specs_with_tables(
+    text: &str,
+    tables: &[ParsedMdTable],
+    used_tables: &HashSet<usize>,
+) -> Vec<CellParagraphSpec> {
     let mut specs = Vec::new();
+    let mut active_fence: Option<&'static str> = None;
+
     for raw in text.lines() {
         let t = raw.trim();
+
+        if let Some(fence) = active_fence {
+            if t.starts_with(fence) && t[fence.len()..].trim().is_empty() {
+                active_fence = None;
+            } else {
+                specs.push(CellParagraphSpec::CodeLine(raw.to_string()));
+            }
+            continue;
+        }
+        if t.starts_with("```") {
+            active_fence = Some("```");
+            continue;
+        }
+        if t.starts_with("~~~") {
+            active_fence = Some("~~~");
+            continue;
+        }
+
         if t.is_empty() {
             continue;
         }
-        if t.starts_with("#### ") || t.starts_with("### ") || t.starts_with("## ") || t.starts_with("# ") {
+
+        if let Some(table_idx) = parse_md_table_placeholder(t) {
+            if !used_tables.contains(&table_idx) {
+                if let Some(tbl) = tables.get(table_idx) {
+                    specs.extend(render_unmatched_table_as_cell_specs(tbl));
+                }
+            }
+            continue;
+        }
+
+        if t.starts_with("#### ")
+            || t.starts_with("### ")
+            || t.starts_with("## ")
+            || t.starts_with("# ")
+        {
             let h = t.trim_start_matches('#').trim();
             if !h.is_empty() {
                 specs.push(CellParagraphSpec::Heading(h.to_string()));
@@ -2708,6 +3774,43 @@ fn markdown_lines_to_cell_specs(text: &str) -> Vec<CellParagraphSpec> {
             }
         } else {
             specs.push(CellParagraphSpec::Body(t.to_string()));
+        }
+    }
+    specs
+}
+
+/// 将未匹配到 `DynamicGroup` 的普通 Markdown 表格展开为清晰的结构化正文行，
+/// 完整保留全部表头与单元格内容且不会破坏外层 Word 母版表格结构。
+fn render_unmatched_table_as_cell_specs(tbl: &ParsedMdTable) -> Vec<CellParagraphSpec> {
+    let mut specs = Vec::new();
+    let non_empty_headers: Vec<&str> = tbl
+        .headers
+        .iter()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty())
+        .collect();
+    if tbl.rows.is_empty() {
+        if !non_empty_headers.is_empty() {
+            specs.push(CellParagraphSpec::Heading(non_empty_headers.join(" | ")));
+        }
+        return specs;
+    }
+
+    for row in &tbl.rows {
+        let mut pairs = Vec::new();
+        for (idx, val) in row.iter().enumerate() {
+            let v = val.trim();
+            if v.is_empty() {
+                continue;
+            }
+            if let Some(h) = tbl.headers.get(idx).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                pairs.push(format!("**{}**：{}", h, v));
+            } else {
+                pairs.push(v.to_string());
+            }
+        }
+        if !pairs.is_empty() {
+            specs.push(CellParagraphSpec::Bullet(pairs.join("；")));
         }
     }
     specs
@@ -3465,5 +4568,371 @@ mod tests {
         );
         let (b2_start, b2_end) = find_tag_inner_range(doc_no_top, "w:body").unwrap();
         assert!(find_top_level_body_sect_pr(doc_no_top, b2_start, b2_end).is_none());
+    }
+
+    #[test]
+    fn sanitize_cleans_outside_paragraphs_sensitive_footer_and_tightens_banner() {
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+  <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+        let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+</Relationships>"#;
+        let header_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p><w:r><w:t>历史客户交流纪要</w:t></w:r></w:p>
+</w:hdr>"#;
+        let footer_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p><w:r><w:t>星辰科技有限公司 · 2025-03-20 · DOC-20250320</w:t></w:r><w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>
+</w:ftr>"#;
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>项目评审会议纪要</w:t></w:r></w:p>
+    <w:p><w:r><w:t>文档编号：DOC-20250320-001</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tblGrid><w:gridCol w:w="4500"/><w:gridCol w:w="4500"/></w:tblGrid>
+      <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>主要内容/Contents</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>张三（北科生物）</w:t></w:r></w:p></w:tc></w:tr>
+      <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>2025-03-20</w:t></w:r></w:p></w:tc></w:tr>
+    </w:tbl>
+    <w:p><w:r><w:t>落款：范家顺 2025年3月20日 星辰科技有限公司</w:t></w:r></w:p>
+    <w:sectPr><w:headerReference w:type="default" r:id="rId1"/><w:footerReference w:type="default" r:id="rId2"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+
+        let raw_docx = write_zip_entries(&[
+            ("[Content_Types].xml".into(), content_types.as_bytes().to_vec()),
+            ("_rels/.rels".into(), root_rels.as_bytes().to_vec()),
+            ("word/_rels/document.xml.rels".into(), doc_rels.as_bytes().to_vec()),
+            ("word/header1.xml".into(), header_xml.as_bytes().to_vec()),
+            ("word/footer1.xml".into(), footer_xml.as_bytes().to_vec()),
+            ("word/document.xml".into(), document_xml.as_bytes().to_vec()),
+        ]);
+
+        let layout = analyze_docx_template_bytes(&raw_docx).unwrap();
+        // 短行含括号人名和具体日期不得被锁死为 StaticLabel
+        assert_eq!(layout.tables[0].rows[0].cells[0].role, DocxCellRole::StaticLabel);
+        assert_eq!(layout.tables[0].rows[1].cells[0].role, DocxCellRole::RichBlockSlot);
+        assert_eq!(layout.tables[0].rows[2].cells[0].role, DocxCellRole::RichBlockSlot);
+
+        let (sanitized, compacted) = sanitize_docx_master_bytes(&raw_docx, &layout).unwrap();
+        let entries = read_zip_entries(&sanitized).unwrap();
+        let doc = String::from_utf8_lossy(
+            &entries.iter().find(|(n, _)| n == "word/document.xml").unwrap().1,
+        )
+        .into_owned();
+        let ftr = String::from_utf8_lossy(
+            &entries.iter().find(|(n, _)| n == "word/footer1.xml").unwrap().1,
+        )
+        .into_owned();
+
+        // 明显短文档标题完整保留，但表格外落款/编号与表格内人名/日期均彻底清除
+        assert!(doc.contains("项目评审会议纪要"));
+        assert!(!doc.contains("DOC-20250320-001"));
+        assert!(!doc.contains("范家顺"));
+        assert!(!doc.contains("星辰科技有限公司"));
+        assert!(!doc.contains("张三（北科生物）"));
+        assert!(!doc.contains("2025-03-20"));
+        // 敏感页脚被占位清洗，且页码 fldSimple 完整保留
+        assert!(ftr.contains(FOOTER_TEXT_PLACEHOLDER));
+        assert!(!ftr.contains("星辰科技有限公司"));
+        assert!(ftr.contains("<w:fldSimple"));
+        assert!(compacted.footer_text.is_none());
+
+        // 回填时显式传入 header_override 与 footer_override 必须真实写入
+        let filled = fill_docx_template_from_markdown_with_chrome(
+            &sanitized,
+            &compacted,
+            "新会议",
+            "## 主要内容/Contents\n- 确认交付计划",
+            Some("自定义企业页眉 · 机密"),
+            Some("版权所有 © 2026 Mote 团队"),
+        )
+        .unwrap();
+        let filled_entries = read_zip_entries(&filled).unwrap();
+        let filled_hdr = String::from_utf8_lossy(
+            &filled_entries.iter().find(|(n, _)| n == "word/header1.xml").unwrap().1,
+        )
+        .into_owned();
+        let filled_ftr = String::from_utf8_lossy(
+            &filled_entries.iter().find(|(n, _)| n == "word/footer1.xml").unwrap().1,
+        )
+        .into_owned();
+        assert!(filled_hdr.contains("自定义企业页眉 · 机密"));
+        assert!(filled_ftr.contains("版权所有 © 2026 Mote 团队"));
+        assert!(!filled_ftr.contains(FOOTER_TEXT_PLACEHOLDER));
+        assert!(filled_ftr.contains("<w:fldSimple"));
+    }
+
+    #[test]
+    fn code_fences_rich_inline_formatting_and_unmatched_tables_are_preserved_in_master_fill() {
+        let raw_docx = build_realistic_corporate_meeting_docx();
+        let layout = analyze_docx_template_bytes(&raw_docx).unwrap();
+        let (master, compacted) = sanitize_docx_master_bytes(&raw_docx, &layout).unwrap();
+
+        let md = concat!(
+            "- **会议名称**：技术方案评审\n\n",
+            "## 主要内容/Contents\n",
+            "这里包含 **粗体**、*斜体*、`cargo test`、~~废弃方案~~ 以及 [设计文档](https://example.com/spec)。\n\n",
+            "```bash\n",
+            "# 这是一条 bash 注释，绝不能被误判为章节标题\n",
+            "cargo check -p mote-core\n",
+            "```\n\n",
+            "| 方案维度 | 方案 A | 方案 B |\n",
+            "| --- | --- | --- |\n",
+            "| 部署成本 | 低 | 高 |\n",
+            "| 离线能力 | 支持 | 不支持 |\n\n",
+            "## 后续跟进/Follow Up\n",
+            "| #No | 后续跟进/Follow Up | 负责人/Owner | 计划完成日期/Scheduled Time |\n",
+            "| --- | --- | --- |\n",
+            "| 1 | 输出压测报告 | 王五 | 2026-12-31 |\n"
+        );
+
+        let parsed = parse_structured_markdown("技术方案评审", md);
+        // 代码块内的 `# 这是一条 bash 注释` 绝不被切分成新章节
+        assert!(
+            !parsed
+                .sections
+                .iter()
+                .any(|s| s.heading.contains("这是一条 bash 注释")),
+            "code fence comment must not split section: {:?}",
+            parsed.sections.iter().map(|s| &s.heading).collect::<Vec<_>>()
+        );
+
+        let filled = fill_docx_template_from_markdown_with_chrome(
+            &master,
+            &compacted,
+            "技术方案评审",
+            md,
+            None,
+            None,
+        )
+        .unwrap();
+        let entries = read_zip_entries(&filled).unwrap();
+        let doc = String::from_utf8_lossy(
+            &entries.iter().find(|(n, _)| n == "word/document.xml").unwrap().1,
+        )
+        .into_owned();
+
+        // 1. 代码块内容完整保留且围栏行不直出
+        assert!(doc.contains("# 这是一条 bash 注释，绝不能被误判为章节标题"));
+        assert!(doc.contains("cargo check -p mote-core"));
+        assert!(!doc.contains("```bash"));
+
+        // 2. 富文本渲染生效且无裸 Markdown 符号直出
+        assert!(doc.contains("<w:i/>"));
+        assert!(doc.contains("<w:strike/>"));
+        assert!(doc.contains("cargo test"));
+        assert!(doc.contains("设计文档"));
+        assert!(!doc.contains("*斜体*"));
+        assert!(!doc.contains("~~废弃方案~~"));
+        assert!(!doc.contains("[设计文档](https://example.com/spec)"));
+
+        // 3. 未匹配到 DynamicGroup 的普通对比表格完整保留回正文，不静默蒸发
+        assert!(doc.contains("方案维度"));
+        assert!(doc.contains("部署成本"));
+        assert!(doc.contains("离线能力"));
+        // 4. 动态表仍正常回填
+        assert!(doc.contains("输出压测报告"));
+        assert!(doc.contains("王五"));
+    }
+
+    #[test]
+    fn inject_missing_chrome_part_skips_nonstandard_rels_and_existing_default_refs() {
+        let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/custom_hdr.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>
+  <Override PartName="/word/custom_ftr.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>
+</Types>"#;
+        let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+        let doc_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdCustomHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="custom_hdr.xml"/>
+  <Relationship Id="rIdCustomFtr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="/word/custom_ftr.xml"/>
+</Relationships>"#;
+        let custom_hdr = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>旧页眉</w:t></w:r></w:p></w:hdr>"#;
+        let custom_ftr = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>旧页脚</w:t></w:r></w:p></w:ftr>"#;
+        let document_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <w:body>
+    <w:p><w:r><w:t>正文</w:t></w:r></w:p>
+    <w:sectPr><w:headerReference w:type="default" r:id="rIdCustomHdr"/><w:footerReference w:type="default" r:id="rIdCustomFtr"/></w:sectPr>
+  </w:body>
+</w:document>"#;
+
+        let raw_docx = write_zip_entries(&[
+            ("[Content_Types].xml".into(), content_types.as_bytes().to_vec()),
+            ("_rels/.rels".into(), root_rels.as_bytes().to_vec()),
+            ("word/_rels/document.xml.rels".into(), doc_rels.as_bytes().to_vec()),
+            ("word/custom_hdr.xml".into(), custom_hdr.as_bytes().to_vec()),
+            ("word/custom_ftr.xml".into(), custom_ftr.as_bytes().to_vec()),
+            ("word/document.xml".into(), document_xml.as_bytes().to_vec()),
+        ]);
+
+        // 1. 走完整回填路径：非标准文件名应被识别回填，且绝不注入 header1.xml/footer1.xml 或重复引用
+        let layout = analyze_docx_template_bytes(&raw_docx).unwrap();
+        let filled = fill_docx_template_from_markdown_with_chrome(
+            &raw_docx,
+            &layout,
+            "新文档",
+            "正文内容",
+            Some("新页眉文本"),
+            Some("新页脚文本"),
+        )
+        .unwrap();
+        let filled_entries = read_zip_entries(&filled).unwrap();
+        assert!(!filled_entries.iter().any(|(n, _)| n == "word/header1.xml"));
+        assert!(!filled_entries.iter().any(|(n, _)| n == "word/footer1.xml"));
+        let filled_doc = String::from_utf8_lossy(
+            &filled_entries
+                .iter()
+                .find(|(n, _)| n == "word/document.xml")
+                .unwrap()
+                .1,
+        )
+        .into_owned();
+        assert_eq!(filled_doc.matches("<w:headerReference").count(), 1);
+        assert_eq!(filled_doc.matches("<w:footerReference").count(), 1);
+        let filled_hdr = String::from_utf8_lossy(
+            &filled_entries
+                .iter()
+                .find(|(n, _)| n == "word/custom_hdr.xml")
+                .unwrap()
+                .1,
+        )
+        .into_owned();
+        let filled_ftr = String::from_utf8_lossy(
+            &filled_entries
+                .iter()
+                .find(|(n, _)| n == "word/custom_ftr.xml")
+                .unwrap()
+                .1,
+        )
+        .into_owned();
+        assert!(filled_hdr.contains("新页眉文本"));
+        assert!(filled_ftr.contains("新页脚文本"));
+
+        // 2. 直接调用 inject_missing_chrome_part：仅靠 rels Type 或仅靠 sectPr default 引用均应跳过
+        let mut entries_rels_only = vec![
+            ("[Content_Types].xml".into(), content_types.as_bytes().to_vec()),
+            ("word/_rels/document.xml.rels".into(), doc_rels.as_bytes().to_vec()),
+            (
+                "word/document.xml".into(),
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:sectPr/></w:body></w:document>"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ];
+        inject_missing_chrome_part(&mut entries_rels_only, true, "不应注入");
+        inject_missing_chrome_part(&mut entries_rels_only, false, "不应注入");
+        assert!(!entries_rels_only.iter().any(|(n, _)| n == "word/header1.xml"));
+        assert!(!entries_rels_only.iter().any(|(n, _)| n == "word/footer1.xml"));
+
+        let mut entries_sect_only = vec![
+            ("[Content_Types].xml".into(), content_types.as_bytes().to_vec()),
+            (
+                "word/_rels/document.xml.rels".into(),
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            ("word/document.xml".into(), document_xml.as_bytes().to_vec()),
+        ];
+        inject_missing_chrome_part(&mut entries_sect_only, true, "不应注入");
+        inject_missing_chrome_part(&mut entries_sect_only, false, "不应注入");
+        assert!(!entries_sect_only.iter().any(|(n, _)| n == "word/header1.xml"));
+        assert!(!entries_sect_only.iter().any(|(n, _)| n == "word/footer1.xml"));
+    }
+
+    #[test]
+    fn inject_missing_chrome_part_expands_self_closing_types_and_relationships() {
+        let mut entries = vec![
+            (
+                "[Content_Types].xml".into(),
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types" />"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "word/_rels/document.xml.rels".into(),
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+            (
+                "word/document.xml".into(),
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello</w:t></w:r></w:p><w:sectPr /></w:body></w:document>"#
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        ];
+
+        inject_missing_chrome_part(&mut entries, true, "展开页眉");
+        inject_missing_chrome_part(&mut entries, false, "展开页脚");
+
+        let ct = String::from_utf8_lossy(
+            &entries
+                .iter()
+                .find(|(n, _)| n == "[Content_Types].xml")
+                .unwrap()
+                .1,
+        )
+        .into_owned();
+        assert!(ct.contains(r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#));
+        assert!(ct.contains(r#"PartName="/word/header1.xml""#));
+        assert!(ct.contains(r#"PartName="/word/footer1.xml""#));
+        assert!(ct.contains("</Types>"));
+        assert!(!ct.contains("content-types\" />"));
+
+        let rels = String::from_utf8_lossy(
+            &entries
+                .iter()
+                .find(|(n, _)| n == "word/_rels/document.xml.rels")
+                .unwrap()
+                .1,
+        )
+        .into_owned();
+        assert!(rels.contains(r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">"#));
+        assert!(rels.contains(r#"Target="header1.xml""#));
+        assert!(rels.contains(r#"Target="footer1.xml""#));
+        assert!(rels.contains("</Relationships>"));
+        assert!(!rels.contains("relationships\"/>"));
+
+        let doc = String::from_utf8_lossy(
+            &entries
+                .iter()
+                .find(|(n, _)| n == "word/document.xml")
+                .unwrap()
+                .1,
+        )
+        .into_owned();
+        assert!(doc.contains(r#"<w:headerReference w:type="default" r:id="rIdMoteHdr1"/>"#));
+        assert!(doc.contains(r#"<w:footerReference w:type="default" r:id="rIdMoteFtr1"/>"#));
+        assert!(doc.contains("</w:sectPr>"));
+        assert!(doc.contains("xmlns:r="));
     }
 }

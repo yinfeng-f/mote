@@ -21,6 +21,9 @@ const STRIKE_RE = /~~([^~\n]+)~~/g;
 const INLINE_CODE_RE = /`([^`\n]+)`/g;
 const LINK_RE = /(?<!!)\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g;
 const TAG_RE = /(?:^|\s)(#[\p{L}\p{N}_-]{1,24})(?=\s|$)/gu;
+// 快速嗅探单行是否包含可能需要随光标展开/折叠的 Markdown 语法标记
+const LINE_MARKDOWN_HINT_RE = /[#>`*~[\]!]/;
+const INLINE_FOLDABLE_HINT_RE = /[`*~[\]!]/;
 
 class TaskCheckboxWidget extends WidgetType {
   constructor(
@@ -183,11 +186,16 @@ function buildDecorations(
     });
   }
 
+  const processedLines = new Set<number>();
+
   for (const { from, to } of view.visibleRanges) {
     const startLine = doc.lineAt(from).number;
     const endLine = doc.lineAt(to).number;
 
     for (let lineNo = startLine; lineNo <= endLine; lineNo += 1) {
+      if (processedLines.has(lineNo)) continue;
+      processedLines.add(lineNo);
+
       const line = doc.line(lineNo);
       const text = line.text;
       const lineActive = isRangeActive(view, line.from, line.to);
@@ -416,6 +424,40 @@ function buildDecorations(
   return Decoration.set(ranges, true);
 }
 
+/**
+ * 判定纯选区移动（无 docChanged / viewportChanged）时是否真正需要重建可视区装饰：
+ * - 若新旧选区全部落在不含 Markdown 语法的普通文本行上，跳过重建；
+ * - 若新旧选区始终在同一单行且该行不含行内可折叠语法（仅光标左右移动），跳过重建。
+ */
+function selectionChangeAffectsDecorations(update: ViewUpdate): boolean {
+  const prevState = update.startState;
+  const nextState = update.state;
+  const doc = nextState.doc;
+  const prevRanges = prevState.selection.ranges;
+  const nextRanges = nextState.selection.ranges;
+
+  if (prevRanges.length === 1 && nextRanges.length === 1) {
+    const p = prevRanges[0];
+    const n = nextRanges[0];
+    const pStartLine = doc.lineAt(p.from).number;
+    const pEndLine = doc.lineAt(p.to).number;
+    const nStartLine = doc.lineAt(n.from).number;
+    const nEndLine = doc.lineAt(n.to).number;
+
+    if (pStartLine === pEndLine && nStartLine === nEndLine) {
+      if (pStartLine === nStartLine) {
+        return INLINE_FOLDABLE_HINT_RE.test(doc.line(nStartLine).text);
+      }
+      return (
+        LINE_MARKDOWN_HINT_RE.test(doc.line(pStartLine).text) ||
+        LINE_MARKDOWN_HINT_RE.test(doc.line(nStartLine).text)
+      );
+    }
+  }
+
+  return true;
+}
+
 export function createLivePreviewExtension(vaultPath: string, readOnly: boolean) {
   return ViewPlugin.fromClass(
     class {
@@ -424,11 +466,12 @@ export function createLivePreviewExtension(vaultPath: string, readOnly: boolean)
         this.decorations = buildDecorations(view, vaultPath, readOnly);
       }
       update(update: ViewUpdate) {
-        if (
-          update.docChanged ||
-          update.selectionSet ||
-          update.viewportChanged
-        ) {
+        const treeChanged = syntaxTree(update.startState) !== syntaxTree(update.state);
+        if (update.docChanged || update.viewportChanged || treeChanged) {
+          this.decorations = buildDecorations(update.view, vaultPath, readOnly);
+          return;
+        }
+        if (update.selectionSet && selectionChangeAffectsDecorations(update)) {
           this.decorations = buildDecorations(update.view, vaultPath, readOnly);
         }
       }

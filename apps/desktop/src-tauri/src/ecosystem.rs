@@ -30,6 +30,14 @@ pub struct InstallSkillResult {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct InstallCliResult {
+    pub ok: bool,
+    pub installed_path: Option<String>,
+    pub message: String,
+    pub in_path: bool,
+}
+
 pub fn default_skill_targets() -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     vec![home
@@ -51,6 +59,7 @@ pub fn detect_cli_path() -> Option<PathBuf> {
 
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let fallbacks = [
+        home.join(".local").join("bin").join("mote"),
         home.join(".cargo").join("bin").join("mote"),
         PathBuf::from("/opt/homebrew/bin/mote"),
         PathBuf::from("/usr/local/bin/mote"),
@@ -203,14 +212,12 @@ pub fn validate_skill_target_path(raw_target: &str) -> Result<PathBuf, String> {
 
     let in_known_root = allowed_roots
         .iter()
-        .any(|root| resolved_check.starts_with(root) || file_path.starts_with(root));
+        .any(|root| resolved_check.starts_with(root));
 
-    let in_home_skills_dir = (resolved_check.starts_with(&home_resolved)
-        || file_path.starts_with(&home))
+    let in_home_skills_dir = resolved_check.starts_with(&home_resolved)
         && resolved_check
             .strip_prefix(&home_resolved)
             .ok()
-            .or_else(|| file_path.strip_prefix(&home).ok())
             .map(|rel| {
                 rel.components().any(|c| {
                     matches!(c, Component::Normal(s) if s.to_string_lossy().eq_ignore_ascii_case("skills"))
@@ -221,11 +228,11 @@ pub fn validate_skill_target_path(raw_target: &str) -> Result<PathBuf, String> {
     if !in_known_root && !in_home_skills_dir {
         return Err(format!(
             "为保障系统安全，Skill 仅允许安装到 Agent Skills 目录（如 ~/.agents/skills/、~/.claude/skills/、~/.cursor/skills/、~/.codex/skills/、~/.gemini/ 或主目录下的 skills/ 子目录）：{}",
-            file_path.display()
+            resolved_check.display()
         ));
     }
 
-    Ok(file_path)
+    Ok(resolved_check)
 }
 
 fn resolve_with_existing_ancestor(path: &Path) -> PathBuf {
@@ -260,6 +267,8 @@ pub fn install_skill(target: Option<&str>) -> Result<InstallSkillResult, String>
         if let Some(parent) = file_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("创建 Skill 目录失败 ({}): {}", parent.display(), e))?;
+            // 目录创建后再次校验真实路径，防范并发符号链接逃逸
+            let _ = validate_skill_target_path(&file_path.to_string_lossy())?;
         }
         write_atomic(&file_path, EMBEDDED_SKILL_MD.as_bytes())
             .map_err(|e| format!("写入 SKILL.md 失败 ({}): {}", file_path.display(), e))?;
@@ -274,6 +283,209 @@ pub fn install_skill(target: Option<&str>) -> Result<InstallSkillResult, String>
         installed_path: primary,
         message,
     })
+}
+
+fn is_dir_in_path_env(dir: &Path, path_env: Option<&str>) -> bool {
+    let dir_canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let matches_entry = |entry: &Path| {
+        if entry == dir {
+            return true;
+        }
+        fs::canonicalize(entry)
+            .map(|c| c == dir_canon)
+            .unwrap_or(false)
+    };
+    if let Some(raw) = path_env {
+        if env::split_paths(raw).any(|entry| matches_entry(&entry)) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(content) = fs::read_to_string("/etc/paths") {
+            for line in content.lines() {
+                let p = line.trim();
+                if !p.is_empty() && matches_entry(Path::new(p)) {
+                    return true;
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir("/etc/paths.d") {
+            for entry in entries.flatten() {
+                if let Ok(content) = fs::read_to_string(entry.path()) {
+                    for line in content.lines() {
+                        let p = line.trim();
+                        if !p.is_empty() && matches_entry(Path::new(p)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 查找应用包内或同目录下的 `mote` CLI 可执行文件
+fn find_bundled_cli_binary() -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // 1. 同目录（如 Mote.app/Contents/MacOS/mote 或 target/debug/mote）
+            let sibling = dir.join("mote");
+            if is_executable(&sibling) {
+                return Some(sibling);
+            }
+            // 2. macOS .app/Contents/Resources/mote 及 Resources/bin/mote
+            if let Some(contents_dir) = dir.parent() {
+                for rel in ["Resources/mote", "Resources/bin/mote"] {
+                    let cand = contents_dir.join(rel);
+                    if is_executable(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 回退检查常见本地安装源（如 cargo 安装的 ~/.cargo/bin/mote）
+    if let Some(home) = dirs::home_dir() {
+        let cargo_bin = home.join(".cargo").join("bin").join("mote");
+        if is_executable(&cargo_bin) {
+            return Some(cargo_bin);
+        }
+    }
+
+    None
+}
+
+fn try_link_cli_binary(source: &Path, target: &Path) -> std::io::Result<()> {
+    if let Some(parent) = target.parent() {
+        if !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let source_canon = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            if let Ok(existing_canon) = fs::canonicalize(target) {
+                if existing_canon == source_canon {
+                    return Ok(());
+                }
+            }
+        } else if meta.is_file() {
+            if let Ok(existing_canon) = fs::canonicalize(target) {
+                if existing_canon == source_canon {
+                    return Ok(());
+                }
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("目标路径已存在独立可执行文件，已跳过覆盖: {}", target.display()),
+            ));
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("目标路径已存在且非文件: {}", target.display()),
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        // 通过同目录临时软链 + rename 原子替换，避免先删后建中断导致原软链丢失
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let tmp_name = format!(".mote-link-{}.tmp", std::process::id());
+        let tmp_path = parent.join(tmp_name);
+        let _ = fs::remove_file(&tmp_path);
+        std::os::unix::fs::symlink(&source_canon, &tmp_path)?;
+        if let Err(err) = fs::rename(&tmp_path, target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::copy(&source_canon, target).map(|_| ())
+    }
+}
+
+fn install_cli_from_source(
+    source: &Path,
+    targets: &[PathBuf],
+    path_env: Option<&str>,
+) -> InstallCliResult {
+    let mut last_err: Option<String> = None;
+
+    for target in targets {
+        match try_link_cli_binary(source, target) {
+            Ok(()) => {
+                let in_path = target
+                    .parent()
+                    .map(|p| is_dir_in_path_env(p, path_env))
+                    .unwrap_or(false);
+                let target_str = target.to_string_lossy().to_string();
+                let message = if in_path {
+                    format!("已安装 mote CLI 至 {}", target_str)
+                } else {
+                    format!(
+                        "已安装 mote CLI 至 {}（请将 {} 加入 PATH，例如在 ~/.zshrc 中添加 export PATH=\"{}:$PATH\"）",
+                        target_str,
+                        target
+                            .parent()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                        target
+                            .parent()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                    )
+                };
+                return InstallCliResult {
+                    ok: true,
+                    installed_path: Some(target_str),
+                    message,
+                    in_path,
+                };
+            }
+            Err(err) => {
+                last_err = Some(format!("{} ({})", target.display(), err));
+            }
+        }
+    }
+
+    InstallCliResult {
+        ok: false,
+        installed_path: None,
+        message: format!(
+            "安装 mote CLI 失败：{}",
+            last_err.unwrap_or_else(|| "无可用目标路径".to_string())
+        ),
+        in_path: false,
+    }
+}
+
+/// 一键安装 `mote` CLI：查找应用包内或同目录的 `mote` 可执行文件，
+/// 优先软链到 `/usr/local/bin/mote`，权限不足时自动回退到 `~/.local/bin/mote`。
+pub fn install_cli_command() -> InstallCliResult {
+    let Some(source) = find_bundled_cli_binary() else {
+        return InstallCliResult {
+            ok: false,
+            installed_path: None,
+            message: "未在应用包内或同目录找到 mote CLI 可执行文件".to_string(),
+            in_path: false,
+        };
+    };
+
+    let mut targets = vec![PathBuf::from("/usr/local/bin/mote")];
+    if let Some(home) = dirs::home_dir() {
+        targets.push(home.join(".local").join("bin").join("mote"));
+    }
+
+    let path_env = env::var("PATH").ok();
+    install_cli_from_source(&source, &targets, path_env.as_deref())
 }
 
 #[cfg(test)]
@@ -309,6 +521,22 @@ mod tests {
         assert!(ok2.ends_with("SKILL.md"));
         let ok3 = validate_skill_target_path("~/.gemini/skills/mote").unwrap();
         assert!(ok3.ends_with("SKILL.md"));
+
+        // 符号链接逃逸到白名单外目录必须被拒绝
+        #[cfg(unix)]
+        {
+            let home = dirs::home_dir().unwrap();
+            let skills_root = home.join(".agents").join("skills");
+            let _ = fs::create_dir_all(&skills_root);
+            let link_path = skills_root.join(format!("mote-symlink-escape-test-{}", std::process::id()));
+            let _ = fs::remove_file(&link_path);
+            let outside_dir = env::temp_dir();
+            if std::os::unix::fs::symlink(&outside_dir, &link_path).is_ok() {
+                let res = validate_skill_target_path(&link_path.to_string_lossy());
+                let _ = fs::remove_file(&link_path);
+                assert!(res.is_err(), "symlink escaping outside allowed roots must be rejected");
+            }
+        }
     }
 
     #[test]
@@ -324,5 +552,41 @@ mod tests {
         let written = fs::read_to_string(&res.installed_path).unwrap();
         assert!(written.contains("name: mote"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_cli_from_source_creates_symlink_and_detects_in_path() {
+        let base = env::temp_dir().join(format!("mote-cli-install-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src_dir = base.join("bundle");
+        let dst_dir = base.join("bin");
+        fs::create_dir_all(&src_dir).unwrap();
+        let src_bin = src_dir.join("mote");
+        fs::write(&src_bin, b"#!/bin/sh\necho mote\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&src_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&src_bin, perms).unwrap();
+        }
+
+        let target = dst_dir.join("mote");
+        let path_with_dst = dst_dir.to_string_lossy().to_string();
+        let res = install_cli_from_source(&src_bin, &[target.clone()], Some(&path_with_dst));
+        assert!(res.ok);
+        assert_eq!(
+            res.installed_path.as_deref(),
+            Some(target.to_string_lossy().as_ref())
+        );
+        assert!(res.in_path);
+        assert!(target.exists());
+
+        // 幂等重复安装 + PATH 不含目标目录时 in_path 为 false
+        let res2 = install_cli_from_source(&src_bin, &[target.clone()], Some("/nonexistent/bin"));
+        assert!(res2.ok);
+        assert!(!res2.in_path);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -6,7 +6,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.11"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["jason"]
@@ -18,12 +18,11 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 dirs = "5.0"
 flate2 = "1.1"
-fastembed = { version = "7.8", default-features = false, features = ["ort-download-binaries-rustls-tls", "fancy-regex"] }
 hound = "3.5"
 jieba-rs = "0.7"
 libc = "0.2"
 notify = "6.1"
-ort = { version = "2.0.0-rc.15", default-features = false }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "api-24", "download-binaries", "tls-rustls"] }
 rand = "0.8"
 regex = "1.11"
 rusqlite = { version = "0.32", features = ["bundled"] }

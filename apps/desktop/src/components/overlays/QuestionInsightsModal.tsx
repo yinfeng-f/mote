@@ -51,6 +51,7 @@ export const QuestionInsightsModal: React.FC<QuestionInsightsModalProps> = ({
   const [dismissingIds, setDismissingIds] = useState<Record<string, boolean>>({});
   const [unansweredOpen, setUnansweredOpen] = useState(false);
   const [collapsedEvidence, setCollapsedEvidence] = useState<Record<string, boolean>>({});
+  const [expandedCitations, setExpandedCitations] = useState<Record<string, boolean>>({});
 
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -245,20 +246,15 @@ export const QuestionInsightsModal: React.FC<QuestionInsightsModalProps> = ({
   }, [insights, t]);
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
+    <div className="pointer-events-none fixed inset-y-0 right-0 z-50 flex justify-end">
+      <aside
         role="dialog"
-        aria-modal="true"
+        aria-modal="false"
         aria-label={t("insights.title")}
-        className="anim-qc-enter flex max-h-[82vh] w-full max-w-[680px] flex-col overflow-hidden rounded-2xl border border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] shadow-[var(--mote-shadow-float)]"
+        className="anim-qc-enter pointer-events-auto flex h-full w-[420px] min-w-[320px] max-w-[46vw] flex-col overflow-hidden border-l border-[var(--mote-border-strong)] bg-[var(--mote-surface-elevated)] shadow-[var(--mote-shadow-float)]"
       >
         {/* 顶栏 */}
-        <header className="flex shrink-0 items-center justify-between border-b border-[var(--mote-border)] px-5 py-3.5">
+        <header className="flex shrink-0 items-center justify-between border-b border-[var(--mote-border)] px-4 py-3">
           <div className="flex items-center gap-2">
             <HelpCircle className="h-4 w-4 text-[var(--mote-accent)]" />
             <h2 className="text-[14px] font-semibold text-[var(--mote-text)]">
@@ -290,7 +286,7 @@ export const QuestionInsightsModal: React.FC<QuestionInsightsModalProps> = ({
         </header>
 
         {/* 内容主区 */}
-        <div className="mote-scroll min-h-0 flex-1 overflow-y-auto px-5 py-4">
+        <div className="mote-scroll min-h-0 flex-1 overflow-y-auto px-4 py-3.5">
           {loading ? (
             <div className="flex flex-col items-center justify-center gap-3 py-14 text-center">
               <Loader2 className="h-5 w-5 animate-spin text-[var(--mote-accent)]" />
@@ -407,40 +403,80 @@ export const QuestionInsightsModal: React.FC<QuestionInsightsModalProps> = ({
 
                               {!isEvidenceHidden && (
                                 <div className="mt-1.5 space-y-1.5">
-                                  {item.citations.map((c: InsightCitation, idx: number) => (
-                                    <button
-                                      key={`${c.note_id}-${idx}`}
-                                      type="button"
-                                      title={t("insights.openSourceTooltip")}
-                                      onClick={() => onOpenSourceNote(c.note_id)}
-                                      className="group block w-full rounded-lg border border-[var(--mote-border)] bg-[var(--mote-surface-elevated)] px-3 py-2 text-left transition-colors hover:border-[var(--mote-accent)]/40 hover:bg-[var(--mote-hover)]/60"
-                                    >
-                                      <div className="flex items-center justify-between gap-2">
-                                        <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--mote-text)]">
-                                          <span className="truncate">{c.title}</span>
-                                          {c.topics[0] && (
-                                            <span className="shrink-0 rounded bg-[var(--mote-surface)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--mote-text-muted)]">
-                                              #{c.topics[0]}
+                                  {item.citations.map((c: InsightCitation, idx: number) => {
+                                    const citeKey = `${item.id}::${c.note_id}::${idx}`;
+                                    const isExpanded = Boolean(expandedCitations[citeKey]);
+                                    return (
+                                      <div
+                                        key={`${c.note_id}-${idx}`}
+                                        className={`rounded-lg border bg-[var(--mote-surface-elevated)] transition-colors ${
+                                          isExpanded
+                                            ? "border-[var(--mote-accent)]/45"
+                                            : "border-[var(--mote-border)] hover:border-[var(--mote-accent)]/35 hover:bg-[var(--mote-hover)]/50"
+                                        }`}
+                                      >
+                                        <button
+                                          type="button"
+                                          aria-expanded={isExpanded}
+                                          onClick={() =>
+                                            setExpandedCitations((prev) => ({
+                                              ...prev,
+                                              [citeKey]: !prev[citeKey],
+                                            }))
+                                          }
+                                          className="block w-full px-3 py-2 text-left"
+                                        >
+                                          <div className="flex items-center justify-between gap-2">
+                                            <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-[var(--mote-text)]">
+                                              {isExpanded ? (
+                                                <ChevronDown className="h-3 w-3 shrink-0 text-[var(--mote-accent)]" />
+                                              ) : (
+                                                <ChevronRight className="h-3 w-3 shrink-0 text-[var(--mote-text-muted)]" />
+                                              )}
+                                              <span className="truncate">{c.title}</span>
+                                              {c.topics[0] && (
+                                                <span className="shrink-0 rounded bg-[var(--mote-surface)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--mote-text-muted)]">
+                                                  #{c.topics[0]}
+                                                </span>
+                                              )}
+                                              {c.source_kind === "transcript" && (
+                                                <span className="shrink-0 rounded bg-[var(--mote-surface)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--mote-text-muted)]">
+                                                  {t("insights.evidenceTranscript")}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <span className="shrink-0 text-[10.5px] tabular-nums text-[var(--mote-text-muted)]">
+                                              {formatDateShort(c.updated_at)}
                                             </span>
+                                          </div>
+                                          {c.snippet && (
+                                            <p
+                                              className={`mt-1 text-[11.5px] leading-relaxed text-[var(--mote-text-secondary)] ${
+                                                isExpanded
+                                                  ? "whitespace-pre-wrap break-words"
+                                                  : "line-clamp-2"
+                                              }`}
+                                            >
+                                              {c.snippet}
+                                            </p>
                                           )}
-                                          {c.source_kind === "transcript" && (
-                                            <span className="shrink-0 rounded bg-[var(--mote-surface)] px-1.5 py-0.5 text-[10px] font-normal text-[var(--mote-text-muted)]">
-                                              {t("insights.evidenceTranscript")}
-                                            </span>
-                                          )}
-                                        </div>
-                                        <div className="flex shrink-0 items-center gap-1 text-[10.5px] tabular-nums text-[var(--mote-text-muted)]">
-                                          <span>{formatDateShort(c.updated_at)}</span>
-                                          <ArrowUpRight className="h-3 w-3 opacity-60 transition-transform group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-hover:text-[var(--mote-accent)] group-hover:opacity-100" />
-                                        </div>
+                                        </button>
+
+                                        {isExpanded && (
+                                          <div className="flex items-center justify-end border-t border-[var(--mote-border)]/70 px-3 py-1.5">
+                                            <button
+                                              type="button"
+                                              onClick={() => onOpenSourceNote(c.note_id)}
+                                              className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-[var(--mote-accent)] transition-colors hover:bg-[var(--mote-accent-soft)]"
+                                            >
+                                              <span>{t("insights.openSourceTooltip")}</span>
+                                              <ArrowUpRight className="h-3 w-3" />
+                                            </button>
+                                          </div>
+                                        )}
                                       </div>
-                                      {c.snippet && (
-                                        <p className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-[var(--mote-text-secondary)]">
-                                          {c.snippet}
-                                        </p>
-                                      )}
-                                    </button>
-                                  ))}
+                                    );
+                                  })}
                                 </div>
                               )}
                             </div>
@@ -531,7 +567,7 @@ export const QuestionInsightsModal: React.FC<QuestionInsightsModalProps> = ({
 
         {/* 底部一键采纳全部待处理（仅 ≥ 2 条待采纳时展示） */}
         {!loading && !error && pendingAnsweredIds.length >= 2 && (
-          <footer className="flex shrink-0 items-center justify-end border-t border-[var(--mote-border)] px-5 py-3">
+          <footer className="flex shrink-0 items-center justify-end border-t border-[var(--mote-border)] px-4 py-3">
             <button
               type="button"
               disabled={adoptingAll}
@@ -549,7 +585,7 @@ export const QuestionInsightsModal: React.FC<QuestionInsightsModalProps> = ({
             </button>
           </footer>
         )}
-      </div>
+      </aside>
     </div>
   );
 };

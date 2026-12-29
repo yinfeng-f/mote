@@ -6,14 +6,13 @@ license.workspace = true
 
 [features]
 default = ["local-onnx"]
-local-onnx = ["dep:fastembed", "dep:ort", "dep:tokenizers"]
+local-onnx = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
 flate2.workspace = true
-fastembed = { workspace = true, optional = true }
 hound.workspace = true
 jieba-rs.workspace = true
 libc.workspace = true

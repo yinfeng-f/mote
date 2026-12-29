@@ -9,6 +9,10 @@ interface SafeMarkdownPreviewProps {
   vaultPath: string;
   noteId?: string;
   compact?: boolean;
+  /** 列表折叠态截断预览：仅解析前 ~1600 字符 / 最多 20 个块，避免万字长文创建上千 DOM 节点 */
+  collapsedPreview?: boolean;
+  maxCollapsedChars?: number;
+  maxCollapsedBlocks?: number;
   readOnly?: boolean;
   /** 跳过模块级 LRU 块解析缓存（流式生成高频刷新场景传 true，避免冲刷正常卡片缓存） */
   skipCache?: boolean;
@@ -17,6 +21,9 @@ interface SafeMarkdownPreviewProps {
   onToggleTask?: (lineIndex: number, nextChecked: boolean) => void;
   onSeekTimestamp?: (seconds: number) => void;
 }
+
+const DEFAULT_COLLAPSED_MAX_CHARS = 1600;
+const DEFAULT_COLLAPSED_MAX_BLOCKS = 20;
 
 // 模块级预编译正则，彻底消除逐行 new RegExp() 重复编译开销
 const SUMMARY_MARKER_LINE_RE = /^\s*<!--\s*mote:summary:(?:start|end)\s*-->\s*$/;
@@ -164,18 +171,41 @@ function tokenizeInline(text: string): InlineToken[] {
   return tokens;
 }
 
-function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
+function sliceCollapsedBody(body: string, maxChars: number): string {
+  if (body.length <= maxChars) return body;
+  // 尽量在 maxChars 之后的最近换行处截断，避免把行内语法/表格截断在半行
+  const nextBreak = body.indexOf("\n", maxChars);
+  if (nextBreak >= 0 && nextBreak - maxChars <= 200) {
+    return body.slice(0, nextBreak);
+  }
+  const prevBreak = body.lastIndexOf("\n", maxChars);
+  if (prevBreak >= Math.floor(maxChars * 0.6)) {
+    return body.slice(0, prevBreak);
+  }
+  return body.slice(0, maxChars);
+}
+
+function parseMarkdownBlocks(
+  body: string,
+  skipCache = false,
+  maxBlocks?: number,
+): ParsedBlock[] {
+  const cacheKey = maxBlocks ? `\0b${maxBlocks}\0${body}` : body;
   if (!skipCache) {
-    const cached = lruGet(parsedBlocksCache, body);
+    const cached = lruGet(parsedBlocksCache, cacheKey);
     if (cached) return cached;
   }
 
   const normalized = body.includes("\r") ? body.replace(/\r\n/g, "\n") : body;
   const lines = normalized.split("\n");
   const blocks: ParsedBlock[] = [];
+  let nonSpaceCount = 0;
 
   let i = 0;
   while (i < lines.length) {
+    if (maxBlocks && nonSpaceCount >= maxBlocks) {
+      break;
+    }
     const line = lines[i];
 
     if (SUMMARY_MARKER_LINE_RE.test(line)) {
@@ -201,6 +231,7 @@ function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
         lang,
         content: codeLines.join("\n"),
       });
+      nonSpaceCount += 1;
       continue;
     }
 
@@ -212,6 +243,7 @@ function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
         alt: imgMatch[1],
         rawSrc: imgMatch[2],
       });
+      nonSpaceCount += 1;
       i += 1;
       continue;
     }
@@ -225,6 +257,7 @@ function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
         checked: taskMatch[2].toLowerCase() === "x",
         tokens: tokenizeInline(taskMatch[3]),
       });
+      nonSpaceCount += 1;
       i += 1;
       continue;
     }
@@ -237,6 +270,7 @@ function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
         level: hMatch[1].length,
         tokens: tokenizeInline(hMatch[2]),
       });
+      nonSpaceCount += 1;
       i += 1;
       continue;
     }
@@ -248,12 +282,14 @@ function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
         key: `q-${i}`,
         tokens: tokenizeInline(qMatch[1]),
       });
+      nonSpaceCount += 1;
       i += 1;
       continue;
     }
 
     if (HR_LINE_RE.test(line)) {
       blocks.push({ kind: "hr", key: `hr-${i}` });
+      nonSpaceCount += 1;
       i += 1;
       continue;
     }
@@ -270,12 +306,15 @@ function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
       const startRow = i;
       i += 2;
       const bodyRows: InlineToken[][][] = [];
+      const maxTableRows = maxBlocks ? 8 : Number.POSITIVE_INFINITY;
       while (i < lines.length) {
         const rowLine = lines[i];
         if (!rowLine.trim() || !rowLine.includes("|")) break;
-        const cells = splitTableRowCells(rowLine);
-        while (cells.length < colCount) cells.push("");
-        bodyRows.push(cells.slice(0, colCount).map((c) => tokenizeInline(c)));
+        if (bodyRows.length < maxTableRows) {
+          const cells = splitTableRowCells(rowLine);
+          while (cells.length < colCount) cells.push("");
+          bodyRows.push(cells.slice(0, colCount).map((c) => tokenizeInline(c)));
+        }
         i += 1;
       }
       blocks.push({
@@ -284,6 +323,7 @@ function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
         headers,
         rows: bodyRows,
       });
+      nonSpaceCount += 1;
       continue;
     }
 
@@ -294,6 +334,7 @@ function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
         key: `ul-${i}`,
         tokens: tokenizeInline(ulMatch[2]),
       });
+      nonSpaceCount += 1;
       i += 1;
       continue;
     }
@@ -309,11 +350,12 @@ function parseMarkdownBlocks(body: string, skipCache = false): ParsedBlock[] {
       key: `p-${i}`,
       tokens: tokenizeInline(line),
     });
+    nonSpaceCount += 1;
     i += 1;
   }
 
   if (!skipCache) {
-    lruSet(parsedBlocksCache, body, blocks);
+    lruSet(parsedBlocksCache, cacheKey, blocks);
   }
   return blocks;
 }
@@ -457,6 +499,9 @@ export const SafeMarkdownPreview = React.memo(function SafeMarkdownPreview({
   vaultPath,
   noteId,
   compact = false,
+  collapsedPreview = false,
+  maxCollapsedChars = DEFAULT_COLLAPSED_MAX_CHARS,
+  maxCollapsedBlocks = DEFAULT_COLLAPSED_MAX_BLOCKS,
   readOnly = false,
   skipCache = false,
   templatePreview = false,
@@ -478,10 +523,14 @@ export const SafeMarkdownPreview = React.memo(function SafeMarkdownPreview({
     [noteId, onSeekTimestamp],
   );
 
-  const parsed = useMemo(
-    () => (compact ? [] : parseMarkdownBlocks(body, skipCache)),
-    [compact, body, skipCache],
-  );
+  const parsed = useMemo(() => {
+    if (compact) return [];
+    if (collapsedPreview) {
+      const sliced = sliceCollapsedBody(body, maxCollapsedChars);
+      return parseMarkdownBlocks(sliced, skipCache, maxCollapsedBlocks);
+    }
+    return parseMarkdownBlocks(body, skipCache);
+  }, [compact, collapsedPreview, body, maxCollapsedChars, maxCollapsedBlocks, skipCache]);
 
   if (compact) {
     const singleLine = getCompactLine(
